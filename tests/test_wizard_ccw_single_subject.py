@@ -261,6 +261,57 @@ stale.then(() => {
         self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
         self.assertEqual(run.stdout.strip(), "ok")
 
+    def test_return_to_cohort_drops_inflight_subject_detail(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js unavailable for delayed subject-response assertion")
+        smoke = r"""
+const fs = require('fs'), vm = require('vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const sha = 'a'.repeat(64);
+const queue = [];
+const context = {
+  escHtml: s => String(s ?? ''),
+  paints: 0,
+  STATE: {mode: 'simulated_cohort', simDesignMode: 'grace_period_ccw', ccwResult: {run_id: 'run-a', protocol_sha256: sha}, ccwSubjectTimeline: null, ccwSubjectIndex: {kept: true}},
+  isCcwActive: function() { return context.STATE.mode === 'simulated_cohort' && context.STATE.simDesignMode === 'grace_period_ccw' && !!context.STATE.ccwResult; },
+  fetch(url) {
+    return new Promise(resolve => {
+      queue.push({url, resolve: body => resolve({ok: body.ok !== false, json: async () => body.payload})});
+    });
+  }
+};
+vm.createContext(context);
+vm.runInContext(source, context);
+context.renderCcwStep4 = () => { context.paints += 1; };
+context.renderCcwStep5 = () => { context.paints += 1; };
+const pending = context.openCcwSubject('SYN-000001');
+context.returnCcwCohortDiagnostics();
+if (context.STATE.ccwSubjectTimeline !== null) throw new Error('return did not close timeline');
+if (context.STATE.ccwSubjectIndex.kept !== true) throw new Error('return cleared the subject index');
+const paintsAfterReturn = context.paints;
+queue[0].resolve({ok: true, payload: {
+  synthetic_only: true, run_id: 'run-a', protocol_sha256: sha, gate_status: 'blocked',
+  grace_period_days: 60, max_followup_days: 180,
+  subject: {
+    subject_id: 'SYN-000001', fate: 'admin_censored', label_zh: 'SYN-000001',
+    observed: {initiation_day: null, duration_day: 30, event_code: 0},
+    clones: {
+      initiate_within_grace: {clone_arm: 1, T_clone: 30, event_clone: 0, artificial_censored: 0, censor_period: null, last_uncensored_period: 3, period_trace: []},
+      never_initiate: {clone_arm: 0, T_clone: 30, event_clone: 0, artificial_censored: 0, censor_period: null, last_uncensored_period: 3, period_trace: []}
+    }
+  }
+}});
+pending.then(() => {
+  if (context.STATE.ccwSubjectTimeline !== null) throw new Error('late detail reopened timeline');
+  if (context.paints !== paintsAfterReturn) throw new Error('late detail repainted');
+  process.stdout.write('ok');
+}).catch(error => { console.error(error); process.exit(1); });
+"""
+        run = subprocess.run([node, "-e", smoke, str(WIZARD_JS)], capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+        self.assertEqual(run.stdout.strip(), "ok")
+
     def test_positive_four_fates_match_clone_and_censor(self):
         resp = self._run({})
         self.assertEqual(resp.status_code, 200, resp.text[:800])

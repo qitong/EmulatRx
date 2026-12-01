@@ -264,6 +264,7 @@ function openCcwSubjectFromInput(button) {
   openCcwSubject(input ? input.value : '');
 }
 function returnCcwCohortDiagnostics() {
+  ccwSubjectDetailSeq += 1;
   const saved = STATE.ccwResult;
   STATE.ccwSubjectTimeline = null;
   if (!saved || !isCcwActive()) return;
