@@ -432,7 +432,7 @@ def render_dualmode_run_view(result: dict, root: Path, *, standalone_report: boo
     return "".join(parts)
 
 
-def workbench_home_view() -> str:
+def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
     """Render the single-focus 5-step visual Target Trial Emulation wizard."""
     llm_info = get_llm_status()
     samples_list = list(SAMPLE_COHORT_SPECS.values())
@@ -443,9 +443,142 @@ def workbench_home_view() -> str:
             "llm_status": llm_info,
             "samples": samples_list,
             "ideas": ideas_list,
+            "wizard_ccw_enabled": bool(wizard_ccw_enabled),
         },
         ensure_ascii=False,
     )
+
+    ccw_flag_attr = "1" if wizard_ccw_enabled else "0"
+    ccw_script = (Path(__file__).with_name("wizard_ccw_ui.js")).read_text(encoding="utf-8")
+    ccw_step1_entry_html = ""
+    ccw_step3_panel_html = ""
+    ccw_step4_panel_html = ""
+    ccw_step5_panel_html = ""
+
+    if wizard_ccw_enabled:
+        ccw_step1_entry_html = """
+    <fieldset id="sim-ccw-entry-card" data-wizard-ccw-entry="1" style="border-color:#0f766e;background:#f0fdfa;margin-bottom:14px">
+      <legend>🧪 合成宽限期 CCW 不朽时间偏倚实验台（<code>synthetic_only</code>）</legend>
+      <p style="margin:4px 0 10px;font-size:.9rem;color:#134e4a">
+        仅限 <code>SYN-*</code> 纯合成教学演示（严禁用于真实患者队列）：交互式配置宽限期 <code>[0, g]</code>，复现「事后按曾否给药分组 / 静态 1:1 PSM」的不朽时间假阳性，并对比双侧克隆–删失–加权（Bilateral CCW）去偏结果。
+      </p>
+      <div class="actions" style="margin-top:6px">
+        <button type="button" id="btn-enter-wizard-ccw" onclick="enterWizardCcwWorkbench()">进入合成宽限期 CCW 实验台（第 3 步配置 [0, g]）→</button>
+      </div>
+    </fieldset>
+"""
+        ccw_step3_panel_html = """
+  <div id="sim-step3-design-switcher" class="ccw-submode-bar hidden" data-ccw-sim-only="1">
+    <button type="button" id="btn-sim-design-static" class="ccw-submode-btn active" onclick="switchSimDesignMode('static')">经典基线静态 / 地标预演</button>
+    <button type="button" id="btn-sim-design-ccw" class="ccw-submode-btn" onclick="switchSimDesignMode('grace_period_ccw')">🧪 合成宽限期 CCW 不朽时间偏倚实验台（synthetic_only）</button>
+  </div>
+
+  <div id="step3-ccw-config" class="hidden" data-wizard-ccw-step="3">
+    <div class="ccw-synth-guard" role="region" aria-label="纯合成教学声明">
+      <strong>⚠️ <code>synthetic_only</code> 纯合成教学演示：</strong>全部受试者均为确定性随机数生成的 <code>SYN-*</code> 虚拟个体，<strong>非真实患者数据、非临床疗效证据、不可用于任何临床决策</strong>（真实队列 <code>user_cohort</code> 严禁开放本入口）。
+    </div>
+
+    <div class="timeline-card">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
+        <strong>宽限期 <code>[0, g]</code> 双侧克隆–删失窗口动态示意</strong>
+        <span class="metric-pill">N → 2N 对称双克隆 · ≤ g 未启动早期事件双臂共享</span>
+      </div>
+      <svg id="ccw-grace-window-svg" viewBox="0 0 760 156" role="img" aria-label="宽限期双侧克隆窗口示意"></svg>
+      <div class="field-grid" style="margin-top:10px">
+        <label class="control">
+          <span>宽限期 <code>g</code> 滑块（天，<code>0 &lt; g &lt; H</code> 且被 Δ 整除）</span>
+          <input type="range" id="ccw-grace-slider" min="0" max="170" step="10" value="60">
+        </label>
+        <label class="control">
+          <span>宽限期天数 <code>grace_period_days</code></span>
+          <input type="number" id="ccw-grace-days" min="1" max="710" step="10" value="60">
+        </label>
+        <label class="control">
+          <span>离散期别步长 <code>period_length_days</code>（Δ 天）</span>
+          <input type="number" id="ccw-period-days" min="1" max="90" step="1" value="10">
+        </label>
+        <label class="control">
+          <span>最大随访终点 <code>max_followup_days</code>（H 天）</span>
+          <input type="number" id="ccw-max-followup" min="20" max="720" step="10" value="180">
+        </label>
+      </div>
+      <p id="ccw-window-error" class="error hidden" role="alert"></p>
+    </div>
+
+    <fieldset>
+      <legend>合成数据生成机制（DGP）与可复现实验参数（全量 <code>SYN-*</code>）</legend>
+      <div class="field-grid">
+        <label class="control">
+          <span>教学验证场景预设</span>
+          <select id="ccw-scenario">
+            <option value="null_effect" selected>零效应检验不朽时间假阳性（真值 HR = 1.00）</option>
+            <option value="protective_effect">保护效应验证无偏恢复（真值 HR ≈ 0.64）</option>
+          </select>
+        </label>
+        <label class="control">
+          <span>评估时点 <code>evaluation_horizons_days</code>（逗号分隔）</span>
+          <input type="text" id="ccw-horizons" value="60, 120, 180">
+        </label>
+        <label class="control">
+          <span>合成受试者例数 <code>cases</code>（300–3,000）</span>
+          <input type="number" id="ccw-cases" min="300" max="3000" step="100" value="1800">
+        </label>
+        <label class="control">
+          <span>聚类 Bootstrap 次数（10–200）</span>
+          <input type="number" id="ccw-boot" min="10" max="200" step="10" value="40">
+        </label>
+        <label class="control">
+          <span>固定随机种子 <code>seed</code></span>
+          <input type="number" id="ccw-seed" min="0" max="2147483647" step="1" value="20261130">
+        </label>
+        <label class="control">
+          <span>实验标题 / 教学备注（自动 HTML 转义）</span>
+          <input type="text" id="ccw-study-title" maxlength="180" placeholder="可选：输入本次合成宽限期教学实验标题">
+        </label>
+      </div>
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;font-weight:700;font-size:.88rem;color:#334155">高级纵向阳性与均衡门禁阈值（触发违例时强制 Fail-Closed 省略点估计）</summary>
+        <div class="field-grid" style="margin-top:10px">
+          <label class="control"><span>截尾前最大稳定化权重上限 <code>max_pre_truncation_weight</code></span><input type="number" id="ccw-gate-max-pre-weight" step="0.1" min="1.01" value="25.0"></label>
+          <label class="control"><span>最小有效样本量比 <code>min_ess_ratio</code></span><input type="number" id="ccw-gate-min-ess" step="0.05" min="0.05" max="1.0" value="0.35"></label>
+          <label class="control"><span>宽限期后最大加权 |SMD| <code>max_post_grace_smd</code></span><input type="number" id="ccw-gate-max-smd" step="0.01" min="0.02" value="0.15"></label>
+          <label class="control"><span>每克隆最小未删失人数 <code>min_uncensored_subjects_per_clone</code></span><input type="number" id="ccw-gate-min-uncensored" step="1" min="5" value="30"></label>
+        </div>
+      </details>
+    </fieldset>
+
+    <div class="actions">
+      <button type="button" id="btn-run-wizard-ccw" onclick="runWizardSyntheticCcw()">运行合成双侧 CCW 并进入第 4 步权重门禁诊断 →</button>
+      <button type="button" class="secondary" onclick="switchSimDesignMode('static')">← 切回经典基线分配预演</button>
+    </div>
+  </div>
+"""
+        ccw_step4_panel_html = """
+  <div id="step4-ccw-panel" class="hidden" data-wizard-ccw-step="4">
+    <div class="ccw-synth-guard">
+      <strong><code>synthetic_only</code> 纯合成诊断面板：</strong>展示 <code>SYN-*</code> 对称双克隆未删失风险集留存、分臂稳定化 IPCW 分布与纵向门禁灯号（非真实患者数据、非临床疗效证据）。
+    </div>
+    <div id="ccw-step4-status" class="notice hidden"></div>
+    <div id="ccw-step4-gates" class="ccw-gate-grid"></div>
+    <div id="ccw-step4-attrition"></div>
+    <div id="ccw-step4-weights"></div>
+    <div id="ccw-step4-loveplot"></div>
+    <div class="actions">
+      <button type="button" id="btn-ccw-open-step5" onclick="goStep(5)" disabled>进入第 5 步：查看朴素 vs 双侧 CCW 曲线与三阶对比 →</button>
+      <button type="button" class="secondary" onclick="goStep(3)">← 返回第 3 步调整宽限期 [0, g] 或门禁</button>
+    </div>
+  </div>
+"""
+        ccw_step5_panel_html = """
+  <div id="step5-ccw-panel" class="hidden" data-wizard-ccw-step="5">
+    <div class="ccw-synth-guard" role="region" aria-label="合成数据与非临床证据声明">
+      <strong>🔒 <code>synthetic_only</code> 纯合成教学演示声明：</strong>本看板全部受试者均为 <code>SYN-*</code> 随机数合成，<strong>非真实患者数据、非临床疗效证据、非因果实证定论，严禁用于临床决策</strong>。
+    </div>
+    <div id="ccw-step5-body">
+      <p>请先在第 3 步运行合成宽限期 CCW 实验。</p>
+    </div>
+  </div>
+"""
 
     llm_badge_cls = "pill-ai" if llm_info["enabled"] else "pill-local"
     return f"""
@@ -524,6 +657,15 @@ def workbench_home_view() -> str:
 .tier-arrow{{align-self:center;font-weight:800;color:#64748b}}
 .timeline-card{{background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:10px 0}}
 .role-grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
+.ccw-synth-guard{{background:#fffbeb;border:1.5px solid #f59e0b;border-radius:8px;padding:11px 15px;margin:10px 0 14px;color:#78350f;font-size:.88rem}}
+.ccw-submode-bar{{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}}
+.ccw-submode-btn{{border:1.5px solid #cbd5e1;background:#fff;color:#334155;padding:8px 14px;border-radius:999px;font-weight:700;font-size:.86rem;cursor:pointer}}
+.ccw-submode-btn.active{{border-color:#0f766e;background:#0f766e;color:#fff}}
+.ccw-gate-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:12px 0}}
+.ccw-gate-pill{{border-radius:8px;padding:10px 12px;border:1px solid #cbd5e1;background:#fff;font-size:.86rem}}
+.ccw-gate-pill.ok{{border-color:#86efac;background:#f0fdf4;color:#166534}}
+.ccw-gate-pill.fail{{border-color:#fca5a5;background:#fef2f2;color:#991b1b}}
+.ccw-curve-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin:14px 0}}
 @media(max-width:900px){{.wizard-rail,.tier-row,.role-grid{{grid-template-columns:1fr}}.tier-arrow{{transform:rotate(90deg);justify-self:center}}}}
 .idea-input{{width:100%;min-height:92px;padding:10px 12px;border:1px solid #94a3b8;border-radius:5px;font:inherit;line-height:1.5}}
 .chart-card{{background:#fff;border:1px solid var(--line);padding:12px;border-radius:6px}}
@@ -594,7 +736,8 @@ def workbench_home_view() -> str:
   </div>
 
   <!-- Path 2: Clinical Idea Input -->
-  <div id="subpanel-sim" class="hidden">
+  <div id="subpanel-sim" class="hidden" data-wizard-ccw-enabled="{ccw_flag_attr}">
+    {ccw_step1_entry_html}
     <fieldset>
       <legend>输入临床研究方向 / 立项想法（中文自由文本）</legend>
       <div class="preset-chips">
@@ -663,6 +806,7 @@ def workbench_home_view() -> str:
 
 <!-- ==================== STEP 3 ==================== -->
 <section id="panel-step-3" data-wizard-step="3" class="wizard-panel hidden">
+  {ccw_step3_panel_html}
   <div id="selected-rct-summary"></div>
   <div id="study-timeline" class="timeline-card" data-timeline-svg="1">
     <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:end">
@@ -798,23 +942,29 @@ def workbench_home_view() -> str:
 
 <!-- ==================== STEP 4 ==================== -->
 <section id="panel-step-4" data-wizard-step="4" class="wizard-panel hidden">
-  <div id="preflight-status" class="notice">完成时间轴配置后，这里在一秒内给出纳排漏斗与加权前后 |SMD|。</div>
-  <div id="preflight-funnel" class="funnel" data-attrition-funnel="1"></div>
-  <div id="preflight-loveplot" data-loveplot="smd" data-smd-preview="1"></div>
-  <div id="preflight-gate"></div>
-  <div class="actions">
-    <button type="button" id="btn-open-tier-dashboard" onclick="launchFromPreflight()" disabled>生成临床三阶去偏对比报告 →</button>
-    <button type="button" class="secondary" onclick="goStep(3)">← 返回调整协变量或地标窗</button>
+  <div id="step4-standard-panel">
+    <div id="preflight-status" class="notice">完成时间轴配置后，这里在一秒内给出纳排漏斗与加权前后 |SMD|。</div>
+    <div id="preflight-funnel" class="funnel" data-attrition-funnel="1"></div>
+    <div id="preflight-loveplot" data-loveplot="smd" data-smd-preview="1"></div>
+    <div id="preflight-gate"></div>
+    <div class="actions">
+      <button type="button" id="btn-open-tier-dashboard" onclick="launchFromPreflight()" disabled>生成临床三阶去偏对比报告 →</button>
+      <button type="button" class="secondary" onclick="goStep(3)">← 返回调整协变量或地标窗</button>
+    </div>
   </div>
+  {ccw_step4_panel_html}
 </section>
 
 <!-- ==================== STEP 5 ==================== -->
 <section id="panel-step-5" data-wizard-step="5" class="wizard-panel hidden">
-  <div id="clinical-ladder" data-clinical-ladder="3tier" data-tier-dashboard="1"></div>
-  <div id="step5-result-container">
-    <p>请先通过第 4 步均衡预检，再生成三阶对比。</p>
+  <div id="step5-standard-panel">
+    <div id="clinical-ladder" data-clinical-ladder="3tier" data-tier-dashboard="1"></div>
+    <div id="step5-result-container">
+      <p>请先通过第 4 步均衡预检，再生成三阶对比。</p>
+    </div>
+    <div id="step4-result-container" class="hidden"></div>
   </div>
-  <div id="step4-result-container" class="hidden"></div>
+  {ccw_step5_panel_html}
 </section>
 
 <details class="compat-drawer print-hide" style="margin-top:38px">
@@ -828,6 +978,7 @@ def workbench_home_view() -> str:
 const BOOT = JSON.parse(document.getElementById('wb-boot-data').textContent);
 const STATE = {{
   mode: 'user_cohort',
+  simDesignMode: 'static',
   sessionId: null,
   profile: null,
   interpretation: null,
@@ -841,7 +992,12 @@ const STATE = {{
   currentRunId: null,
   preflight: null,
   lastRun: null,
+  ccwResult: null,
 }};
+
+function isCcwActive() {{
+  return Boolean(BOOT.wizard_ccw_enabled && STATE.mode === 'simulated_cohort' && STATE.simDesignMode === 'grace_period_ccw');
+}}
 
 function showError(msg) {{
   const box = document.getElementById('wb-alert');
@@ -855,22 +1011,43 @@ function preflightFreshPassed() {{
   return Boolean(STATE.preflight && STATE.preflight.gate_passed === true && STATE.preflight.gate_status === 'passed');
 }}
 
+function setStep4Locked(locked) {{
+  const tab4 = document.getElementById('tab-step-4');
+  if (tab4) {{
+    tab4.disabled = Boolean(locked);
+    tab4.setAttribute('aria-disabled', locked ? 'true' : 'false');
+  }}
+}}
+
 function setStep5Enabled(enabled) {{
   const tab5 = document.getElementById('tab-step-5');
   const launch = document.getElementById('btn-open-tier-dashboard');
+  const ccwLaunch = document.getElementById('btn-ccw-open-step5');
   if (tab5) {{
     tab5.disabled = !enabled;
     tab5.setAttribute('aria-disabled', enabled ? 'false' : 'true');
   }}
-  if (launch) launch.disabled = !enabled;
+  if (launch && !isCcwActive()) launch.disabled = !enabled;
+  if (ccwLaunch && isCcwActive()) ccwLaunch.disabled = !enabled;
 }}
 
 function goStep(n) {{
-  if (n === 5 && !preflightFreshPassed()) {{
+  if (isCcwActive()) {{
+    const ccwErr = ccwTimelineError(readCcwConfig());
+    if ((n === 4 || n === 5) && ccwErr) {{
+      showError(ccwErr);
+      return;
+    }}
+    if (n === 5 && !STATE.ccwResult) {{
+      showError('请先在第 3 步运行合成双侧 CCW 实验，再打开第 5 步看板。');
+      return;
+    }}
+  }} else if (n === 5 && !preflightFreshPassed()) {{
     showError('请先完成并通过当前配置的秒级均衡预检，再打开第 5 步。');
     return;
   }}
   showError('');
+  syncCcwPanelsVisibility();
   for (let i = 1; i <= 5; i++) {{
     const panel = document.getElementById('panel-step-' + i);
     const tab = document.getElementById('tab-step-' + i);
@@ -881,19 +1058,24 @@ function goStep(n) {{
     tab.classList.toggle('is-done', i < n);
   }}
   renderSummaryChips();
-  if (n === 3) renderStudyTimeline();
+  if (n === 3) {{
+    if (isCcwActive()) renderCcwGraceWindowSvg();
+    else renderStudyTimeline();
+  }}
 }}
 
 function invalidateDownstream(fromStep) {{
   STATE.preflight = null;
   STATE.lastRun = null;
   STATE.currentRunId = null;
+  STATE.ccwResult = null;
   const status = document.getElementById('preflight-status');
   const funnel = document.getElementById('preflight-funnel');
   const love = document.getElementById('preflight-loveplot');
   const gate = document.getElementById('preflight-gate');
   const ladder = document.getElementById('clinical-ladder');
   const box = document.getElementById('step5-result-container');
+  const ccwBody = document.getElementById('ccw-step5-body');
   if (status) {{
     status.classList.remove('hidden');
     status.textContent = '配置已变更，请重新运行秒级均衡预检';
@@ -903,6 +1085,7 @@ function invalidateDownstream(fromStep) {{
   if (gate) gate.innerHTML = '';
   if (ladder) ladder.innerHTML = '';
   if (box) box.innerHTML = '';
+  if (ccwBody) ccwBody.innerHTML = '<p>参数已更新，请重新运行合成宽限期 CCW 实验。</p>';
   setStep5Enabled(false);
   if (fromStep && Number(fromStep) < 5) {{
     const panel5 = document.getElementById('panel-step-5');
@@ -914,19 +1097,37 @@ function renderSummaryChips() {{
   const host = document.getElementById('wizard-summary-chips');
   if (!host) return;
   const chips = [];
-  if (STATE.profile) {{
-    chips.push({{ step: 1, text: `✓ 起点：脱敏队列 ${{STATE.profile.filename || '队列'}} (${{STATE.profile.row_count}} 例)` }});
-  }} else if (STATE.pico) {{
-    chips.push({{ step: 1, text: '✓ 起点：研究想法 · 模拟预演' }});
-  }}
-  if (STATE.selectedRct) {{
-    const aligned = STATE.selectedRct.overall_alignment_status === 'protocol_aligned' ? '五维一致' : '已确认偏离';
-    chips.push({{ step: 2, text: `✓ 对标：${{STATE.selectedRct.nct_id}} · ${{aligned}}` }});
-  }}
-  if (STATE.selectedRct) {{
-    const tl = currentTimeline();
-    const err = timelineWindowError(tl);
-    chips.push({{ step: 3, text: err ? '时间轴配置无效，请修正地标与随访窗' : (`✓ 时间轴：t₀=0d → 随访 ${{tl.horizon}}d` + (tl.landmark > 0 ? ` · 地标 ${{tl.landmark}}d` : '')) }});
+  if (isCcwActive()) {{
+    const cfg = readCcwConfig();
+    const err = ccwTimelineError(cfg);
+    chips.push({{ step: 1, text: '✓ 模式：synthetic_only 纯合成宽限期 CCW 实验台' }});
+    chips.push({{
+      step: 3,
+      text: err
+        ? '⚠️ 宽限期窗口无效，请修正 [0, g] 与步长 Δ'
+        : `✓ 宽限期 [0, ${{cfg.grace_period_days}}d] · Δ=${{cfg.period_length_days}}d · 随访 ${{cfg.max_followup_days}}d · seed=${{cfg.seed}}`
+    }});
+    if (STATE.ccwResult) {{
+      chips.push({{
+        step: 4,
+        text: STATE.ccwResult.gate_passed ? '✓ 纵向阳性与均衡门禁通过' : '🛑 诊断门禁阻断（Fail-Closed）'
+      }});
+    }}
+  }} else {{
+    if (STATE.profile) {{
+      chips.push({{ step: 1, text: `✓ 起点：脱敏队列 ${{STATE.profile.filename || '队列'}} (${{STATE.profile.row_count}} 例)` }});
+    }} else if (STATE.pico) {{
+      chips.push({{ step: 1, text: '✓ 起点：研究想法 · 模拟预演' }});
+    }}
+    if (STATE.selectedRct) {{
+      const aligned = STATE.selectedRct.overall_alignment_status === 'protocol_aligned' ? '五维一致' : '已确认偏离';
+      chips.push({{ step: 2, text: `✓ 对标：${{STATE.selectedRct.nct_id}} · ${{aligned}}` }});
+    }}
+    if (STATE.selectedRct) {{
+      const tl = currentTimeline();
+      const err = timelineWindowError(tl);
+      chips.push({{ step: 3, text: err ? '时间轴配置无效，请修正地标与随访窗' : (`✓ 时间轴：t₀=0d → 随访 ${{tl.horizon}}d` + (tl.landmark > 0 ? ` · 地标 ${{tl.landmark}}d` : '')) }});
+    }}
   }}
   host.innerHTML = chips.map(chip => `<button type="button" class="summary-chip" onclick="goStep(${{chip.step}})">${{escHtml(chip.text)}} <span style="font-weight:600">[修改]</span></button>`).join('');
 }}
@@ -994,6 +1195,10 @@ function syncListIntoTimelineHorizon() {{
 
 function onStep3ConfigChanged(event) {{
   const id = event && event.target ? event.target.id : '';
+  if (id.startsWith('ccw-')) {{
+    onCcwStep3Changed(event);
+    return;
+  }}
   if (id === 'timeline-horizon') syncTimelineHorizonIntoList();
   if (id === 'map-horizons' || id === 'sim-horizons') syncListIntoTimelineHorizon();
   renderStudyTimeline();
@@ -1060,10 +1265,15 @@ function renderPicoPreview(text) {{
 function selectMode(mode) {{
   invalidateDownstream(4);
   STATE.mode = mode;
+  if (mode !== 'simulated_cohort') {{
+    STATE.simDesignMode = 'static';
+    setStep4Locked(false);
+  }}
   document.getElementById('card-mode-user').className = 'entry-card' + (mode === 'user_cohort' ? ' selected-user' : '');
   document.getElementById('card-mode-sim').className = 'entry-card' + (mode === 'simulated_cohort' ? ' selected-sim' : '');
   document.getElementById('subpanel-user').classList.toggle('hidden', mode !== 'user_cohort');
   document.getElementById('subpanel-sim').classList.toggle('hidden', mode !== 'simulated_cohort');
+  syncCcwPanelsVisibility();
 }}
 
 function escHtml(s) {{
@@ -1117,6 +1327,7 @@ function initBootCards() {{
     step3Panel.addEventListener('input', (event) => {{ onStep3ConfigChanged(event); invalidateDownstream(4); }});
   }}
   renderStudyTimeline();
+  renderCcwGraceWindowSvg();
 }}
 
 function pickIdeaPreset(idx) {{
@@ -1519,14 +1730,17 @@ async function chooseTargetRCT(idx) {{
   `;
 
   if (STATE.mode === 'user_cohort') {{
+    STATE.simDesignMode = 'static';
     document.getElementById('step3-user-mapping').classList.remove('hidden');
     document.getElementById('step3-sim-config').classList.add('hidden');
     populateUserMappingForm(data.mapping);
   }} else {{
+    STATE.simDesignMode = 'static';
     document.getElementById('step3-user-mapping').classList.add('hidden');
     document.getElementById('step3-sim-config').classList.remove('hidden');
     populateSimConfigForm(data.protocol, rct);
   }}
+  syncCcwPanelsVisibility();
   syncListIntoTimelineHorizon();
   renderStudyTimeline();
   goStep(3);
@@ -1957,6 +2171,7 @@ async function pollDualRun(runId) {{
   box.innerHTML = `<p>分析仍在后台执行，请点击查看：<a href="/runs/${{escHtml(runId)}}">/runs/${{escHtml(runId)}}</a></p>`;
 }}
 
+{ccw_script}
 initBootCards();
 </script>
 """

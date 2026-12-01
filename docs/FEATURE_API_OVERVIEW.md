@@ -1,12 +1,12 @@
 # `qitong/EmulatRx` 功能与核心 API 概览（Feature & API Overview）
 
-- **GitHub `main` 基线与当前分支**：基于 `origin/main` [`a9f98790`](https://github.com/qitong/EmulatRx/commit/a9f9879062f937e52b05fac6845571f4b1c0809d)（已合入 `#8` / [PR #10](https://github.com/qitong/EmulatRx/pull/10)、`#9` / [PR #14](https://github.com/qitong/EmulatRx/pull/14)、`#11` / [PR #12](https://github.com/qitong/EmulatRx/pull/12)、私有预览基座 [PR #13](https://github.com/qitong/EmulatRx/pull/13) 以及 `#17` P1 双侧宽限期治疗克隆–删失–加权 CCW [PR #18](https://github.com/qitong/EmulatRx/pull/18)），并在当前待合并分支 `qitong/emulatrx-dualmode-rct-workbench`（关联开放 [PR #16](https://github.com/qitong/EmulatRx/pull/16) / [Issue #15](https://github.com/qitong/EmulatRx/issues/15)，`change_class=framework`，**当前 PR 分支在途待人工审阅合并，尚未合入 `main`**）完成**面向研究者的「研究想法 / 自有数据」双入口、`ClinicalTrials.gov` 四维 PICO-T 目标 RCT 实时核验与「真项目 (`user_cohort`) / 无数据模拟预演 (`simulated_cohort`) / 合成基准 (`synthetic_only`)」双轨 TTE 工作台**升级。
+- **GitHub `main` 基线与当前分支（2026-11-30）**：本 PR 从 `origin/main` [`004508de`](https://github.com/qitong/EmulatRx/commit/004508de46d0408468edb915dc7ef4a14a24ea51) 切出 `qitong/emulatrx-e1-wizard-ccw`，关联 [Issue #27](https://github.com/qitong/EmulatRx/issues/27)。`main` 已含 [PR #18](https://github.com/qitong/EmulatRx/pull/18) 的双侧宽限期 CCW 与 [PR #23](https://github.com/qitong/EmulatRx/pull/23) 的五步单焦点向导；本 PR 仅接入 `EmulatRx-E1` 合成总体实验台，`EmulatRx-E2` 单主体视图仍待独立批准。
 - **离线自包含 HTML 版本**：同目录同步维护零外链中文离线概览页 [`docs/FEATURE_API_OVERVIEW.html`](FEATURE_API_OVERVIEW.html)。
 - **定位说明**：大模型（DeepSeek / 阿里云百炼 DashScope / 标准 OpenAI 兼容接口，未挂载密钥时 100% 自动降级为本地确定性规则引擎）仅用于解析临床想法 PICO、解读严格脱敏的表级汇总画像（**铁律：绝不向外部模型发送任何一行患者记录、个体 ID 或非白名单原始分类值**）与候选目标 RCT 排序说明；底层五维 PICO-T 对齐硬上限、倾向加权门禁、竞争风险生存估计与 P1 双侧宽限期分臂 IPCW-CCW（`emulatrx_tte.ccw`，已于 `a9f98790` 合入 `main`）100% 由确定性 `emulatrx_tte` 引擎计算。
 
 ---
 
-## 1. 仓库能力矩阵（`main` 已合入 vs 在途开放 PR #16）
+## 1. 仓库能力矩阵（历史基座与本 PR 增量）
 
 | 归属与状态 | 模块 / 能力 | 核心交付物与功能边界 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 | **`main` 已合入（`a9f98790`）** | `emulatrx_tte` 静态/地标竞争风险基座（#8/#9 → PR #10/#14） | 七要素方案校验（`emulatrx_tte.validate-protocol`）、合成竞争风险队列（`emulatrx_tte.synth`）、重叠加权/IPTW 门禁（`emulatrx_tte.diagnose`，退出码 `3` 阻断）、加权 Aalen–Johansen 双 CIF / Fine–Gray `sHR` / 原因特异 Cox `csHR` / `RR_CIF` E-value（`emulatrx_tte.estimate`、`emulatrx_tte.run-synthetic`）及 `skills/emulatrx-tte/SKILL.md` |
 | **`main` 已合入（`a9f98790`）** | `emulatrx_tte.ccw` P1 双侧宽限期 CCW（#17 → PR #18） | `tte-ccw-v1` 协议校验（`validate-ccw`）、延迟启动合成队列与反事实真值（`synth-ccw`）、对称双侧克隆 + 分臂独立 IPCW（基线依从或 `X_tv` 逐期启动风险率乘积）+ 分位数感知截尾/截尾前极值门禁 + 患者主键聚类重拟合 Bootstrap + 中文 SVG 报告（`run-ccw-synthetic`），并将遗留缺陷函数 `emulation_utils.adjust_immortal_time_bias` 收口为 `RuntimeError` |
 | **`main` 已合入（`a9f98790`）** | 私网合成预览容器基座（PR #13） | ARM64 确定性容器构建（`Dockerfile.preview`）、HTTP Basic 与 MCP Bearer 凭证隔离、非文本域合成表单与分页/打印报告基座 |
-| **当前分支待合并（PR #16 / #15）** | 双入口四步工作台 + 四维 PICO-T 对齐门禁 + 双轨 TTE | 「自有脱敏队列 / 临床研究想法」双入口（含 4 套内置样表：心肾心衰、KEYNOTE-189 免疫肺癌、CAROLINA 糖尿病心血管、FLAURA EGFR 肺癌）、实时 `ClinicalTrials.gov` 检索 + 五维 PICO-T 对齐硬上限与 `422` 确认门禁、25 MB 流式上传保护、三层脱敏 LLM 辅助、会话一键物理擦除，以及 `user_cohort` 真项目 / `simulated_cohort` 无数据模拟预演全链路 Web + REST + CLI + MCP 支持 |
+| **`main@004508de` 已合入** | 双入口五步单焦点工作台 + 五维 PICO-T 对齐门禁 + 双轨 TTE | 「自有脱敏队列 / 临床研究想法」双入口（含 4 套内置样表：心肾心衰、KEYNOTE-189 免疫肺癌、CAROLINA 糖尿病心血管、FLAURA EGFR 肺癌）、实时 `ClinicalTrials.gov` 检索 + 五维 PICO-T 对齐硬上限与 `422` 确认门禁、25 MB 流式上传保护、三层脱敏 LLM 辅助、会话一键物理擦除，以及 `user_cohort` 真项目 / `simulated_cohort` 无数据模拟预演全链路 Web + REST + CLI + MCP 支持 |
 
 ---
 
@@ -39,7 +39,7 @@
 
 | 入口层 | 具体路由 / 命令 / 函数 | 鉴权要求 | 核心输入 | 主要返回产物 |
 | --- | --- | --- | --- | --- |
-| **Web 页面** | `GET /`、`GET /protocol/new`、`POST /validate`、`POST /runs`、`GET /runs/{run_id}`、`GET /runs/{run_id}/report[?download=1]`、`GET /runs/{run_id}/artifacts/{name:path}` | HTTP Basic | 浏览器交互、四步双轨向导或合成教学表单 | 双轨四步工作台、四维 PICO-T 徽章卡片、Step-After CIF / Love Plot / 重叠图 HTML 报告与附件下载 |
+| **Web 页面** | `GET /`、`GET /protocol/new`、`POST /validate`、`POST /runs`、`GET /runs/{run_id}`、`GET /runs/{run_id}/report[?download=1]`、`GET /runs/{run_id}/artifacts/{name:path}` | HTTP Basic | 浏览器交互、五步单焦点双轨向导或合成教学表单 | 双轨五步工作台、五维 PICO-T 徽章卡片、Step-After CIF / Love Plot / 重叠图 HTML 报告与附件下载 |
 | **健康探针** | `GET /healthz` | 免鉴权（仅存活状态） | 无 | `{"status": "ok", "service": "emulatrx-dualmode-tte-workbench"}` |
 | **REST · 初始化与样表** | `GET /api/workbench/bootstrap`、`GET /api/samples/{sample_id}/download` | HTTP Basic | `sample_id`（`cardiorenal_sglt2i`、`oncology_io_nsclc`、`t2dm_cv_carolina`、`nsclc_egfr_flaura`） | LLM 模式状态、4 套内置样表元数据/CSV 字节流与 4 组临床想法预设 |
 | **REST · 会话上传与清除** | `POST /api/sessions/upload`、`POST /api/sessions/{id}/note`、`GET\|DELETE /api/cohorts/{id}`（同义路由 `/api/sessions/{id}`） | HTTP Basic | `multipart/form-data` CSV/TSV（≤25 MB，`64 KiB` 分块流式读取）或 JSON `sample_id` | `session_id`、脱敏 `CohortProfile`、领域线索 `interpretation`、`default_mapping`；`DELETE` 返回物理擦除文件与运行清单 |
@@ -92,14 +92,15 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 
 ---
 
-## 6. 主要 Branch 与关键 PR 状态（GitHub 快照：`2026-11-24`）
+## 6. 主要 Branch 与关键 PR 状态（本 PR 基线：`2026-11-30`）
 
-| Git 分支 | 当前提交 / 位置 | 关联 PR / Issue 与状态 |
+| Git 分支 | 基线 / 范围 | 状态 |
 | --- | --- | --- |
-| `main` | [`a9f98790`](https://github.com/qitong/EmulatRx/commit/a9f9879062f937e52b05fac6845571f4b1c0809d)（远端默认分支） | **已合并** [PR #4](https://github.com/qitong/EmulatRx/pull/4)、[PR #5](https://github.com/qitong/EmulatRx/pull/5)、[PR #6](https://github.com/qitong/EmulatRx/pull/6)、[PR #10](https://github.com/qitong/EmulatRx/pull/10)（[#8](https://github.com/qitong/EmulatRx/issues/8)）、[PR #12](https://github.com/qitong/EmulatRx/pull/12)（[#11](https://github.com/qitong/EmulatRx/issues/11)）、[PR #13](https://github.com/qitong/EmulatRx/pull/13)、[PR #14](https://github.com/qitong/EmulatRx/pull/14)（[#9](https://github.com/qitong/EmulatRx/issues/9)）及 **[PR #18](https://github.com/qitong/EmulatRx/pull/18)（[#17](https://github.com/qitong/EmulatRx/issues/17) P1 双侧宽限期治疗克隆–删失–加权 CCW，合并提交 `a9f98790`）** |
-| `qitong/emulatrx-dualmode-rct-workbench` | **当前 PR 分支**（已同步合入 `origin/main` [`a9f98790`](https://github.com/qitong/EmulatRx/commit/a9f9879062f937e52b05fac6845571f4b1c0809d)） | 关联开放 **[PR #16](https://github.com/qitong/EmulatRx/pull/16)**（[#15](https://github.com/qitong/EmulatRx/issues/15) 双入口、四维 PICO-T 目标 RCT 匹配与真/模双轨 TTE 工作台）；**当前分支在途待审阅合并，尚未合入 `main`** |
-| `qitong/emulatrx-p1-grace-period-ccw` 及早期功能分支 | 远端已合并历史分支 | 对应 [PR #18](https://github.com/qitong/EmulatRx/pull/18)（`a9f98790`）及 [PR #4](https://github.com/qitong/EmulatRx/pull/4)–[#14](https://github.com/qitong/EmulatRx/pull/14) **均已合并关闭**；`v1-codebase.ipynb` 与 `environment.yml` 按拍板保持冻结不修改 |
+| `main` | `004508de46d0408468edb915dc7ef4a14a24ea51`；包含 PR #18 的双侧宽限期 CCW 与 PR #23 的五步单焦点向导 | 已合入基线 |
+| `qitong/emulatrx-e1-wizard-ccw` | Issue #27；仅 `EmulatRx-E1` 合成 CCW 总体实验台（`8–12 h`） | 本 PR 待审；不自动关闭 #27 |
+| `EmulatRx-E2` | `SYN-*` 单主体双克隆路径，独立增量 `+6–9 h` | 仅 PRD 与 Feature List 规范；待启曈确认范围、安全文案和优先级 |
 
+`v1-codebase.ipynb`、`environment.yml` 与 `emulatrx_tte/ccw.py` 数学公式保持冻结；不泛化到 `W2/M1a/M2/M3/M1b/S1/S2/L1/L2/L3`。
 ---
 
 ## 7. 五步可视化向导与秒级预检（Issue #19）
@@ -132,3 +133,16 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | 表格 | `requirements-preview.txt` 固定 `openpyxl==3.1.5`。`.xlsx` 与 CSV/TSV 走同一 `ingest_cohort_session` → `run_static_or_landmark_tte` → `get_tte_result_summary` 路径，并写出 `dualmode_report.html` |
 | 对标隔离 | `POST /api/v1/tte/benchmark` 与 MCP `benchmark_rct_and_negative_control` 通过 `runner.get(run_id)` 读取运行；阴性对照权重走同一命名空间的运行目录。lisi 不能对标 zhangsan 的 `run_id`，得到 `RUN_NOT_FOUND` / `404` |
 | stdio | `python -m emulatrx_tte mcp-serve --user-namespace <slug>`，也可用环境变量 `EMULATRX_DEFAULT_USER_NAMESPACE` |
+
+## EmulatRx-E1：五步向导合成宽限期 CCW 总体实验台（Issue #27，本 PR 范围）
+
+本节描述 `origin/main@004508de` 之上的 `qitong/emulatrx-e1-wizard-ccw` 扩展。五步向导仅在 `simulated_cohort` 中提供 `synthetic_only` 纯合成入口；第 3 步配置宽限期 `[0,g]`、期别步长、随访终点、固定种子与零效应/保护效应预设，第 4 步显示双克隆删失人数、分臂稳定化 IPCW 权重和门禁，第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG 与粗分析 → 1:1 PSM → CCW 三阶对比。所有结果均为 `SYN-*` 教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径视图属独立待确认的 `EmulatRx-E2`，本 PR 无实现。
+
+| 入口 / 开关 | 输入与行为 | 返回 / 拦截 |
+| --- | --- | --- |
+| `POST /api/v1/tte/ccw/run-synthetic` | Web Basic 或命名空间绑定 Bearer；JSON 可含 `source_mode=synthetic_only`、`scenario=null_effect\|protective_effect`、`grace_period_days`（默认 60）、`period_length_days`（默认 10）、`max_followup_days`（默认 180）、`evaluation_horizons_days`、`cases`（300–3000，默认 1800）、`bootstrap_iterations`（10–200，默认 40）、`seed`（默认 20261130）及 `diagnostic_gates`。复用已审计 `run_ccw_synthetic_pipeline()`；不改动 CCW 数学公式。 | HTTP 200：`run_id`、`gate_status`、`attrition`、`diagnostics`；门禁通过时附 `ccw_estimates`、`clinical_comparison_ladder`、`curves` 与报告链接。 |
+| `EMULATRX_ENABLE_WIZARD_CCW` | 默认开启；设为 `0`、`false`、`off` 或 `no` 时隐藏页面入口，并在 `/api/workbench/bootstrap` 返回 `wizard_ccw_enabled=false`。 | 端点 HTTP 503 `WIZARD_CCW_FEATURE_DISABLED`。 |
+| 合成与时间窗门禁 | 拒绝 `user_cohort` 会话、上传行或非 `SYN-*` 标识；校验 `0<g<H`、正期别步长与各时点整除关系。 | HTTP 400 `SYNTHETIC_ONLY_VIOLATION`、`INVALID_TIMELINE_WINDOW`；样本/种子超限为 `INVALID_SIMULATION_BOUNDS`。 |
+| 诊断失败关闭 | `exit_code=3`，包括 `PRE_TRUNCATION_WEIGHT_EXCEEDED`、`ESS_RATIO_BELOW_MIN`、`UNCENSORED_BELOW_MIN`、`POST_GRACE_SMD_EXCEEDS_MAX`。 | 仍返回删失人数、权重及失败原因；`ccw_estimates`、`clinical_comparison_ladder`、`curves` 全部为 `null`，页面强制红灯阻断。 |
+
+独立回归：`tests/test_wizard_ccw.py`（2 个完全合成正例、4 个反例），由 `Synthetic preview service` 工作流执行；`Synthetic template contract` 保持原有 CCW 数学回归。详细设计见 [EmulatRx-E PRD](EmulatRx-E-Wizard-CCW-PRD-2026-11-30.md) 与 [Feature List](EmulatRx-E-Feature-List-2026-11-30.md)。

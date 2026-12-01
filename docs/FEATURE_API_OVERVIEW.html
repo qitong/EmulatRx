@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-11-24）</title>
+  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-11-30）</title>
   <style>
     :root {
       --ink: #162e2a;
@@ -138,8 +138,8 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: a9f98790（含 PR #18 P1 宽限期 CCW 已合并）</span>
-      <span class="badge badge-pr">在途待合并: PR #16 双入口四维 PICO-T 工作台（change_class=framework）</span>
+      <span class="badge badge-main">main 基线: 004508de（含 PR #18 CCW 与 PR #23 五步向导）</span>
+      <span class="badge badge-pr">本 PR: EmulatRx-E1 合成宽限期 CCW 总体实验台（Issue #27）</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
     <h1>qitong/EmulatRx · 功能、核心 API 与自动化测试矩阵概览</h1>
@@ -148,21 +148,21 @@
     </p>
   </header>
 
-  <h2>1. 仓库能力矩阵（<code>main</code> 已合入 vs 在途开放 PR #16）</h2>
+  <h2>1. 仓库能力矩阵（<code>main</code> 已合入与本 PR 增量）</h2>
   <div class="grid-2">
     <div class="card card-merged">
-      <h3>✅ 已合入 <code>main</code>（<code>a9f98790</code>）</h3>
+      <h3>✅ 已合入 <code>main</code>（<code>004508de</code>）</h3>
       <ul>
         <li><strong>标准库合成契约与公开来源收据（<code>emulatrx_demo</code>，PR #4/#5/#6）</strong>：零第三方依赖 <code>validate</code> / <code>demo</code> 与公开 <code>ClinicalTrials.gov</code> 12 键双 SHA-256 来源收据 <code>metadata</code>。</li>
         <li><strong>七要素静态/地标竞争风险 TTE 引擎（<code>emulatrx_tte</code>，PR #10/#14）</strong>：<code>emulatrx_tte.validate-protocol</code>、<code>emulatrx_tte.synth</code>、<code>emulatrx_tte.diagnose</code>（重叠加权/IPTW 正值性·ESS·|SMD| 门禁，退出码 <code>3</code> Fail-Closed）、<code>emulatrx_tte.estimate</code> 与 <code>emulatrx_tte.run-synthetic</code>（加权 Aalen–Johansen 双 CIF、Fine–Gray <code>sHR</code>、原因特异 Cox <code>csHR_1</code>/<code>csHR_2</code>、时点 <code>RD</code>/<code>RR_CIF</code> 与 E-value 并列输出）及外部技能规范 <code>skills/emulatrx-tte/SKILL.md</code>。</li>
-        <li><strong>P1 双侧宽限期治疗克隆–删失–加权模块（<code>emulatrx_tte.ccw</code>，#17 / PR #18）</strong>：<code>validate-ccw</code>、<code>synth-ccw</code>、<code>run-ccw-synthetic</code>（<code>tte-ccw-v1</code> 对称双侧克隆、分臂独立稳定化 IPCW——仅基线协变量时拟合宽限期边界依从 Logistic、声明 <code>time_varying_covariates</code> <code>X_tv</code> 时在无期后治疗–混杂反馈边界下拟合逐期决策前启动风险率乘积——分位数感知截尾与截尾前极值门禁、克隆前患者主键聚类重拟合 Bootstrap 及自包含中文 SVG 报告 <code>ccw_preview_report.html</code>），并收口遗留缺陷函数 <code>emulation_utils.adjust_immortal_time_bias</code> 为显式 <code>RuntimeError</code>。</li>
+        <li><strong>P1 双侧宽限期治疗克隆–删失–加权模块（<code>emulatrx_tte.ccw</code>，#17 / PR #18，历史合并提交 <code>a9f98790</code>）</strong>：<code>validate-ccw</code>、<code>synth-ccw</code>、<code>run-ccw-synthetic</code>（<code>tte-ccw-v1</code> 对称双侧克隆、分臂独立稳定化 IPCW——仅基线协变量时拟合宽限期边界依从 Logistic、声明 <code>time_varying_covariates</code> <code>X_tv</code> 时在无期后治疗–混杂反馈边界下拟合逐期决策前启动风险率乘积——分位数感知截尾与截尾前极值门禁、克隆前患者主键聚类重拟合 Bootstrap 及自包含中文 SVG 报告 <code>ccw_preview_report.html</code>），并收口遗留缺陷函数 <code>emulation_utils.adjust_immortal_time_bias</code> 为显式 <code>RuntimeError</code>。</li>
         <li><strong>私网合成预览容器基座（PR #13）</strong>：ARM64 容器构建（<code>Dockerfile.preview</code>）与 Web / MCP 双凭证分离基座。</li>
       </ul>
     </div>
     <div class="card card-inflight">
-      <h3>🟣 在途开放待审（PR #16 / Issue #15，<code>qitong/emulatrx-dualmode-rct-workbench</code>）</h3>
+      <h3>✅ 已合入基线：双入口五步工作台（PR #23）</h3>
       <ul>
-        <li><strong>研究者双入口四步中文工作台</strong>：路径一「上传脱敏 CSV/TSV 或一键载入 4 套真实临床表头样表（心肾心衰 1,500 例、KEYNOTE-189 肺癌免疫 1,200 例、CAROLINA 糖尿病心血管 1,400 例、FLAURA EGFR 肺癌 1,200 例）」→ 🟢 真项目分析报告（<code>user_cohort</code>）；路径二「中文临床研究想法」→ 🟣 无数据模拟可行性预演报告（<code>simulated_cohort</code>，含预设 DGP 真值恢复对比表）。</li>
+        <li><strong>研究者双入口五步中文工作台</strong>：路径一「上传脱敏 CSV/TSV 或一键载入 4 套真实临床表头样表（心肾心衰 1,500 例、KEYNOTE-189 肺癌免疫 1,200 例、CAROLINA 糖尿病心血管 1,400 例、FLAURA EGFR 肺癌 1,200 例）」→ 🟢 真项目分析报告（<code>user_cohort</code>）；路径二「中文临床研究想法」→ 🟣 无数据模拟可行性预演报告（<code>simulated_cohort</code>，含预设 DGP 真值恢复对比表）。</li>
         <li><strong>实时 <code>ClinicalTrials.gov</code> API v2 检索与五维 PICO-T 对齐门禁（<code>rct_matcher.py</code>）</strong>：逐候选核验研究设计与健康人/PK 排除（<code>NCT00842556</code> 硬上限 <code>0.20</code>）、目标人群适应证（严格在 <code>Exclusion Criteria</code> / <code>排除标准</code> 之前提取正向纳入人群，缺关键合并症上限 <code>0.55</code>）、双臂全方案活性药物集合严格相等、主要终点临床事件 vs 短期替代生物标志物（如 <code>NCT03959501</code> 24 周血酮变化硬上限 <code>0.48</code>）及随访时间窗充足度；在大模型重排后再次执行硬上限锁，渲染四维中文状态胶囊，并对一切非 <code>protocol_aligned</code> 试验执行 <code>422</code> 显式知情确认门禁。</li>
         <li><strong>三层隐私安全 LLM 辅助与会话一键物理清除</strong>：<code>25 MB</code>（<code>64 KiB</code> 流式分块）上传上限保护、个体记录 0 外发隐私拦截器与无条件全盘清扫派生运行的会话物理删除。</li>
       </ul>
@@ -219,8 +219,8 @@
         <tr>
           <td><strong>Web 交互路由</strong></td>
           <td><code>GET /</code> · <code>GET /protocol/new</code> · <code>POST /validate</code> · <code>POST /runs</code> · <code>GET /runs/{id}</code> · <code>GET /runs/{id}/report[?download=1]</code> · <code>GET /runs/{id}/artifacts/{name}</code> · <code>GET /healthz</code></td>
-          <td>浏览器四步向导操作或固定七要素合成表单字段</td>
-          <td>四步双轨工作台 HTML、四维状态徽章候选卡片、Step-After CIF / Love Plot / 倾向重叠 SVG、可打印独立 HTML 报告及受控白名单产物下载</td>
+          <td>浏览器五步向导操作或固定七要素合成表单字段</td>
+          <td>五步双轨工作台 HTML、四维状态徽章候选卡片、Step-After CIF / Love Plot / 倾向重叠 SVG、可打印独立 HTML 报告及受控白名单产物下载</td>
         </tr>
         <tr>
           <td><strong>REST · 样表与会话</strong></td>
@@ -370,6 +370,18 @@
   <p>离线步骤说明见 <a href="WORKBUDDY_MCP_SETUP.html"><code>docs/WORKBUDDY_MCP_SETUP.html</code></a>。<code>EMULATRX_MCP_USER_TOKENS_FILE</code>（<code>{"zhangsan": "&lt;token&gt;", "lisi": "&lt;token&gt;"}</code>）把每位同事的 Bearer 绑定到 <code>/data/tte/users/&lt;user&gt;/</code>。可选 <code>X-EmulatRx-User: zhangsan</code> 必须与令牌一致；冒充他人返回 <code>403 USER_NAMESPACE_MISMATCH</code>。共享 Web Basic 不能进入命名用户目录。显式空头或纯空白头返回 <code>400 INVALID_USER_NAMESPACE</code>。头完全省略时使用令牌绑定的命名空间：共享 <code>MCP_TOKEN</code> 与 Web Basic 仍是 <code>default</code>，继续使用原来的 <code>sessions/</code> 与运行根目录。命名用户写入 <code>users/&lt;user_namespace&gt;/sessions</code> 与 <code>users/&lt;user_namespace&gt;/runs</code>，模式 <code>0700</code>。别人的 <code>session_id</code> / <code>run_id</code> 得到 <code>SESSION_NOT_FOUND</code> 或 <code>RUN_NOT_FOUND</code>。</p>
   <p>并发池由 <code>EMULATRX_MAX_CONCURRENT_RUNS</code>（默认 <code>8</code>，夹在 1–32）和 <code>EMULATRX_SLOT_WAIT_SECONDS</code>（默认 <code>60</code>）控制。<code>run_static_or_landmark_tte</code> 与 <code>run_grace_period_ccw</code> 在槽位耗尽并超过等待时间后才返回 <code>429 BUSY</code>。每个命名空间单独保留最多 60 个会话和 100 次运行。</p>
   <p>队列文件支持 UTF-8/GB18030 CSV、TSV 以及 <code>.xlsx</code>（<code>openpyxl==3.1.5</code>）。上传票据记录签发时的 <code>user_namespace</code>，<code>POST /api/sessions/upload-ticket/{ticket_id}</code> 本身不需要用户头。<code>stdio</code> 用 <code>python -m emulatrx_tte mcp-serve --user-namespace &lt;slug&gt;</code> 或 <code>EMULATRX_DEFAULT_USER_NAMESPACE</code>。通过门禁的运行会在运行目录写入 <code>dualmode_report.html</code>，<code>get_tte_result_summary</code> 仍返回三阶梯队与 <code>user_namespace</code>。</p>
+
+<section id="emulatrx-e1-wizard-ccw" aria-labelledby="e1-title">
+  <h2 id="e1-title">EmulatRx-E1 · 五步向导合成宽限期 CCW 总体实验台（Issue #27，本 PR 范围）</h2>
+  <p>基于 <code>origin/main@004508de</code>，只在 <code>simulated_cohort</code> 中提供 <code>synthetic_only</code> 入口。第 3 步配置宽限期 <code>[0,g]</code>、步长、随访、零效应/保护效应场景与固定种子；第 4 步显示双克隆删失、分臂 IPCW 权重与门禁；第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG，以及粗分析 → 1:1 PSM → CCW 三阶对比。所有数据均为 <code>SYN-*</code> 纯合成教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径属于待确认的独立 <code>EmulatRx-E2</code>，本 PR 无代码实现。</p>
+  <table><thead><tr><th>入口 / 开关</th><th>输入与行为</th><th>返回 / 拦截</th></tr></thead><tbody>
+    <tr><td><code>POST /api/v1/tte/ccw/run-synthetic</code></td><td>Web Basic 或命名空间绑定 Bearer；JSON 支持 <code>source_mode=synthetic_only</code>、<code>scenario=null_effect|protective_effect</code>、<code>grace_period_days</code>（默认 60）、<code>period_length_days</code>（默认 10）、<code>max_followup_days</code>（默认 180）、评估时点、<code>cases</code>（300–3000，默认 1800）、<code>bootstrap_iterations</code>（10–200，默认 40）、<code>seed</code>（默认 20261130）与诊断门禁；复用已审计 <code>run_ccw_synthetic_pipeline()</code>，不改动 CCW 数学公式。</td><td>HTTP 200：运行 ID、门禁、删失与诊断摘要；通过时另含效应估计、三阶对比、曲线和报告链接。</td></tr>
+    <tr><td><code>EMULATRX_ENABLE_WIZARD_CCW</code></td><td>默认开启；设为 <code>0/false/off/no</code> 时隐藏页面入口，bootstrap 的 <code>wizard_ccw_enabled=false</code>。</td><td>HTTP 503 <code>WIZARD_CCW_FEATURE_DISABLED</code>。</td></tr>
+    <tr><td>输入门禁</td><td>拒绝 user_cohort 会话、上传行和非 <code>SYN-*</code> 标识；要求 <code>0&lt;g&lt;H</code> 且各时点被期别步长整除。</td><td>HTTP 400 <code>SYNTHETIC_ONLY_VIOLATION</code>、<code>INVALID_TIMELINE_WINDOW</code>；规模超限为 <code>INVALID_SIMULATION_BOUNDS</code>。</td></tr>
+    <tr><td>诊断失败关闭</td><td>退出码 3，包括 <code>PRE_TRUNCATION_WEIGHT_EXCEEDED</code>、<code>ESS_RATIO_BELOW_MIN</code>、<code>UNCENSORED_BELOW_MIN</code>、<code>POST_GRACE_SMD_EXCEEDS_MAX</code>。</td><td>仅提供双克隆删失、权重和失败原因；<code>ccw_estimates</code>、<code>clinical_comparison_ladder</code>、<code>curves</code> 全部为 null，页面红灯阻断。</td></tr>
+  </tbody></table>
+  <p>独立回归：<code>tests/test_wizard_ccw.py</code>（2 个完全合成正例、4 个反例），由 <code>Synthetic preview service</code> 工作流执行；<code>Synthetic template contract</code> 保持原有数学回归。详细设计见仓库内 <code>docs/EmulatRx-E-Wizard-CCW-PRD-2026-11-30.md</code> 与 <code>docs/EmulatRx-E-Feature-List-2026-11-30.md</code>。</p>
+</section>
 </main>
 </body>
 </html>

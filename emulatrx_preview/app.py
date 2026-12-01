@@ -43,6 +43,12 @@ from .tte_runner import TTERunner
 from .user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, USER_NAMESPACE_RE, presented_user_namespace
 from .tte_views import cohort_view, form, report_view, result_view, review_view
 from .web_protocol import FIELD_NAMES, FormError, protocol_from_fields
+from .wizard_ccw import (
+    execute_wizard_ccw_synthetic,
+    is_wizard_ccw_enabled,
+    render_ccw_run_or_blocked_html,
+    wizard_ccw_disabled_payload,
+)
 
 
 UPLOAD_READ_CHUNK_BYTES = 65536
@@ -282,6 +288,7 @@ async def api_workbench_bootstrap(request):
             "llm_status": get_llm_status(),
             "samples": list(SAMPLE_COHORT_SPECS.values()),
             "ideas": list(CLINICAL_IDEA_PRESETS),
+            "wizard_ccw_enabled": is_wizard_ccw_enabled(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -801,9 +808,19 @@ def _render_dualmode_or_ccw(result: dict, *, standalone_report: bool = False) ->
         try:
             return render_dualmode_run_view(result, runner.root, standalone_report=standalone_report)
         except KeyError:
-            report = _ccw_report_html(str(result.get("run_id") or ""))
+            run_id_str = str(result.get("run_id") or "")
+            report = _ccw_report_html(run_id_str)
             if report is not None:
                 return report
+            if kind == "grace_period_ccw" and run_id_str:
+                try:
+                    return render_ccw_run_or_blocked_html(
+                        runner._path(run_id_str),
+                        result,
+                        standalone_report=standalone_report,
+                    )
+                except (ContractError, OSError, ValueError):
+                    pass
             return f"<p>运行状态：{html.escape(str(result.get('state') or ''))}</p>"
     return render_dualmode_run_view(result, runner.root, standalone_report=standalone_report)
 
@@ -834,7 +851,22 @@ async def api_get_dual_run(request):
 
 
 async def home(request):
-    return page(workbench_home_view())
+    return page(workbench_home_view(wizard_ccw_enabled=is_wizard_ccw_enabled()))
+
+
+async def api_v1_tte_ccw_run_synthetic(request):
+    if not is_wizard_ccw_enabled():
+        return JSONResponse(
+            wizard_ccw_disabled_payload(),
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        payload = await _read_json_body(request, max_bytes=64 * 1024)
+        response_data = execute_wizard_ccw_synthetic(payload, runner)
+        return JSONResponse(response_data, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
 
 
 async def api_v1_tte_benchmark(request):
@@ -997,6 +1029,7 @@ inner = Starlette(
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),
+        Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
         Route("/protocol/new", new_protocol),
         Route("/protocol/edit", edit_protocol, methods=["POST"]),
         Route("/validate", validate_form, methods=["POST"]),
