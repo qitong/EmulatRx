@@ -4,8 +4,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +18,7 @@ from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 ENDPOINT = '/api/v1/tte/ccw/run-synthetic'
+WIZARD_JS = ROOT / 'emulatrx_preview' / 'wizard_ccw_ui.js'
 
 
 class WizardCcwTests(unittest.TestCase):
@@ -45,6 +49,40 @@ class WizardCcwTests(unittest.TestCase):
 
     def post(self, data):
         return self.client.post(ENDPOINT, headers=self.auth, json=data)
+
+    def test_curve_legends_distinguish_naive_groups_from_ccw_strategies(self):
+        source = WIZARD_JS.read_text(encoding='utf-8')
+        page = self.client.get('/', headers=self.auth).text
+        naive_call = "'朴素事后分组：不朽时间偏倚 CIF', '事后未启动组', '事后曾启动组'"
+        ccw_call = "'双侧 CCW 校正：分臂 CIF', '策略 0：始终未启动', '策略 1：宽限期内启动'"
+        for rendered in (source, page):
+            self.assertIn(naive_call, rendered)
+            self.assertIn(ccw_call, rendered)
+            self.assertIn('${escHtml(label0)}', rendered)
+            self.assertIn('${escHtml(label1)}', rendered)
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node.js unavailable for runtime SVG legend assertion')
+        smoke = r'''
+const fs = require('fs'), vm = require('vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const context = {escHtml: s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')};
+vm.createContext(context);
+vm.runInContext(source, context);
+const rows = [{time_day:0,a:0,b:0},{time_day:10,a:0.1,b:0.2}];
+const naive = context.ccwCurveSvg(rows, 'a', 'b', '朴素图', '事后未启动组', '事后曾启动组');
+const corrected = context.ccwCurveSvg(rows, 'a', 'b', 'CCW 图', '策略 0：始终未启动', '策略 1：宽限期内启动');
+process.stdout.write(JSON.stringify({naive, corrected}));
+'''
+        run = subprocess.run([node, '-e', smoke, str(WIZARD_JS)], capture_output=True, text=True, check=True)
+        legends = json.loads(run.stdout)
+        self.assertIn('事后未启动组', legends['naive'])
+        self.assertIn('事后曾启动组', legends['naive'])
+        self.assertNotIn('策略 0：始终未启动', legends['naive'])
+        self.assertIn('策略 0：始终未启动', legends['corrected'])
+        self.assertIn('策略 1：宽限期内启动', legends['corrected'])
+        self.assertNotIn('事后曾启动组', legends['corrected'])
 
     def test_positive_1_null_effect_immortal_time_debiasing(self):
         home = self.client.get('/', headers=self.auth)

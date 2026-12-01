@@ -35,7 +35,7 @@
      ```
      `clones_df` 被下划线 `_` 显式丢弃，从未序列化为磁盘文件，也未写入 `run_manifest.json`。
 2. **`_fit_arm_specific_ipcw_and_aj()`（`emulatrx_tte/ccw.py:1877-2127`）不持久化个体期别权重**：
-   - 分臂纵向依从模型在 `L1930-2019` 中计算 `(N, K)` 维内存矩阵 `R1`、`W1`、`W1_pre_trunc`、`R0`、`W0`、`W0_pre_trunc`，随即在 `L2020-2126` 聚合为群体加权 Aalen–Johansen CIF 曲线与分位数摘要（`stabilized_weight_summary`），未将每个 `SYN-*` 克隆在期别 $k=1,\dots,K$ 的分子/分母依从概率与稳定化权重回写到个体记录。
+   - 函数完整区间为 `L1877-2127`：在 `L1900`、`L1903` 构造策略 1 的 `(N, K)` 风险集 `R1` 与权重 `W1`，在 `L2015`、`L2061` 构造策略 0 的 `R0` 与 `W0`；两臂截尾前权重分别复制于 `L1997` 与 `L2073`，再于 `L2109-2110` 聚合为群体加权 Aalen–Johansen CIF 曲线。分位数摘要由后续 `_evaluate_ccw_diagnostic_gates()` 生成（`L2468-2477`），个体期别概率与权重并未回写到 `SYN-*` 记录。
 3. **`run_ccw_synthetic_pipeline()`（`L3186-3279`）、`_populate_blocked()`（`L3389-3430`）与 `_populate_passed()`（`L3718-3777`）现有落盘全集**：
    - 门禁阻断（`exit_code == 3`）落盘：`PURPOSE.txt`、`cohort.csv`、`dgp_truth.json`、（可选 `person_period_covariates.csv`）、`normalized_protocol.json`、`ccw_attrition.json`、`ccw_diagnostics.json`、`balance_post_grace.csv`、`run_manifest.json`（含 `output_sha256`）。
    - 门禁通过（`exit_code == 0`）额外落盘：`protocol_check_report.md`、`ccw_estimates.json`（已在 `L3640-3650` 调用 `attach_ccw_ladder()` 注入 `clinical_comparison_ladder` 与 `what_tte_controlled_beyond_psm`）、`curves/ccw_cif_curves.csv`、`curves/naive_cif_curves.csv`、`audit_report.md`、`ccw_preview_report.html`。
@@ -115,7 +115,7 @@
 > **重要边界声明**：以下 `4.1–4.3` 为 `EmulatRx-E2`（保守增量 `6–9 h`）的完整设计契约与待确认事项；**本 PR 不包含任何 `E2` 后端或前端代码实现**。
 
 ### 4.1 拟议后端数据契约（`ccw_subject_trajectories.json` + 只读查询路由）
-1. **落盘文件**：在 `run_grace_period_ccw()` 组装阶段（仅当显式启用或合成教学模式下），由内存 `clones_df`（`ccw.py:1583-1613`）与期别矩阵 `(R1, W1, R0, W0)`（`ccw.py:1930-2019`）导出结构化只读文件 `ccw_subject_trajectories.json`，并写入 `run_manifest.json` 的 `output_paths` 与 `output_sha256`：
+1. **落盘文件**：在 `run_grace_period_ccw()` 组装阶段（仅当显式启用或合成教学模式下），由内存 `clones_df`（`ccw.py:1583-1613`）与 `_fit_arm_specific_ipcw_and_aj()`（`ccw.py:1877-2127`）返回的期别矩阵 `(R1, W1, R0, W0)`（`R1:1900`、`W1:1903`、`R0:2015`、`W0:2061`，返回于 `2112-2127`）导出结构化只读文件 `ccw_subject_trajectories.json`，并写入 `run_manifest.json` 的 `output_paths` 与 `output_sha256`：
    ```json
    {
      "schema_version": "tte-ccw-subject-trajectory-v1",

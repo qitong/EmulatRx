@@ -42,7 +42,7 @@
 
 | Deferred ID | 拟议模块 | 暂缓功能描述 | 拆卡原因与前置依赖 | 本 PR 状态 |
 | --- | --- | --- | --- | --- |
-| `E2-DEF-01` | `emulatrx_tte/ccw.py`（只读轨迹导出层） | 从 `clone_and_censor()`（`L1583-1613`）与 `_fit_arm_specific_ipcw_and_aj()`（`L1930-2019`）导出代表性 `SYN-*` 个体双克隆行与期别 `(k, R_k, W_k)` 至 `ccw_subject_trajectories.json`，并写入 `run_manifest.json` `output_sha256` | 当前 `run_grace_period_ccw()` 在 `L3319` 丢弃 `clones_df`（`_`），磁盘无个体轨迹真源（预计 `2.5–3.5 h`） | **暂缓（仅 PRD 规范）** |
+| `E2-DEF-01` | `emulatrx_tte/ccw.py`（只读轨迹导出层） | 从 `clone_and_censor()`（`L1583-1613`）与 `_fit_arm_specific_ipcw_and_aj()`（`L1877-2127`；`R0:L2015`、`W0:L2061`）导出代表性 `SYN-*` 个体双克隆行与期别 `(k, R_k, W_k)` 至 `ccw_subject_trajectories.json`，并写入 `run_manifest.json` `output_sha256` | 当前 `run_grace_period_ccw()` 在 `L3319` 丢弃 `clones_df`（`_`），磁盘无个体轨迹真源（预计 `2.5–3.5 h`） | **暂缓（仅 PRD 规范）** |
 | `E2-DEF-02` | `emulatrx_preview/dualmode_views.py`, `app.py` | 只读查询路由与双泳道 `SYN-*` SVG 时间轴组件（切换早期共享事件 / 宽限期内启动 / 逾期未启动三类原型，展示人工删失时刻与期别 IPCW 气泡） | 需新建双泳道个体时间轴交互与无障碍 SVG（预计 `2.5–3.5 h`） | **暂缓（仅 PRD 规范）** |
 | `E2-DEF-03` | `emulatrx_preview/dualmode_views.py`, `tests/` | 防个体反事实 / 防 ITE 误读强制安全横幅、禁止单主体疗效差值计算及 `E2-P1..N2` 合成正反单测 | 需启曈先拍板防误读措辞与开放粒度（预计 `1.0–2.0 h`） | **暂缓（仅 PRD 规范）** |
 

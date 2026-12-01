@@ -146,7 +146,7 @@ function renderCcwStep4(d) {
     return `<text x="8" y="${y+10}" font-size="11">${escHtml(r.covariate)}</text><rect x="235" y="${y-3}" width="${before}" height="10" fill="#f59e0b"/><rect x="235" y="${y+10}" width="${after}" height="10" fill="#0f766e"/>`;
   }).join('')}</svg><p>橙色：加权前；绿色：加权后。门禁阈值 ${ccwFmt(gates.max_post_grace_smd)}。</p></div>`;
 }
-function ccwCurveSvg(rows, key0, key1, title) {
+function ccwCurveSvg(rows, key0, key1, title, label0, label1) {
   if (!Array.isArray(rows) || rows.length < 2) return '<p>曲线不可用。</p>';
   const maxDay = Math.max(...rows.map(r => Number(r.time_day) || 0), 1);
   const x = r => 42 + 520 * Number(r.time_day) / maxDay;
@@ -154,7 +154,7 @@ function ccwCurveSvg(rows, key0, key1, title) {
   const path = key => rows.map((r,i) => i
     ? `H${x(r).toFixed(1)} V${y(r,key).toFixed(1)}`
     : `M${x(r).toFixed(1)},${y(r,key).toFixed(1)}`).join(' ');
-  return `<div class="chart-card"><h3>${escHtml(title)}</h3><svg viewBox="0 0 600 270" role="img" aria-label="${escHtml(title)}"><line x1="42" y1="220" x2="562" y2="220" stroke="#64748b"/><line x1="42" y1="48" x2="42" y2="220" stroke="#64748b"/><path d="${path(key0)}" fill="none" stroke="#7c3aed" stroke-width="3"/><path d="${path(key1)}" fill="none" stroke="#0f766e" stroke-width="3"/><text x="42" y="250" font-size="12">t₀=0</text><text x="510" y="250" font-size="12">${maxDay}d</text><text x="75" y="32" fill="#7c3aed" font-size="12">■ 策略 0 / 未启动</text><text x="320" y="32" fill="#0f766e" font-size="12">■ 策略 1 / 曾启动</text></svg></div>`;
+  return `<div class="chart-card"><h3>${escHtml(title)}</h3><svg viewBox="0 0 600 270" role="img" aria-label="${escHtml(title)}"><line x1="42" y1="220" x2="562" y2="220" stroke="#64748b"/><line x1="42" y1="48" x2="42" y2="220" stroke="#64748b"/><path d="${path(key0)}" fill="none" stroke="#7c3aed" stroke-width="3"/><path d="${path(key1)}" fill="none" stroke="#0f766e" stroke-width="3"/><text x="42" y="250" font-size="12">t₀=0</text><text x="510" y="250" font-size="12">${maxDay}d</text><text x="75" y="32" fill="#7c3aed" font-size="12">■ ${escHtml(label0)}</text><text x="320" y="32" fill="#0f766e" font-size="12">■ ${escHtml(label1)}</text></svg></div>`;
 }
 function renderCcwStep5(d) {
   const body = ccwEl('ccw-step5-body');
@@ -166,7 +166,13 @@ function renderCcwStep5(d) {
   const t1 = ladder.tier_1_unadjusted_crude || {}, t2 = (ladder.tier_2_conventional_ps || {}).psm_1to1 || {}, t3 = ladder.tier_3_target_trial_emulation || {};
   const why = d.what_tte_controlled_beyond_psm || {};
   const curves = d.curves;
-  body.innerHTML = `<div class="ccw-curve-grid">${ccwCurveSvg(curves.naive_cif, 'naive_group0_cif_event1', 'naive_group1_cif_event1', '朴素事后分组：不朽时间偏倚 CIF')}${ccwCurveSvg(curves.ccw_cif, 'strategy_0_cif_event1', 'strategy_1_cif_event1', '双侧 CCW 校正：分臂 CIF')}</div>
+  body.innerHTML = `<div class="ccw-curve-grid">${ccwCurveSvg(
+    curves.naive_cif, 'naive_group0_cif_event1', 'naive_group1_cif_event1',
+    '朴素事后分组：不朽时间偏倚 CIF', '事后未启动组', '事后曾启动组'
+  )}${ccwCurveSvg(
+    curves.ccw_cif, 'strategy_0_cif_event1', 'strategy_1_cif_event1',
+    '双侧 CCW 校正：分臂 CIF', '策略 0：始终未启动', '策略 1：宽限期内启动'
+  )}</div>
   <div class="tier-row"><div class="chart-card"><strong>① 朴素粗分析</strong><p>事后按“曾否启动”分组；RD ${ccwPercent(t1.crude_rd_cif)}，粗 HR ${ccwFmt(t1.crude_hr)}。</p></div><div class="tier-arrow">→</div><div class="chart-card"><strong>② 基线 1:1 PSM</strong><p>RD ${ccwPercent(t2.psm_rd_cif)}；基线匹配仍无法消除给药前必须存活的不朽时间。</p></div><div class="tier-arrow">→</div><div class="chart-card"><strong>③ 双侧 CCW 校正</strong><p>RD ${ccwPercent(t3.tte_rd)}；95% CI [${ccwPercent((t3.tte_rd_ci_95 || [])[0])}, ${ccwPercent((t3.tte_rd_ci_95 || [])[1])}]。</p></div></div>
   <div class="notice"><strong>白话归因：</strong>${escHtml(why.clinician_takeaway_zh || '双侧克隆从同一时间零点比较策略，人工删失和按期加权处理宽限期不朽时间。')}</div>
   <p><a href="${escHtml(d.report_download_url)}">下载独立离线 HTML 审计报告</a> · <a href="${escHtml(d.run_url)}">查看运行详情</a></p>`;
