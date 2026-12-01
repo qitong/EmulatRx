@@ -170,6 +170,97 @@ process.stdout.write(JSON.stringify({card, rejected}));
         self.assertIn("&lt;img", rejected)
         self.assertNotIn("<img", rejected)
 
+    def test_subject_requests_drop_stale_and_mismatched_payloads(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js unavailable for delayed subject-response assertion")
+        smoke = r"""
+const fs = require('fs'), vm = require('vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const shaA = 'a'.repeat(64), shaB = 'b'.repeat(64), shaBad = 'c'.repeat(64);
+const queue = [];
+const context = {
+  escHtml: s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'),
+  paints: 0,
+  STATE: {mode: 'simulated_cohort', simDesignMode: 'grace_period_ccw', ccwResult: null, ccwSubjectTimeline: null, ccwSubjectIndex: null},
+  isCcwActive: function() { return context.STATE.mode === 'simulated_cohort' && context.STATE.simDesignMode === 'grace_period_ccw' && !!context.STATE.ccwResult; },
+  invalidateDownstream() {},
+  fetch(url) {
+    return new Promise(resolve => {
+      queue.push({url, resolve: body => resolve({ok: body.ok !== false, json: async () => body.payload})});
+    });
+  }
+};
+context.renderCcwStep4 = () => { context.paints += 1; };
+context.renderCcwStep5 = () => { context.paints += 1; };
+vm.createContext(context);
+vm.runInContext(source, context);
+context.renderCcwStep4 = () => { context.paints += 1; };
+context.renderCcwStep5 = () => { context.paints += 1; };
+function detail(runId, sha, sid) {
+  return {
+    synthetic_only: true, run_id: runId, protocol_sha256: sha, gate_status: 'blocked',
+    grace_period_days: 60, max_followup_days: 180,
+    subject: {
+      subject_id: sid, fate: 'admin_censored', label_zh: sid,
+      observed: {initiation_day: null, duration_day: 30, event_code: 0},
+      clones: {
+        initiate_within_grace: {clone_arm: 1, T_clone: 30, event_clone: 0, artificial_censored: 0, censor_period: null, last_uncensored_period: 3, period_trace: []},
+        never_initiate: {clone_arm: 0, T_clone: 30, event_clone: 0, artificial_censored: 0, censor_period: null, last_uncensored_period: 3, period_trace: []}
+      }
+    }
+  };
+}
+const oldRun = {run_id: 'oldrun', protocol_sha256: shaA};
+const newRun = {run_id: 'newrun', protocol_sha256: shaB};
+context.STATE.ccwResult = oldRun;
+const stale = context.openCcwSubject('SYN-000001');
+context.invalidateDownstream();
+context.STATE.ccwResult = newRun;
+context.STATE.ccwSubjectTimeline = 'KEEP_NEW';
+const paintsAfterSwitch = context.paints;
+queue[0].resolve({ok: true, payload: detail('oldrun', shaA, 'SYN-000001')});
+stale.then(() => {
+  if (context.STATE.ccwSubjectTimeline !== 'KEEP_NEW') throw new Error('stale run overwrote timeline');
+  if (String(context.STATE.ccwSubjectTimeline).includes('data-lane')) throw new Error('stale run rendered lanes');
+  if (context.paints !== paintsAfterSwitch) throw new Error('stale run repainted');
+  context.STATE.ccwResult = newRun;
+  const slow = context.openCcwSubject('SYN-000001');
+  const fast = context.openCcwSubject('SYN-000002');
+  const slowCall = queue[1];
+  const fastCall = queue[2];
+  fastCall.resolve({ok: true, payload: detail('newrun', shaB, 'SYN-000002')});
+  return fast.then(() => {
+    const kept = context.STATE.ccwSubjectTimeline;
+    if (!kept.includes('SYN-000002') || !kept.includes('data-lane="strategy-1"')) throw new Error('fast subject missing');
+    slowCall.resolve({ok: true, payload: detail('newrun', shaB, 'SYN-000001')});
+    return slow.then(() => {
+      if (context.STATE.ccwSubjectTimeline !== kept) throw new Error('slow subject overwrote fast subject');
+      if (context.STATE.ccwSubjectTimeline.includes('>SYN-000001<') || context.STATE.ccwSubjectTimeline.includes('SYN-000001 ·')) throw new Error('slow subject visible');
+      const mismatched = context.openCcwSubject('SYN-000114');
+      queue[3].resolve({ok: true, payload: detail('oldrun', shaBad, 'SYN-000114')});
+      return mismatched.then(() => {
+        const rejected = context.STATE.ccwSubjectTimeline;
+        if (!rejected.includes('已拒绝绘制单主体时间轴')) throw new Error('provenance rejection missing');
+        if (rejected.includes('data-lane="strategy-1"')) throw new Error('mismatched payload rendered lanes');
+        const wrongSha = context.openCcwSubject('SYN-000153');
+        queue[4].resolve({ok: true, payload: detail('newrun', shaBad, 'SYN-000153')});
+        return wrongSha.then(() => {
+          if (context.STATE.ccwSubjectTimeline.includes('data-lane="strategy-1"')) throw new Error('wrong sha rendered lanes');
+          process.stdout.write('ok');
+        });
+      });
+    });
+  });
+}).catch(error => {
+  console.error(error);
+  process.exit(1);
+});
+"""
+        run = subprocess.run([node, "-e", smoke, str(WIZARD_JS)], capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+        self.assertEqual(run.stdout.strip(), "ok")
+
     def test_positive_four_fates_match_clone_and_censor(self):
         resp = self._run({})
         self.assertEqual(resp.status_code, 200, resp.text[:800])

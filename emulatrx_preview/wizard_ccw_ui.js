@@ -195,6 +195,7 @@ async function runWizardSyntheticCcw() {
     const d = await response.json();
     if (!response.ok) { showError(d.error || '合成 CCW 运行失败。'); return; }
     if (STATE.mode !== 'simulated_cohort' || !isCcwActive() || ccwTimelineError(readCcwConfig()) || JSON.stringify(readCcwConfig()) !== JSON.stringify(cfg)) return;
+    invalidateCcwSubjectRequests();
     STATE.ccwResult = d;
     STATE.ccwSubjectIndex = null;
     STATE.ccwSubjectTimeline = null;
@@ -269,50 +270,102 @@ function returnCcwCohortDiagnostics() {
   renderCcwStep4(saved);
   renderCcwStep5(saved);
 }
+var ccwSubjectDetailSeq = 0;
+var ccwSubjectIndexSeq = 0;
+function invalidateCcwSubjectRequests() {
+  ccwSubjectDetailSeq += 1;
+  ccwSubjectIndexSeq += 1;
+  if (typeof STATE !== 'undefined' && STATE) {
+    STATE.ccwSubjectTimeline = null;
+    STATE.ccwSubjectIndex = null;
+  }
+}
+function ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, seqNow) {
+  return Boolean(
+    isCcwActive()
+    && targetRun
+    && STATE.ccwResult === targetRun
+    && STATE.ccwResult.run_id === expectedRunId
+    && seqNow === reqSeq
+  );
+}
+function ccwDetailProvenanceMatches(payload, expectedRunId, expectedProtoSha, subjectId) {
+  return Boolean(
+    payload
+    && payload.run_id === expectedRunId
+    && typeof payload.protocol_sha256 === 'string'
+    && payload.protocol_sha256 === expectedProtoSha
+    && expectedProtoSha.length === 64
+    && payload.subject
+    && payload.subject.subject_id === subjectId
+  );
+}
 async function loadCcwSubjectIndex(d) {
   if (!isCcwActive() || !d || !d.run_id) return;
+  const targetRun = d;
+  const expectedRunId = targetRun.run_id;
+  const expectedProtoSha = targetRun.protocol_sha256 || '';
+  const reqSeq = ++ccwSubjectIndexSeq;
   try {
-    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(d.run_id) + '/subjects');
+    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(expectedRunId) + '/subjects');
     const payload = await response.json();
-    if (!isCcwActive() || STATE.ccwResult !== d) return;
-    if (!response.ok || payload.synthetic_only !== true) {
+    if (!ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, ccwSubjectIndexSeq)) return;
+    const provenanceOk = payload && payload.synthetic_only === true && payload.run_id === expectedRunId && payload.protocol_sha256 === expectedProtoSha && expectedProtoSha.length === 64;
+    if (!response.ok || !provenanceOk) {
       STATE.ccwSubjectIndex = null;
-      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: payload.error || '单主体索引不可用，未绘制时间轴。'});
+      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: (!response.ok && payload && payload.error) || '主体索引的 run_id 或 protocol_sha256 与当前运行不一致，已拒绝绘制单主体时间轴。'});
     } else {
       STATE.ccwSubjectIndex = payload;
     }
-    renderCcwStep4(d);
-    renderCcwStep5(d);
+    renderCcwStep4(targetRun);
+    renderCcwStep5(targetRun);
   } catch (error) {
-    if (!isCcwActive() || STATE.ccwResult !== d) return;
+    if (!ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, ccwSubjectIndexSeq)) return;
     STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '单主体索引读取失败，未绘制时间轴。'});
-    renderCcwStep4(d);
-    renderCcwStep5(d);
+    renderCcwStep4(targetRun);
+    renderCcwStep5(targetRun);
   }
 }
 async function openCcwSubject(subjectId) {
   if (!isCcwActive() || !STATE.ccwResult || !STATE.ccwResult.run_id) return;
+  const targetRun = STATE.ccwResult;
+  const expectedRunId = targetRun.run_id;
+  const expectedProtoSha = targetRun.protocol_sha256 || '';
   const sid = String(subjectId || '').trim();
+  const reqSeq = ++ccwSubjectDetailSeq;
   if (!/^SYN-[0-9]{6,}$/.test(sid)) {
+    if (!ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, ccwSubjectDetailSeq)) return;
     STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '只接受 SYN-* 合成主键，已拒绝绘制时间轴。'});
-    renderCcwStep4(STATE.ccwResult);
-    renderCcwStep5(STATE.ccwResult);
+    renderCcwStep4(targetRun);
+    renderCcwStep5(targetRun);
     return;
   }
-  const hash = STATE.ccwResult.protocol_sha256 ? ('?protocol_sha256=' + encodeURIComponent(STATE.ccwResult.protocol_sha256)) : '';
+  const hash = expectedProtoSha ? ('?protocol_sha256=' + encodeURIComponent(expectedProtoSha)) : '';
   try {
-    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(STATE.ccwResult.run_id) + '/subjects/' + encodeURIComponent(sid) + hash);
+    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(expectedRunId) + '/subjects/' + encodeURIComponent(sid) + hash);
     const payload = await response.json();
-    if (!isCcwActive()) return;
-    STATE.ccwSubjectTimeline = response.ok
-      ? renderCcwSubjectTimelineCard(payload)
-      : renderCcwSubjectTimelineCard({ok:false, message: payload.error || '未找到该合成主体，已拒绝绘制时间轴。'});
-    renderCcwStep4(STATE.ccwResult);
-    renderCcwStep5(STATE.ccwResult);
+    if (!ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, ccwSubjectDetailSeq)) return;
+    if (!response.ok) {
+      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: (payload && payload.error) || '未找到该合成主体，已拒绝绘制时间轴。'});
+    } else if (!ccwDetailProvenanceMatches(payload, expectedRunId, expectedProtoSha, sid)) {
+      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: 'run_id 或 protocol_sha256 与当前运行不一致，已拒绝绘制单主体时间轴。'});
+    } else {
+      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard(payload);
+    }
+    renderCcwStep4(targetRun);
+    renderCcwStep5(targetRun);
   } catch (error) {
-    if (!isCcwActive()) return;
+    if (!ccwSubjectRequestCurrent(targetRun, expectedRunId, reqSeq, ccwSubjectDetailSeq)) return;
     STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '单主体轨迹读取失败，已拒绝绘制时间轴。'});
-    renderCcwStep4(STATE.ccwResult);
-    renderCcwStep5(STATE.ccwResult);
+    renderCcwStep4(targetRun);
+    renderCcwStep5(targetRun);
   }
+}
+if (typeof invalidateDownstream === 'function' && !invalidateDownstream.ccwSubjectRequestsWrapped) {
+  var ccwInvalidateDownstream = invalidateDownstream;
+  invalidateDownstream = function(fromStep) {
+    invalidateCcwSubjectRequests();
+    return ccwInvalidateDownstream(fromStep);
+  };
+  invalidateDownstream.ccwSubjectRequestsWrapped = true;
 }
