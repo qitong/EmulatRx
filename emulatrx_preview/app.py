@@ -43,6 +43,14 @@ from .tte_runner import TTERunner
 from .user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, USER_NAMESPACE_RE, presented_user_namespace
 from .tte_views import cohort_view, form, report_view, result_view, review_view
 from .web_protocol import FIELD_NAMES, FormError, protocol_from_fields
+from .ccw_subject_trajectories import (
+    NON_COUNTERFACTUAL_NOTICE,
+    assert_requested_provenance,
+    load_trajectory_document,
+    reject_non_synthetic_request,
+    subject_detail_payload,
+    subject_index_payload,
+)
 from .wizard_ccw import (
     execute_wizard_ccw_synthetic,
     is_wizard_ccw_enabled,
@@ -854,6 +862,101 @@ async def home(request):
     return page(workbench_home_view(wizard_ccw_enabled=is_wizard_ccw_enabled()))
 
 
+_SUBJECT_ERROR_STATUS = {
+    "RUN_NOT_FOUND": 404,
+    "INVALID_RUN_ID": 404,
+    "SUBJECT_TRAJECTORY_NOT_FOUND": 404,
+    "PROTOCOL_SHA256_MISMATCH": 422,
+    "SYNTHETIC_ONLY_VIOLATION": 422,
+    "PATH_TRAVERSAL_BLOCKED": 422,
+    "CCW_TRAJECTORY_SOURCE_MISSING": 404,
+    "CCW_TRAJECTORY_DRIFT": 422,
+}
+
+
+def _subject_trajectory_error(exc: ContractError) -> JSONResponse:
+    status_http = _SUBJECT_ERROR_STATUS.get(exc.code, 422)
+    return JSONResponse(
+        {
+            "error": f"{exc.code}: {exc}",
+            "code": exc.code,
+            "error_code": exc.code,
+            "synthetic_only": True,
+            "non_counterfactual_notice": NON_COUNTERFACTUAL_NOTICE,
+            "effect_estimates_omitted": True,
+        },
+        status_code=status_http,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _ccw_run_dir_for_subject_view(run_id: str) -> Path:
+    try:
+        run_dir = runner._path(run_id)  # noqa: SLF001 - namespace-scoped containment
+    except ContractError:
+        raise
+    status_path = run_dir / "status.json"
+    if status_path.is_symlink() or not status_path.is_file():
+        raise ContractError("RUN_NOT_FOUND", "运行不存在或已清除。")
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    if status.get("kind") != "grace_period_ccw" or status.get("project_mode") != "synthetic_only":
+        raise ContractError("SYNTHETIC_ONLY_VIOLATION", "单主体克隆时间轴只接受 synthetic_only 合成 CCW 运行。")
+    if str(status.get("user_namespace") or "default") != runner._namespace():  # noqa: SLF001
+        raise ContractError("RUN_NOT_FOUND", "运行不存在或已清除。")
+    return run_dir
+
+
+def _subject_view_document(request, subject_id: str | None):
+    if not is_wizard_ccw_enabled():
+        raise ContractError("WIZARD_CCW_FEATURE_DISABLED", "五步向导合成宽限期 CCW 实验台当前已关闭。")
+    query = {key: request.query_params[key] for key in request.query_params.keys()}
+    reject_non_synthetic_request(query=query, subject_id=subject_id)
+    run_dir = _ccw_run_dir_for_subject_view(request.path_params["run_id"])
+    document = load_trajectory_document(run_dir)
+    assert_requested_provenance(document, query.get("protocol_sha256"))
+    return document
+
+
+async def api_v1_tte_ccw_subjects(request):
+    if not is_wizard_ccw_enabled():
+        return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+    try:
+        document = _subject_view_document(request, None)
+        return JSONResponse(subject_index_payload(document), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        if exc.code == "WIZARD_CCW_FEATURE_DISABLED":
+            return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+        return _subject_trajectory_error(exc)
+
+
+async def api_v1_tte_ccw_subject_detail(request):
+    if not is_wizard_ccw_enabled():
+        return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+    try:
+        subject_id = request.path_params["subject_id"]
+        document = _subject_view_document(request, subject_id)
+        return JSONResponse(subject_detail_payload(document, subject_id), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        if exc.code == "WIZARD_CCW_FEATURE_DISABLED":
+            return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+        return _subject_trajectory_error(exc)
+
+
+async def api_v1_tte_ccw_subject_trajectories(request):
+    """PRD alias: ``GET /api/v1/tte/ccw/runs/{run_id}/subject-trajectories``."""
+    if not is_wizard_ccw_enabled():
+        return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+    subject_id = request.query_params.get("subject_id")
+    try:
+        document = _subject_view_document(request, subject_id if subject_id else None)
+        payload = subject_detail_payload(document, subject_id) if subject_id else subject_index_payload(document)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        if exc.code == "WIZARD_CCW_FEATURE_DISABLED":
+            return JSONResponse(wizard_ccw_disabled_payload(), status_code=503, headers={"Cache-Control": "no-store"})
+        return _subject_trajectory_error(exc)
+
+
 async def api_v1_tte_ccw_run_synthetic(request):
     if not is_wizard_ccw_enabled():
         return JSONResponse(
@@ -1030,6 +1133,9 @@ inner = Starlette(
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),
         Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
+        Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
+        Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
+        Route("/api/v1/tte/ccw/{run_id}/subjects", api_v1_tte_ccw_subjects, methods=["GET"]),
         Route("/protocol/new", new_protocol),
         Route("/protocol/edit", edit_protocol, methods=["POST"]),
         Route("/validate", validate_form, methods=["POST"]),

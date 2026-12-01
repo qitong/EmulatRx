@@ -145,6 +145,7 @@ function renderCcwStep4(d) {
     const y = 38+i*36, before = Math.min(290, Number(r.abs_smd_unweighted)*700), after = Math.min(290, Number(r.abs_smd_weighted)*700);
     return `<text x="8" y="${y+10}" font-size="11">${escHtml(r.covariate)}</text><rect x="235" y="${y-3}" width="${before}" height="10" fill="#f59e0b"/><rect x="235" y="${y+10}" width="${after}" height="10" fill="#0f766e"/>`;
   }).join('')}</svg><p>橙色：加权前；绿色：加权后。门禁阈值 ${ccwFmt(gates.max_post_grace_smd)}。</p></div>`;
+  mountCcwSubjectExplorer(4);
 }
 function ccwCurveSvg(rows, key0, key1, title, label0, label1) {
   if (!Array.isArray(rows) || rows.length < 2) return '<p>曲线不可用。</p>';
@@ -159,7 +160,8 @@ function ccwCurveSvg(rows, key0, key1, title, label0, label1) {
 function renderCcwStep5(d) {
   const body = ccwEl('ccw-step5-body');
   if (!d.gate_passed || !d.ccw_estimates || !d.curves) {
-    body.innerHTML = `<div class="ccw-gate-pill fail" role="alert"><h3>🛑 诊断门禁阻断：禁止展示任何效应点估计</h3><p>仅可查看第 4 步诊断摘要与双侧克隆删失人数。${(d.gate_failures || []).map(f => `<br><code>${escHtml(f.code)}</code>：${escHtml(f.detail)}`).join('')}</p></div>`;
+    body.innerHTML = `<div class="ccw-gate-pill fail" role="alert"><h3>🛑 诊断门禁阻断：禁止展示任何效应点估计</h3><p>仅可查看第 4 步诊断摘要与双侧克隆删失人数。单主体泳道若打开，也只显示原始观测与删失事实。${(d.gate_failures || []).map(f => `<br><code>${escHtml(f.code)}</code>：${escHtml(f.detail)}`).join('')}</p></div>`;
+    mountCcwSubjectExplorer(5);
     return;
   }
   const ladder = d.clinical_comparison_ladder || {};
@@ -176,6 +178,7 @@ function renderCcwStep5(d) {
   <div class="tier-row"><div class="chart-card"><strong>① 朴素粗分析</strong><p>事后按“曾否启动”分组；RD ${ccwPercent(t1.crude_rd_cif)}，粗 HR ${ccwFmt(t1.crude_hr)}。</p></div><div class="tier-arrow">→</div><div class="chart-card"><strong>② 基线 1:1 PSM</strong><p>RD ${ccwPercent(t2.psm_rd_cif)}；基线匹配仍无法消除给药前必须存活的不朽时间。</p></div><div class="tier-arrow">→</div><div class="chart-card"><strong>③ 双侧 CCW 校正</strong><p>RD ${ccwPercent(t3.tte_rd)}；95% CI [${ccwPercent((t3.tte_rd_ci_95 || [])[0])}, ${ccwPercent((t3.tte_rd_ci_95 || [])[1])}]。</p></div></div>
   <div class="notice"><strong>白话归因：</strong>${escHtml(why.clinician_takeaway_zh || '双侧克隆从同一时间零点比较策略，人工删失和按期加权处理宽限期不朽时间。')}</div>
   <p><a href="${escHtml(d.report_download_url)}">下载独立离线 HTML 审计报告</a> · <a href="${escHtml(d.run_url)}">查看运行详情</a></p>`;
+  mountCcwSubjectExplorer(5);
 }
 async function runWizardSyntheticCcw() {
   if (!isCcwActive()) return;
@@ -193,12 +196,123 @@ async function runWizardSyntheticCcw() {
     if (!response.ok) { showError(d.error || '合成 CCW 运行失败。'); return; }
     if (STATE.mode !== 'simulated_cohort' || !isCcwActive() || ccwTimelineError(readCcwConfig()) || JSON.stringify(readCcwConfig()) !== JSON.stringify(cfg)) return;
     STATE.ccwResult = d;
+    STATE.ccwSubjectIndex = null;
+    STATE.ccwSubjectTimeline = null;
     renderCcwStep4(d);
     renderCcwStep5(d);
+    loadCcwSubjectIndex(d);
     setStep4Locked(false);
     setStep5Enabled(true);
     renderSummaryChips();
     goStep(4);
   } catch (error) { showError('合成 CCW 请求失败：' + String(error)); }
   finally { button.textContent = '运行合成双侧 CCW 并进入第 4 步权重门禁诊断 →'; renderCcwGraceWindowSvg(); }
+}
+const CCW_SUBJECT_NON_COUNTERFACTUAL_NOTICE = 'synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议';
+function ccwSubjectBannerHtml() {
+  return `<div class="ccw-subject-non-counterfactual-banner" role="note" data-synthetic-only="true" style="background:#7f1d1d;color:#fff;padding:12px 14px;border-radius:8px;margin:12px 0"><strong>${escHtml(CCW_SUBJECT_NON_COUNTERFACTUAL_NOTICE)}</strong><div>双克隆泳道只解释对称克隆、人工删失和计算权重，绝不代表同一个体的反事实结局对比，严禁用于临床用药建议。</div></div>`;
+}
+function renderCcwSubjectTimelineCard(detail) {
+  if (!detail || detail.ok === false || !detail.subject || detail.synthetic_only !== true) {
+    const message = (detail && (detail.message || detail.error)) || '来源或门禁校验失败，已拒绝绘制单主体时间轴。';
+    return `<div class="ccw-subject-timeline-rejected" role="alert">${ccwSubjectBannerHtml()}<p>${escHtml(message)}</p></div>`;
+  }
+  const subject = detail.subject;
+  const observed = subject.observed || {};
+  const grace = Number(detail.grace_period_days) || 0;
+  const horizon = Math.max(Number(observed.duration_day) || 0, grace, Number(detail.max_followup_days) || 0, 1);
+  const x = day => (48 + 640 * Math.max(0, Number(day) || 0) / horizon);
+  const xText = day => x(day).toFixed(1);
+  const gateNote = detail.gate_status === 'passed'
+    ? ''
+    : '<p role="alert"><strong>诊断门禁未通过：仅展示原始观测与删失事实，已省略效应点估计与期别权重。</strong></p>';
+  const marker = (day, color, label) => {
+    if (day === null || day === undefined || day === '' || !Number.isFinite(Number(day))) return '';
+    const px = xText(day);
+    return `<line x1="${px}" y1="28" x2="${px}" y2="228" stroke="${color}" stroke-dasharray="3 3"/><text x="${px}" y="24" font-size="11" fill="${color}">${escHtml(label)} ${escHtml(day)}</text>`;
+  };
+  const lane = (key, y, title, clone) => {
+    const endDay = clone ? clone.T_clone : observed.duration_day;
+    const censored = clone && Number(clone.artificial_censored) === 1;
+    const reason = clone && clone.censored_reason_zh ? ` · ${escHtml(clone.censored_reason_zh)}` : '';
+    const weightItems = (clone && Array.isArray(clone.period_trace) && detail.gate_status === 'passed' ? clone.period_trace : [])
+      .filter(item => item && item.at_risk && item.stabilized_ipcw !== undefined);
+    const weightText = weightItems.length
+      ? `<text x="56" y="${y + 34}" font-size="11" fill="#334155">期别权重仅反映计算权重，非个体疗效</text>${weightItems.map(item => `<circle data-period="${escHtml(item.period_idx)}" data-stabilized-ipcw="${escHtml(item.stabilized_ipcw)}" cx="${xText(item.end_day)}" cy="${y}" r="3" fill="#0369a1"><title>第 ${escHtml(item.period_idx)} 期权重 ${escHtml(item.stabilized_ipcw)}，仅反映计算权重，非个体疗效</title></circle>`).join('')}`
+      : '';
+    return `<g data-lane="${key}"><text x="8" y="${y - 10}" font-size="13" fill="#0f172a">${escHtml(title)}</text><line x1="${xText(0)}" y1="${y}" x2="${xText(endDay)}" y2="${y}" stroke="${censored ? '#b45309' : '#0f766e'}" stroke-width="6"/>${weightText}<text x="56" y="${y + 18}" font-size="11" fill="#334155">T_clone=${escHtml(clone ? clone.T_clone : observed.duration_day)} · event=${escHtml(clone ? clone.event_clone : observed.event_code)}${reason}</text></g>`;
+  };
+  const arm1 = (subject.clones || {}).initiate_within_grace || null;
+  const arm0 = (subject.clones || {}).never_initiate || null;
+  return `<section class="ccw-subject-timeline" data-subject-id="${escHtml(subject.subject_id)}">${ccwSubjectBannerHtml()}${gateNote}<p><strong>${escHtml(subject.subject_id)}</strong> · ${escHtml(subject.label_zh || subject.fate || '')}</p><svg viewBox="0 0 760 260" role="img" aria-label="单主体双克隆时间轴 ${escHtml(subject.subject_id)}"><rect data-grace-window="1" x="${xText(0)}" y="36" width="${Math.max(0, x(grace) - x(0)).toFixed(1)}" height="190" fill="#ccfbf1"/><line x1="${xText(0)}" y1="230" x2="${xText(horizon)}" y2="230" stroke="#334155"/>${marker(0, '#334155', 't=0')}${marker(observed.initiation_day, '#0369a1', '给药日')}${marker(observed.duration_day, '#991b1b', '结局/删失日')}${lane('observed', 70, '原始观测轨', null)}${lane('strategy-1', 130, '策略 1（宽限期内启动）', arm1)}${lane('strategy-0', 190, '策略 0（永不启动）', arm0)}<text x="${xText(0)}" y="248" font-size="12">t=0</text><text x="${xText(grace)}" y="248" font-size="12">g=${escHtml(grace)}</text></svg><button type="button" class="btn-ccw-return-cohort" onclick="returnCcwCohortDiagnostics()">返回总体诊断与对比曲线</button></section>`;
+}
+function mountCcwSubjectExplorer(step) {
+  const root = document.querySelector(`[data-ccw-subject-explorer="${step}"]`);
+  if (!root || !isCcwActive()) return;
+  const index = STATE.ccwSubjectIndex;
+  const fates = index && Array.isArray(index.archetypes) ? index.archetypes : [];
+  const buttons = fates.map(item => {
+    const sid = String(item.subject_id || '');
+    if (!/^SYN-[0-9]{6,}$/.test(sid)) return '';
+    return `<button type="button" class="secondary" data-ccw-fate="${escHtml(item.fate)}" onclick="openCcwSubject('${sid}')">${escHtml(item.label_zh)} · ${escHtml(sid)}</button>`;
+  }).join('');
+  root.innerHTML = `${ccwSubjectBannerHtml()}<div class="ccw-fate-filters">${buttons}</div><label>单个 SYN-* 主体 <input class="ccw-subject-id-input" maxlength="32" placeholder="SYN-000001"></label> <button type="button" class="btn-ccw-open-subject" onclick="openCcwSubjectFromInput(this)">查看该主体双克隆时间轴</button><div data-ccw-subject-timeline="1">${STATE.ccwSubjectTimeline || ''}</div>`;
+}
+function openCcwSubjectFromInput(button) {
+  const input = button && button.parentElement ? button.parentElement.querySelector('.ccw-subject-id-input') : null;
+  openCcwSubject(input ? input.value : '');
+}
+function returnCcwCohortDiagnostics() {
+  const saved = STATE.ccwResult;
+  STATE.ccwSubjectTimeline = null;
+  if (!saved || !isCcwActive()) return;
+  renderCcwStep4(saved);
+  renderCcwStep5(saved);
+}
+async function loadCcwSubjectIndex(d) {
+  if (!isCcwActive() || !d || !d.run_id) return;
+  try {
+    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(d.run_id) + '/subjects');
+    const payload = await response.json();
+    if (!isCcwActive() || STATE.ccwResult !== d) return;
+    if (!response.ok || payload.synthetic_only !== true) {
+      STATE.ccwSubjectIndex = null;
+      STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: payload.error || '单主体索引不可用，未绘制时间轴。'});
+    } else {
+      STATE.ccwSubjectIndex = payload;
+    }
+    renderCcwStep4(d);
+    renderCcwStep5(d);
+  } catch (error) {
+    if (!isCcwActive() || STATE.ccwResult !== d) return;
+    STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '单主体索引读取失败，未绘制时间轴。'});
+    renderCcwStep4(d);
+    renderCcwStep5(d);
+  }
+}
+async function openCcwSubject(subjectId) {
+  if (!isCcwActive() || !STATE.ccwResult || !STATE.ccwResult.run_id) return;
+  const sid = String(subjectId || '').trim();
+  if (!/^SYN-[0-9]{6,}$/.test(sid)) {
+    STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '只接受 SYN-* 合成主键，已拒绝绘制时间轴。'});
+    renderCcwStep4(STATE.ccwResult);
+    renderCcwStep5(STATE.ccwResult);
+    return;
+  }
+  const hash = STATE.ccwResult.protocol_sha256 ? ('?protocol_sha256=' + encodeURIComponent(STATE.ccwResult.protocol_sha256)) : '';
+  try {
+    const response = await fetch('/api/v1/tte/ccw/' + encodeURIComponent(STATE.ccwResult.run_id) + '/subjects/' + encodeURIComponent(sid) + hash);
+    const payload = await response.json();
+    if (!isCcwActive()) return;
+    STATE.ccwSubjectTimeline = response.ok
+      ? renderCcwSubjectTimelineCard(payload)
+      : renderCcwSubjectTimelineCard({ok:false, message: payload.error || '未找到该合成主体，已拒绝绘制时间轴。'});
+    renderCcwStep4(STATE.ccwResult);
+    renderCcwStep5(STATE.ccwResult);
+  } catch (error) {
+    if (!isCcwActive()) return;
+    STATE.ccwSubjectTimeline = renderCcwSubjectTimelineCard({ok:false, message: '单主体轨迹读取失败，已拒绝绘制时间轴。'});
+    renderCcwStep4(STATE.ccwResult);
+    renderCcwStep5(STATE.ccwResult);
+  }
 }

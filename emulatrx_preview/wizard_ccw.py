@@ -35,6 +35,11 @@ from emulatrx_tte import (
     run_ccw_synthetic_pipeline,
 )
 
+from .ccw_subject_trajectories import (
+    NON_COUNTERFACTUAL_NOTICE,
+    persist_ccw_subject_trajectories,
+)
+
 WIZARD_CCW_ENV_FLAG = "EMULATRX_ENABLE_WIZARD_CCW"
 _DISABLED_VALUES = frozenset({"0", "false", "off", "no"})
 _SYN_SUBJECT_RE = re.compile(r"^SYN-[A-Za-z0-9_-]{1,64}$")
@@ -554,6 +559,8 @@ def execute_wizard_ccw_synthetic(payload: dict[str, Any], runner: Any) -> dict[s
     dgp_truth = json.loads((run_dir / "dgp_truth.json").read_text(encoding="utf-8"))
 
     gate_passed = exit_code == 0 and diagnostics.get("gate_status") == "passed"
+    trajectory = persist_ccw_subject_trajectories(run_dir, gate_passed=gate_passed)
+    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
 
     # Fail-closed invariant: when exit_code != 0 or gate_status != "passed", ZERO point estimates may leave the server.
     ccw_estimates: dict[str, Any] | None = None
@@ -586,6 +593,11 @@ def execute_wizard_ccw_synthetic(payload: dict[str, Any], runner: Any) -> dict[s
         "run_id": run_id,
         "kind": "grace_period_ccw",
         "source_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+        "synthetic_only": True,
+        "protocol_sha256": manifest.get("protocol_sha256"),
+        "non_counterfactual_notice": NON_COUNTERFACTUAL_NOTICE,
+        "subject_index_url": f"/api/v1/tte/ccw/{run_id}/subjects",
+        "subject_trajectory_schema": trajectory.get("schema_version"),
         "synthetic_disclaimer_zh": (
             "synthetic_only 纯合成教学演示：全部受试者均为 SYN-* 随机数生成，"
             "非真实患者数据、非临床疗效证据、不可用于任何临床诊疗决策。"

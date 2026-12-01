@@ -563,6 +563,10 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
     <div id="ccw-step4-attrition"></div>
     <div id="ccw-step4-weights"></div>
     <div id="ccw-step4-loveplot"></div>
+    <div class="ccw-subject-non-counterfactual-banner" role="note" data-synthetic-only="true">
+      <strong>synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议</strong>
+    </div>
+    <div class="ccw-subject-explorer" data-ccw-subject-explorer="4"></div>
     <div class="actions">
       <button type="button" id="btn-ccw-open-step5" onclick="goStep(5)" disabled>进入第 5 步：查看朴素 vs 双侧 CCW 曲线与三阶对比 →</button>
       <button type="button" class="secondary" onclick="goStep(3)">← 返回第 3 步调整宽限期 [0, g] 或门禁</button>
@@ -577,6 +581,10 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
     <div id="ccw-step5-body">
       <p>请先在第 3 步运行合成宽限期 CCW 实验。</p>
     </div>
+    <div class="ccw-subject-non-counterfactual-banner" role="note" data-synthetic-only="true">
+      <strong>synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议</strong>
+    </div>
+    <div class="ccw-subject-explorer" data-ccw-subject-explorer="5"></div>
   </div>
 """
 
@@ -993,6 +1001,8 @@ const STATE = {{
   preflight: null,
   lastRun: null,
   ccwResult: null,
+  ccwSubjectIndex: null,
+  ccwSubjectTimeline: null,
 }};
 
 function isCcwActive() {{
