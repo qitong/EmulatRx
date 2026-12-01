@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib
 import os
 from pathlib import Path
@@ -144,10 +145,14 @@ class WizardCcwTests(unittest.TestCase):
             resp = self.post({})
             self.assertEqual(resp.status_code, 503)
             self.assertEqual(resp.json()['code'], 'WIZARD_CCW_FEATURE_DISABLED')
-        import subprocess
-        changed = subprocess.check_output(['git', 'diff', '--name-only', '004508de46d0408468edb915dc7ef4a14a24ea51'], cwd=ROOT, text=True).splitlines()
-        for frozen in ('v1-codebase.ipynb', 'environment.yml', 'emulatrx_tte/ccw.py'):
-            self.assertNotIn(frozen, changed)
+        # Use baseline content hashes: Actions/checkout is shallow and does not retain the base commit.
+        frozen_sha256 = {
+            'v1-codebase.ipynb': 'eecb5a577512e21dd099f4710815008abb9c705f343746cd4eab199fcedce773',
+            'environment.yml': '22f7c435f9858d907d292826c24eeb5b04aa6500d9afe149a4d26d667d307b2e',
+            'emulatrx_tte/ccw.py': '627c60649dfc7b7879ecf732590313a565fb12b0fe6dc03e98dbc7c8f9072b1e',
+        }
+        for frozen, baseline_digest in frozen_sha256.items():
+            self.assertEqual(hashlib.sha256((ROOT / frozen).read_bytes()).hexdigest(), baseline_digest)
 
 
 if __name__ == '__main__':
