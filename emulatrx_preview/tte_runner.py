@@ -1783,6 +1783,7 @@ class TTERunner:
                 "run_manifest.json",
                 "ccw_diagnostics.json",
                 "ccw_attrition.json",
+                "ccw_subject_trajectories.json",
                 "curves/ccw_cif_curves.csv",
                 "curves/naive_cif_curves.csv",
             ]

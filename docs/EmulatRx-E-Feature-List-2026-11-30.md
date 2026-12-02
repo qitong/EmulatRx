@@ -2,8 +2,8 @@
 
 - **关联 PRD**：`docs/EmulatRx-E-Wizard-CCW-PRD-2026-11-30.md`
 - **关联议题**：[Issue #27](https://github.com/qitong/EmulatRx/issues/27)
-- **分支与基线**：`qitong/emulatrx-e1-wizard-ccw`（切自 `origin/main` @ `004508de46d0408468edb915dc7ef4a14a24ea51`）
-- **实施范围锁**：本 PR **仅实施 `EmulatRx-E1`（`8–12 h`, `synthetic_only`）**；`EmulatRx-E2`（单主体 `SYN-*` 双克隆路径可视化，`+6–9 h`）单列于第 2 节暂缓清单，本 PR **零代码实现**。
+- **分支与基线**：`E1` 已合入 `main` @ `0e7c249`。本文件的 `E2` 覆盖记录属于 `qitong/emulatrx-e2-single-subject-ccw`（基于 `origin/main` @ `0e7c249f4f9656f960d43edcc219b6e07372e27f`）。
+- **实施范围锁**：`EmulatRx-E1`（`8–12 h`, `synthetic_only`）已随 PR #38 合入 `main`。`EmulatRx-E2`（单主体 `SYN-*` 双克隆路径可视化，`+6–9 h`）在分支 `qitong/emulatrx-e2-single-subject-ccw` 按 2026-12-01 批准范围实施；第 2 节记录覆盖情况。CCW 估计量公式、`v1-codebase.ipynb` 与 `environment.yml` 保持冻结。
 
 ---
 
@@ -38,16 +38,17 @@
 
 ---
 
-## 2. `EmulatRx-E2` 暂缓实现清单（独立增量 `+6–9 h`，本 PR 零代码实现）
+## 2. `EmulatRx-E2` 覆盖情况（独立增量 `+6–9 h`，分支 `qitong/emulatrx-e2-single-subject-ccw`）
 
-| Deferred ID | 拟议模块 | 暂缓功能描述 | 拆卡原因与前置依赖 | 本 PR 状态 |
-| --- | --- | --- | --- | --- |
-| `E2-DEF-01` | `emulatrx_tte/ccw.py`（只读轨迹导出层） | 从 `clone_and_censor()`（`L1583-1613`）与 `_fit_arm_specific_ipcw_and_aj()`（`L1877-2127`；`R0:L2015`、`W0:L2061`）导出代表性 `SYN-*` 个体双克隆行与期别 `(k, R_k, W_k)` 至 `ccw_subject_trajectories.json`，并写入 `run_manifest.json` `output_sha256` | 当前 `run_grace_period_ccw()` 在 `L3319` 丢弃 `clones_df`（`_`），磁盘无个体轨迹真源（预计 `2.5–3.5 h`） | **暂缓（仅 PRD 规范）** |
-| `E2-DEF-02` | `emulatrx_preview/dualmode_views.py`, `app.py` | 只读查询路由与双泳道 `SYN-*` SVG 时间轴组件（切换早期共享事件 / 宽限期内启动 / 逾期未启动三类原型，展示人工删失时刻与期别 IPCW 气泡） | 需新建双泳道个体时间轴交互与无障碍 SVG（预计 `2.5–3.5 h`） | **暂缓（仅 PRD 规范）** |
-| `E2-DEF-03` | `emulatrx_preview/dualmode_views.py`, `tests/` | 防个体反事实 / 防 ITE 误读强制安全横幅、禁止单主体疗效差值计算及 `E2-P1..N2` 合成正反单测 | 需启曈先拍板防误读措辞与开放粒度（预计 `1.0–2.0 h`） | **暂缓（仅 PRD 规范）** |
+| Feature ID | 模块 | 验收内容 | 覆盖 |
+| --- | --- | --- | --- |
+| `E2-BE-01` | `emulatrx_preview/ccw_subject_trajectories.py` | 用 `clone_and_censor()` 落盘 `ccw_subject_trajectories.json`，并把文件 SHA-256 写入 `run_manifest.json`。不改 `ccw.py` 公式。四类命运：`early_event_within_grace`、`initiated_within_grace`、`uninitiated_censored_arm1`、`admin_censored`。 | `tests/test_wizard_ccw_single_subject.py::test_positive_four_fates_match_clone_and_censor` |
+| `E2-BE-02` | `emulatrx_preview/app.py` | `GET /api/v1/tte/ccw/{run_id}/subjects` 与 `GET /api/v1/tte/ccw/{run_id}/subjects/{subject_id}`（别名 `GET /api/v1/tte/ccw/runs/{run_id}/subject-trajectories`）。`SYN-*`、命名空间隔离、`protocol_sha256` 校验。 | 同文件正例与 `test_negative_missing_subject_bad_provenance_and_invalid_grace`、`test_negative_non_synthetic_and_cross_user_isolation` |
+| `E2-FE-01` | `wizard_ccw_ui.js`, `dualmode_views.py` | 第 4/5 步双泳道 SVG、四类筛选、返回总体诊断按钮、置顶防误读横幅、`escHtml`。`user_cohort` 下隐藏且不调用。 | `test_frontend_timeline_contract_and_xss_escape` |
+| `E2-QA-01` | `tests/test_wizard_ccw_single_subject.py` | 门禁失败只回原始/删失事实；`EMULATRX_ENABLE_WIZARD_CCW=0` 返回 503；冻结文件哈希不变。 | `test_negative_weight_gate_hides_estimates_and_rollback_freezes_files` |
 
-### 待启曈确认清单（`EmulatRx-E2` 启动门禁）
-- [ ] **确认 1（开放粒度）**：`E2` 仅展示后端自动遴选的 3 类典型 `SYN-*` 教学原型，还是允许在合成样本前 50 例内自由检索切换？
-- [ ] **确认 2（防误读安全文案）**：PRD `4.2` 节「单主体双克隆机制示意声明（非个体疗效预测 / 非 ITE）」横幅措辞及「禁止计算单主体结局差值」硬约束是否通过？
-- [ ] **确认 3（门禁阻断联动）**：当总体 CCW 触发阳性/权重门禁阻断（`exit_code == 3`）时，`E2` 单主体泳道是仅保留未加权克隆/删失时刻示意，还是随总体估算一并红灯折叠？
-- [ ] **确认 4（排期优先级）**：在 `EmulatRx-E1` 合入后，是否按独立 `+6–9 h` 工时排入 `EmulatRx-E2`？
+### 2026-12-01 批准结论（Orca Item #149）
+- [x] **确认 1（开放粒度）**：四类典型命运可一键筛选，也可在本次合成运行内点选任意 `SYN-*` 主键。
+- [x] **确认 2（防误读安全文案）**：强制横幅为「synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议」。接口不计算单主体疗效差值。
+- [x] **确认 3（门禁阻断联动）**：`exit_code == 3` 时单主体视图只保留原始观测与删失事实，省略期别权重和任何效应点估计。
+- [x] **确认 4（排期优先级）**：`E1` 合入后按独立增量实施 `E2`。本清单随 Draft PR 交付，合并审阅通过后再关闭 Issue #27。

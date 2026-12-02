@@ -97,8 +97,8 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | Git 分支 | 基线 / 范围 | 状态 |
 | --- | --- | --- |
 | `main` | `004508de46d0408468edb915dc7ef4a14a24ea51`；包含 PR #18 的双侧宽限期 CCW 与 PR #23 的五步单焦点向导 | 已合入基线 |
-| `qitong/emulatrx-e1-wizard-ccw` | Issue #27；仅 `EmulatRx-E1` 合成 CCW 总体实验台（`8–12 h`） | 本 PR 待审；不自动关闭 #27 |
-| `EmulatRx-E2` | `SYN-*` 单主体双克隆路径，独立增量 `+6–9 h` | 仅 PRD 与 Feature List 规范；待启曈确认范围、安全文案和优先级 |
+| `qitong/emulatrx-e1-wizard-ccw` | Issue #27；`EmulatRx-E1` 合成 CCW 总体实验台（`8–12 h`） | 已合入 `main` @ `0e7c249`（PR #38） |
+| `qitong/emulatrx-e2-single-subject-ccw` | Issue #27 剩余范围：`SYN-*` 单主体双克隆路径（`+6–9 h`） | 本 Draft PR；待审阅合并后关闭 #27 |
 
 `v1-codebase.ipynb`、`environment.yml` 与 `emulatrx_tte/ccw.py` 数学公式保持冻结；不泛化到 `W2/M1a/M2/M3/M1b/S1/S2/L1/L2/L3`。
 ---
@@ -136,7 +136,7 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 
 ## EmulatRx-E1：五步向导合成宽限期 CCW 总体实验台（Issue #27，本 PR 范围）
 
-本节描述 `origin/main@004508de` 之上的 `qitong/emulatrx-e1-wizard-ccw` 扩展。五步向导仅在 `simulated_cohort` 中提供 `synthetic_only` 纯合成入口；第 3 步配置宽限期 `[0,g]`、期别步长、随访终点、固定种子与零效应/保护效应预设，第 4 步显示双克隆删失人数、分臂稳定化 IPCW 权重和门禁，第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG 与粗分析 → 1:1 PSM → CCW 三阶对比。所有结果均为 `SYN-*` 教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径视图属独立待确认的 `EmulatRx-E2`，本 PR 无实现。
+本节描述 `origin/main@004508de` 之上的 `qitong/emulatrx-e1-wizard-ccw` 扩展。五步向导仅在 `simulated_cohort` 中提供 `synthetic_only` 纯合成入口；第 3 步配置宽限期 `[0,g]`、期别步长、随访终点、固定种子与零效应/保护效应预设，第 4 步显示双克隆删失人数、分臂稳定化 IPCW 权重和门禁，第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG 与粗分析 → 1:1 PSM → CCW 三阶对比。所有结果均为 `SYN-*` 教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径见下一节 `EmulatRx-E2`。
 
 | 入口 / 开关 | 输入与行为 | 返回 / 拦截 |
 | --- | --- | --- |
@@ -146,3 +146,18 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | 诊断失败关闭 | `exit_code=3`，包括 `PRE_TRUNCATION_WEIGHT_EXCEEDED`、`ESS_RATIO_BELOW_MIN`、`UNCENSORED_BELOW_MIN`、`POST_GRACE_SMD_EXCEEDS_MAX`。 | 仍返回删失人数、权重及失败原因；`ccw_estimates`、`clinical_comparison_ladder`、`curves` 全部为 `null`，页面强制红灯阻断。 |
 
 独立回归：`tests/test_wizard_ccw.py`（2 个完全合成正例、4 个反例），由 `Synthetic preview service` 工作流执行；`Synthetic template contract` 保持原有 CCW 数学回归。详细设计见 [EmulatRx-E PRD](EmulatRx-E-Wizard-CCW-PRD-2026-11-30.md) 与 [Feature List](EmulatRx-E-Feature-List-2026-11-30.md)。
+
+## EmulatRx-E2：单个 `SYN-*` 双克隆路径时间轴（Issue #27 剩余范围）
+
+只在 `simulated_cohort` 的合成宽限期 CCW 运行上提供只读单主体视图。轨迹来自该次运行落盘后再次调用 `clone_and_censor()` 的克隆行；门禁通过时才附带同一次协议上的分臂期别 IPCW 权重。`emulatrx_tte/ccw.py` 的估计量公式不改。响应始终带 `synthetic_only: true`、`non_counterfactual_notice` 与 `effect_estimates_omitted: true`。声明原文是：「synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议」。
+
+| 入口 / 开关 | 输入与行为 | 返回 / 拦截 |
+| --- | --- | --- |
+| `GET /api/v1/tte/ccw/{run_id}/subjects` | 当前用户命名空间内的 `grace_period_ccw` + `synthetic_only` 运行。可选查询 `protocol_sha256` 必须与 `run_manifest.json` 一致。 | HTTP 200：四类命运原型（早期事件、宽限期内启动、宽限期末未启动、行政右删失）、`gate_status` 与防误读声明。不含效应点估计。 |
+| `GET /api/v1/tte/ccw/{run_id}/subjects/{subject_id}` | `subject_id` 必须匹配 `^SYN-[0-9]{6,}$`。别名：`GET /api/v1/tte/ccw/runs/{run_id}/subject-trajectories?subject_id=`。 | HTTP 200：`initiation_day`、`duration_day`、`event_code` 与双克隆的 `T_clone`、`event_clone`、`artificial_censored`、`censor_period`、`last_uncensored_period`。门禁通过时可含 `stabilized_ipcw`，并标注「仅反映计算权重，非个体疗效」。 |
+| `EMULATRX_ENABLE_WIZARD_CCW=0` | 与总体实验台同一回滚开关。 | 上述只读端点 HTTP 503 `WIZARD_CCW_FEATURE_DISABLED`，页面不渲染单主体入口。 |
+| 来源与隔离 | 非 `SYN-*`（如 `PAT-001`）、`source_mode=user_cohort`、`project_mode=user_cohort` 或 `session_id`。其他用户的 `run_id`。未登录。 | HTTP 422 `SYNTHETIC_ONLY_VIOLATION`；跨用户 HTTP 404 `RUN_NOT_FOUND`；未登录 HTTP 401。 |
+| 缺失与来源错配 | `SYN-999999` 不在该次运行中；`protocol_sha256` 与清单不一致；轨迹哈希与清单不一致。非法宽限期仍由运行端点拒绝。 | HTTP 404 `SUBJECT_TRAJECTORY_NOT_FOUND` 或 `RUN_NOT_FOUND`；HTTP 422 `PROTOCOL_SHA256_MISMATCH`。运行端点对非法宽限期返回 HTTP 400/422 `INVALID_TIMELINE_WINDOW`。前端不绘制时间轴。 |
+| 权重门禁失败 | 例如 `PRE_TRUNCATION_WEIGHT_EXCEEDED`（`gate_status=blocked`）。 | 只返回原始观测与删失事实。响应不含 `stabilized_ipcw`、`ccw_estimates`、`curves` 或任何效应点估计。 |
+
+第 4 步与第 5 步只在合成 CCW 模式展示四类命运筛选、`SYN-*` 点选和双泳道 SVG（原始观测、策略 1、策略 0），并提供「返回总体诊断与对比曲线」。切回 `user_cohort` 时面板保持隐藏，脚本在非合成模式下直接返回。动态文本经 `escHtml` 转义。回归：`tests/test_wizard_ccw_single_subject.py`。

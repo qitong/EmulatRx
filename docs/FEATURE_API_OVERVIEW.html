@@ -373,7 +373,7 @@
 
 <section id="emulatrx-e1-wizard-ccw" aria-labelledby="e1-title">
   <h2 id="e1-title">EmulatRx-E1 · 五步向导合成宽限期 CCW 总体实验台（Issue #27，本 PR 范围）</h2>
-  <p>基于 <code>origin/main@004508de</code>，只在 <code>simulated_cohort</code> 中提供 <code>synthetic_only</code> 入口。第 3 步配置宽限期 <code>[0,g]</code>、步长、随访、零效应/保护效应场景与固定种子；第 4 步显示双克隆删失、分臂 IPCW 权重与门禁；第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG，以及粗分析 → 1:1 PSM → CCW 三阶对比。所有数据均为 <code>SYN-*</code> 纯合成教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径属于待确认的独立 <code>EmulatRx-E2</code>，本 PR 无代码实现。</p>
+  <p>基于 <code>origin/main@004508de</code>，只在 <code>simulated_cohort</code> 中提供 <code>synthetic_only</code> 入口。第 3 步配置宽限期 <code>[0,g]</code>、步长、随访、零效应/保护效应场景与固定种子；第 4 步显示双克隆删失、分臂 IPCW 权重与门禁；第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG，以及粗分析 → 1:1 PSM → CCW 三阶对比。所有数据均为 <code>SYN-*</code> 纯合成教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径见下一节 <code>EmulatRx-E2</code>。</p>
   <table><thead><tr><th>入口 / 开关</th><th>输入与行为</th><th>返回 / 拦截</th></tr></thead><tbody>
     <tr><td><code>POST /api/v1/tte/ccw/run-synthetic</code></td><td>Web Basic 或命名空间绑定 Bearer；JSON 支持 <code>source_mode=synthetic_only</code>、<code>scenario=null_effect|protective_effect</code>、<code>grace_period_days</code>（默认 60）、<code>period_length_days</code>（默认 10）、<code>max_followup_days</code>（默认 180）、评估时点、<code>cases</code>（300–3000，默认 1800）、<code>bootstrap_iterations</code>（10–200，默认 40）、<code>seed</code>（默认 20261130）与诊断门禁；复用已审计 <code>run_ccw_synthetic_pipeline()</code>，不改动 CCW 数学公式。</td><td>HTTP 200：运行 ID、门禁、删失与诊断摘要；通过时另含效应估计、三阶对比、曲线和报告链接。</td></tr>
     <tr><td><code>EMULATRX_ENABLE_WIZARD_CCW</code></td><td>默认开启；设为 <code>0/false/off/no</code> 时隐藏页面入口，bootstrap 的 <code>wizard_ccw_enabled=false</code>。</td><td>HTTP 503 <code>WIZARD_CCW_FEATURE_DISABLED</code>。</td></tr>
@@ -381,6 +381,19 @@
     <tr><td>诊断失败关闭</td><td>退出码 3，包括 <code>PRE_TRUNCATION_WEIGHT_EXCEEDED</code>、<code>ESS_RATIO_BELOW_MIN</code>、<code>UNCENSORED_BELOW_MIN</code>、<code>POST_GRACE_SMD_EXCEEDS_MAX</code>。</td><td>仅提供双克隆删失、权重和失败原因；<code>ccw_estimates</code>、<code>clinical_comparison_ladder</code>、<code>curves</code> 全部为 null，页面红灯阻断。</td></tr>
   </tbody></table>
   <p>独立回归：<code>tests/test_wizard_ccw.py</code>（2 个完全合成正例、4 个反例），由 <code>Synthetic preview service</code> 工作流执行；<code>Synthetic template contract</code> 保持原有数学回归。详细设计见仓库内 <code>docs/EmulatRx-E-Wizard-CCW-PRD-2026-11-30.md</code> 与 <code>docs/EmulatRx-E-Feature-List-2026-11-30.md</code>。</p>
+</section>
+<section id="emulatrx-e2-single-subject" aria-labelledby="e2-title">
+  <h2 id="e2-title">EmulatRx-E2 · 单个 SYN-* 双克隆路径时间轴（Issue #27 剩余范围）</h2>
+  <p>只在 <code>simulated_cohort</code> 的合成宽限期 CCW 运行上提供只读单主体视图。轨迹来自该次运行落盘后再次调用 <code>clone_and_censor()</code> 的克隆行；门禁通过时才附带同一次协议上的分臂期别 IPCW 权重。<code>emulatrx_tte/ccw.py</code> 的估计量公式不改。响应始终带 <code>synthetic_only: true</code>、<code>non_counterfactual_notice</code> 与 <code>effect_estimates_omitted: true</code>。声明原文是：「synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议」。</p>
+  <table><thead><tr><th>入口 / 开关</th><th>输入与行为</th><th>返回 / 拦截</th></tr></thead><tbody>
+    <tr><td><code>GET /api/v1/tte/ccw/{run_id}/subjects</code></td><td>当前用户命名空间内的 <code>grace_period_ccw</code> + <code>synthetic_only</code> 运行。可选查询 <code>protocol_sha256</code> 必须与 <code>run_manifest.json</code> 一致。</td><td>HTTP 200：四类命运原型（早期事件、宽限期内启动、宽限期末未启动、行政右删失）、<code>gate_status</code> 与防误读声明。不含效应点估计。</td></tr>
+    <tr><td><code>GET /api/v1/tte/ccw/{run_id}/subjects/{subject_id}</code></td><td><code>subject_id</code> 必须匹配 <code>^SYN-[0-9]{6,}$</code>。别名：<code>GET /api/v1/tte/ccw/runs/{run_id}/subject-trajectories?subject_id=</code>。</td><td>HTTP 200：观测日与双克隆的 <code>T_clone</code>、<code>event_clone</code>、<code>artificial_censored</code>、<code>censor_period</code>、<code>last_uncensored_period</code>。门禁通过时可含 <code>stabilized_ipcw</code>，并标注「仅反映计算权重，非个体疗效」。</td></tr>
+    <tr><td><code>EMULATRX_ENABLE_WIZARD_CCW=0</code></td><td>与总体实验台同一回滚开关。</td><td>上述只读端点 HTTP 503 <code>WIZARD_CCW_FEATURE_DISABLED</code>，页面不渲染单主体入口。</td></tr>
+    <tr><td>来源与隔离</td><td>非 <code>SYN-*</code>（如 <code>PAT-001</code>）、<code>user_cohort</code> 或 <code>session_id</code>。其他用户的 <code>run_id</code>。未登录。</td><td>HTTP 422 <code>SYNTHETIC_ONLY_VIOLATION</code>；跨用户 HTTP 404 <code>RUN_NOT_FOUND</code>；未登录 HTTP 401。</td></tr>
+    <tr><td>缺失与来源错配</td><td><code>SYN-999999</code> 不在该次运行中；<code>protocol_sha256</code> 或轨迹哈希与清单不一致。非法宽限期仍由运行端点拒绝。</td><td>HTTP 404 <code>SUBJECT_TRAJECTORY_NOT_FOUND</code> 或 <code>RUN_NOT_FOUND</code>；HTTP 422 <code>PROTOCOL_SHA256_MISMATCH</code>。非法宽限期为 HTTP 400/422 <code>INVALID_TIMELINE_WINDOW</code>。前端不绘制时间轴。</td></tr>
+    <tr><td>权重门禁失败</td><td>例如 <code>PRE_TRUNCATION_WEIGHT_EXCEEDED</code>（<code>gate_status=blocked</code>）。</td><td>只返回原始观测与删失事实。响应不含 <code>stabilized_ipcw</code>、<code>ccw_estimates</code>、<code>curves</code> 或任何效应点估计。</td></tr>
+  </tbody></table>
+  <p>第 4 步与第 5 步只在合成 CCW 模式展示四类命运筛选、<code>SYN-*</code> 点选和双泳道 SVG，并提供「返回总体诊断与对比曲线」。切回 <code>user_cohort</code> 时面板保持隐藏。动态文本经 <code>escHtml</code> 转义。回归：<code>tests/test_wizard_ccw_single_subject.py</code>。</p>
 </section>
 </main>
 </body>
