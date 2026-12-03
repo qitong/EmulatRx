@@ -28,6 +28,11 @@ from emulatrx_tte.cohort_ingest import detect_missing_clinical_semantics, ingest
 from emulatrx_tte.diagnostics import diagnose_cohort
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from emulatrx_tte.protocol import validate_protocol_dict
+from emulatrx_tte.protocol_doc import (
+    assert_no_row_level_data,
+    assert_protocol_doc_enabled,
+    render_protocol_documents,
+)
 from emulatrx_tte.rct_matcher import audit_study_pico4d_alignment
 from emulatrx_tte.synthetic import generate_synthetic_cohort
 
@@ -40,6 +45,7 @@ CANONICAL_TOOLS = (
     "search_target_rcts",
     "audit_target_rct_alignment",
     "draft_tte_protocol",
+    "render_tte_protocol_document",
     "validate_tte_protocol",
     "validate_ccw_protocol",
     "diagnose_tte_feasibility",
@@ -48,6 +54,7 @@ CANONICAL_TOOLS = (
     "get_tte_run_status",
     "get_tte_result_summary",
     "export_tte_artifact",
+    "benchmark_rct_and_negative_control",
 )
 LEGACY_TOOL_ALIASES = (
     "profile_cohort_session",
@@ -60,8 +67,10 @@ LEGACY_TOOL_ALIASES = (
 RESOURCE_URIS = (
     "emulatrx://schemas/tte-protocol-v1",
     "emulatrx://schemas/tte-ccw-v1",
+    "emulatrx://schemas/tte-benchmark-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
+    "emulatrx://guides/multiuser-upload-and-stages",
 )
 
 
@@ -370,8 +379,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "divergence_explanation_zh": audit.get("protocol_alignment_warning") or audit.get("arm_alignment_warning") or "",
         }
 
-    @mcp.tool(description="Draft an inspectable static, landmark, or grace-period CCW protocol. Unconfirmed PICO-T mismatch fails closed.")
-    def draft_tte_protocol(
+    def _draft_protocol_internal(
+        *,
         design_mode: str = "static",
         target_rct: dict | None = None,
         nct_id: str = "",
@@ -381,7 +390,12 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         confirm_arm_mismatch: bool = False,
         confirm_protocol_mismatch: bool = False,
         project_mode: str = "",
-    ) -> dict:
+    ) -> tuple[dict, dict | None]:
+        if design_mode not in ("static", "landmark", "grace_period_ccw"):
+            raise ContractError(
+                "INVALID_DESIGN_MODE",
+                "design_mode must be 'static', 'landmark', or 'grace_period_ccw'",
+            )
         study = _load_target(nct_id, target_rct)
         mode = project_mode or (SOURCE_MODE_USER_COHORT if session_id.strip() else SOURCE_MODE_SIMULATED_COHORT)
         ctx = dict(pico or {})
@@ -394,27 +408,224 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         if study is not None:
             study = verify_and_enrich_target_rct(
                 study,
-                intervention=str(ctx.get("intervention_query_en") or mapping.get("active_value") or ""),
-                comparator=str(ctx.get("comparator_query_en") or mapping.get("comparator_value") or ""),
-                target_condition=str(ctx.get("condition_query_en") or ""),
-                target_outcome=str(ctx.get("primary_outcome") or ctx.get("outcome_query_en") or ""),
+                intervention=str(
+                    ctx.get("intervention_query_en")
+                    or ctx.get("intervention")
+                    or mapping.get("active_value")
+                    or ""
+                ),
+                comparator=str(
+                    ctx.get("comparator_query_en")
+                    or ctx.get("comparator")
+                    or mapping.get("comparator_value")
+                    or ""
+                ),
+                target_condition=str(ctx.get("condition_query_en") or ctx.get("condition") or ""),
+                target_outcome=str(
+                    ctx.get("primary_outcome")
+                    or ctx.get("outcome_query_en")
+                    or ctx.get("outcome")
+                    or ""
+                ),
                 project_mode=mode,
                 confirm_arm_mismatch=bool(confirm_arm_mismatch),
                 confirm_protocol_mismatch=bool(confirm_protocol_mismatch),
             )
         if design_mode == "grace_period_ccw":
             protocol = json.loads(_read_repo_text("examples", "tte_grace_period_ccw_v1.json"))
-            if ctx.get("search_query_en") or ctx.get("intervention_query_en"):
-                protocol["study_title"] = f"宽限期 CCW 草案：{ctx.get('intervention_query_en') or ctx.get('search_query_en')}"
+            title_hint = ctx.get("intervention_query_en") or ctx.get("intervention") or ctx.get("search_query_en")
+            if title_hint:
+                protocol["study_title"] = f"宽限期 CCW 草案：{title_hint}"
             normalized = validate_ccw_protocol_dict(protocol)
-            return {"protocol_draft": normalized, "column_mapping": mapping, "design_mode": design_mode, "schema": "tte-ccw-v1"}
-        protocol, _dgp = build_simulated_protocol_and_dgp(target_rct=study, pico=ctx, sim_config={"weight_method": mapping.get("weight_method", "overlap")})
+            return (
+                {
+                    "protocol_draft": normalized,
+                    "column_mapping": mapping,
+                    "design_mode": design_mode,
+                    "schema": "tte-ccw-v1",
+                },
+                study,
+            )
+        protocol, _dgp = build_simulated_protocol_and_dgp(
+            target_rct=study,
+            pico=ctx,
+            sim_config={"weight_method": mapping.get("weight_method", "overlap")},
+        )
         if design_mode == "landmark":
             protocol["time_zero"]["landmark_day"] = int(protocol["time_zero"].get("landmark_day") or 30)
-        if mode == SOURCE_MODE_USER_COHORT:
-            protocol["project_mode"] = SOURCE_MODE_USER_COHORT
+            protocol["assignment_mode"] = "observational_landmark"
+        if mode in (SOURCE_MODE_USER_COHORT, SOURCE_MODE_SYNTHETIC_ONLY):
+            protocol["project_mode"] = mode
         normalized = validate_protocol_dict(protocol)
-        return {"protocol_draft": normalized, "column_mapping": mapping, "design_mode": design_mode, "schema": "tte-protocol-v1"}
+        return (
+            {
+                "protocol_draft": normalized,
+                "column_mapping": mapping,
+                "design_mode": design_mode,
+                "schema": "tte-protocol-v1",
+            },
+            study,
+        )
+
+    @mcp.tool(description="Draft an inspectable static, landmark, or grace-period CCW protocol. Unconfirmed PICO-T mismatch fails closed.")
+    def draft_tte_protocol(
+        design_mode: str = "static",
+        target_rct: dict | None = None,
+        nct_id: str = "",
+        session_id: str = "",
+        pico: dict | None = None,
+        mapping_overrides: dict | None = None,
+        confirm_arm_mismatch: bool = False,
+        confirm_protocol_mismatch: bool = False,
+        project_mode: str = "",
+    ) -> dict:
+        drafted, _study = _draft_protocol_internal(
+            design_mode=design_mode,
+            target_rct=target_rct,
+            nct_id=nct_id,
+            session_id=session_id,
+            pico=pico,
+            mapping_overrides=mapping_overrides,
+            confirm_arm_mismatch=confirm_arm_mismatch,
+            confirm_protocol_mismatch=confirm_protocol_mismatch,
+            project_mode=project_mode,
+        )
+        return drafted
+
+    @mcp.tool(
+        description=(
+            "Deterministically render a Chinese clinical TTE study design protocol (Markdown and/or self-contained offline HTML) "
+            "before execution (from protocol dict or draft_tte_protocol parameters, enforcing 4D PICO-T / arm mismatch confirmation) "
+            "or after execution (from run_id inside the caller's isolated user_namespace). Rejects row-level patient data."
+        )
+    )
+    def render_tte_protocol_document(
+        protocol: dict | None = None,
+        run_id: str = "",
+        design_mode: str = "static",
+        target_rct: dict | None = None,
+        nct_id: str = "",
+        session_id: str = "",
+        pico: dict | None = None,
+        mapping_overrides: dict | None = None,
+        ingest_manifest: dict | None = None,
+        confirm_arm_mismatch: bool = False,
+        confirm_protocol_mismatch: bool = False,
+        project_mode: str = "",
+        output_format: str = "both",
+    ) -> dict:
+        import hashlib
+
+        assert_protocol_doc_enabled()
+        fmt = str(output_format or "both").strip().lower()
+        if fmt not in ("both", "markdown", "html"):
+            raise ContractError("INVALID_OUTPUT_FORMAT", "output_format must be 'both', 'markdown', or 'html'")
+
+        for arg_name, arg_val in (
+            ("protocol", protocol),
+            ("target_rct", target_rct),
+            ("pico", pico),
+            ("mapping_overrides", mapping_overrides),
+            ("ingest_manifest", ingest_manifest),
+        ):
+            if arg_val is not None:
+                assert_no_row_level_data(arg_val, context=arg_name)
+
+        rid = run_id.strip()
+        if rid:
+            run_view = runner.get(rid)
+            run_dir = runner._path(rid)
+            proto_candidates = (
+                run_dir / "bundle" / "normalized_protocol.json",
+                run_dir / "protocol_check" / "normalized_protocol.json",
+                run_dir / "normalized_protocol.json",
+                run_dir / "protocol.json",
+            )
+            proto_dict = run_view.get("normalized_protocol")
+            if not isinstance(proto_dict, dict):
+                for p_cand in proto_candidates:
+                    if p_cand.is_file() and not p_cand.is_symlink():
+                        proto_dict = json.loads(p_cand.read_text(encoding="utf-8"))
+                        break
+            if not isinstance(proto_dict, dict):
+                raise ContractError("PROTOCOL_NOT_READY", "Run has not materialized normalized_protocol.json yet")
+
+            ing_path = run_dir / "bundle" / "ingest_manifest.json"
+            eff_ingest = (
+                json.loads(ing_path.read_text(encoding="utf-8"))
+                if ing_path.is_file() and not ing_path.is_symlink()
+                else ingest_manifest
+            )
+            rct_path = run_dir / "target_rct.json"
+            eff_rct = (
+                json.loads(rct_path.read_text(encoding="utf-8"))
+                if rct_path.is_file() and not rct_path.is_symlink()
+                else (run_view.get("target_rct") if isinstance(run_view.get("target_rct"), dict) else target_rct)
+            )
+            bundle = render_protocol_documents(proto_dict, ingest_manifest=eff_ingest, target_rct=eff_rct)
+            md_disk = run_dir / "protocol_document.md"
+            html_disk = run_dir / "protocol_document.html"
+            if md_disk.is_file() and not md_disk.is_symlink():
+                md_raw = md_disk.read_bytes()
+                bundle["markdown"] = md_raw.decode("utf-8")
+                bundle["markdown_sha256"] = hashlib.sha256(md_raw).hexdigest()
+            if html_disk.is_file() and not html_disk.is_symlink():
+                html_raw = html_disk.read_bytes()
+                bundle["html"] = html_raw.decode("utf-8")
+                bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
+        elif protocol is not None:
+            eff_rct = _load_target(nct_id, target_rct)
+            if eff_rct is not None and (pico or session_id.strip()):
+                ctx = dict(pico or {})
+                mapping = dict(mapping_overrides or {})
+                if session_id.strip():
+                    sess = runner.get_session(session_id.strip())
+                    mapping = {**sess["default_mapping"], **mapping}
+                    ctx = {**(sess.get("interpretation") or {}), **ctx}
+                eff_rct = verify_and_enrich_target_rct(
+                    eff_rct,
+                    intervention=str(ctx.get("intervention_query_en") or ctx.get("intervention") or mapping.get("active_value") or ""),
+                    comparator=str(ctx.get("comparator_query_en") or ctx.get("comparator") or mapping.get("comparator_value") or ""),
+                    target_condition=str(ctx.get("condition_query_en") or ctx.get("condition") or ""),
+                    target_outcome=str(ctx.get("primary_outcome") or ctx.get("outcome_query_en") or ctx.get("outcome") or ""),
+                    project_mode=project_mode or str(protocol.get("project_mode") or SOURCE_MODE_SIMULATED_COHORT),
+                    confirm_arm_mismatch=bool(confirm_arm_mismatch),
+                    confirm_protocol_mismatch=bool(confirm_protocol_mismatch),
+                )
+            bundle = render_protocol_documents(protocol, ingest_manifest=ingest_manifest, target_rct=eff_rct)
+        else:
+            drafted, enriched_study = _draft_protocol_internal(
+                design_mode=design_mode,
+                target_rct=target_rct,
+                nct_id=nct_id,
+                session_id=session_id,
+                pico=pico,
+                mapping_overrides=mapping_overrides,
+                confirm_arm_mismatch=confirm_arm_mismatch,
+                confirm_protocol_mismatch=confirm_protocol_mismatch,
+                project_mode=project_mode,
+            )
+            bundle = render_protocol_documents(
+                drafted["protocol_draft"],
+                ingest_manifest=ingest_manifest,
+                target_rct=enriched_study,
+            )
+
+        return {
+            "schema": bundle["schema"],
+            "design_mode": bundle["design_mode"],
+            "source_mode": bundle["source_mode"],
+            "study_title": bundle["study_title"],
+            "protocol_sha256": bundle["protocol_sha256"],
+            "output_format": fmt,
+            "markdown": bundle["markdown"] if fmt in ("markdown", "both") else None,
+            "html": bundle["html"] if fmt in ("html", "both") else None,
+            "markdown_sha256": bundle["markdown_sha256"],
+            "html_sha256": bundle["html_sha256"],
+            "normalized_protocol": bundle["normalized_protocol"],
+            "run_id": rid or None,
+            "user_namespace": runner._namespace(),
+        }
 
     @mcp.tool(description="Validate and normalize a seven-element static or landmark TTE protocol.")
     def validate_tte_protocol(protocol: dict, session_id: str = "") -> dict:
@@ -808,7 +1019,18 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         name = artifact_name
         if status.get("kind") == "grace_period_ccw" and name in aliases and not (root / name).is_file():
             name = aliases[name]
-        if status.get("kind") != "grace_period_ccw" and name in ("report.html", "audit_report.md", "estimates.json", "run_manifest.json", "cif_curves.csv"):
+        if status.get("kind") != "grace_period_ccw" and name in (
+            "report.html",
+            "dualmode_report.html",
+            "protocol_document.md",
+            "protocol_document.html",
+            "audit_report.md",
+            "estimates.json",
+            "run_manifest.json",
+            "cif_curves.csv",
+        ):
+            if name == "report.html" and (root / "dualmode_report.html").is_file():
+                return root / "dualmode_report.html"
             bundle = root / "bundle"
             estimates = root / "estimates"
             if name == "cif_curves.csv":
@@ -850,6 +1072,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def tte_ccw_schema() -> str:
         return _read_repo_text("schemas", "tte-ccw-v1.schema.json")
 
+    @mcp.resource("emulatrx://schemas/tte-benchmark-v1", mime_type="application/schema+json")
+    def tte_benchmark_schema() -> str:
+        return _read_repo_text("schemas", "tte-benchmark-v1.schema.json")
+
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:
         from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES
@@ -869,9 +1095,12 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         return (
             "EmulatRx gate and error codes\n"
             "HTTP 401: Web Basic and MCP Bearer are different credentials.\n"
+            "HTTP 403 USER_NAMESPACE_MISMATCH: personal Bearer token and X-EmulatRx-User do not match.\n"
             "HTTP 413 COHORT_FILE_TOO_LARGE: cohort upload exceeds 25 MB.\n"
             "HTTP 422 ARM_MISMATCH_CONFIRMATION_REQUIRED: arm mismatch needs confirm_arm_mismatch.\n"
             "HTTP 422 PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED: PICO-T mismatch needs confirm_protocol_mismatch.\n"
+            "ROW_LEVEL_DATA_PROHIBITED: protocol document rendering rejects any row-level patient arrays (rows/records/patients/ipd).\n"
+            "PROTOCOL_DOC_FEATURE_DISABLED: EMULATRX_ENABLE_PROTOCOL_DOC=0 disables render_tte_protocol_document.\n"
             "Exit 2: protocol contract violation. Fix the protocol and write to a new output directory.\n"
             "Exit 3 POSITIVITY_VIOLATION / ESS_RATIO_BELOW_MIN / SMD_EXCEEDS_MAX / POST_GRACE_SMD_EXCEEDS_MAX: diagnostic gate blocked. Do not report point estimates.\n"
             "PATH_TRAVERSAL_BLOCKED: HTTP file_path must stay inside EMULATRX_MCP_ALLOWED_INGEST_DIR.\n"
@@ -879,6 +1108,33 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "BENCHMARK_UNAVAILABLE_NO_RESULTS_SECTION / BENCHMARK_BLOCKED_PROTOCOL_OR_ENDPOINT_MISMATCH / "
             "BENCHMARK_SCALE_MISMATCH / NEGATIVE_CONTROL_BIAS_DETECTED: public-result benchmarking is fail-closed. "
             "Numerical proximity never proves causality. BENCHMARKING_FEATURE_DISABLED when EMULATRX_ENABLE_BENCHMARKING=0.\n"
+        )
+
+    @mcp.resource("emulatrx://guides/multiuser-upload-and-stages", mime_type="text/markdown")
+    def multiuser_upload_and_stages_guide() -> str:
+        return (
+            "# EmulatRx 多人并发隔离、单次票据直传与六阶段全链路指南\n\n"
+            "## 1. WorkBuddy 多人并发个人 Bearer Token 与 `0700` 命名空间强绑定\n"
+            "- 服务端通过 `EMULATRX_MCP_USER_TOKENS_FILE` 将每位研究者的个人 `Bearer <USER_TOKEN>` 强绑定至独立命名空间 `users/<user_namespace>/{sessions,runs}`（目录权限 `0700`）。\n"
+            "- 省略 `X-EmulatRx-User` 请求头时自动进入个人令牌绑定的命名空间；若显式传入 `X-EmulatRx-User`（或兼容头 `X-WorkBuddy-User`），其值必须与令牌绑定身份完全一致，否则立即返回 `403 USER_NAMESPACE_MISMATCH` 防冒用。\n"
+            "- 传入空头、纯空白、包含路径片段（`..` / `/`）或超长（>63 字符）的命名空间头一律在进入工具前返回 `400 INVALID_USER_NAMESPACE`。\n"
+            "- 跨租户访问他人的 `session_id` 或 `run_id`（含读取结果、导出产物、`render_tte_protocol_document(run_id=...)` 与 `benchmark_rct_and_negative_control(run_id=...)`）严格返回 `SESSION_NOT_FOUND` / `RUN_NOT_FOUND`（HTTP `404`）。\n\n"
+            "## 2. `issue_upload_ticket` 单次 600 秒表格票据直传生命周期（支持 `.xlsx` / `.csv` / `.tsv`）\n"
+            "- **严禁在对话窗口直接粘贴患者逐行记录**。自有脱敏队列（<= 25 MB，<= 50,000 行）推荐通过单次上传票据直传：\n"
+            "  1. 调用 `ingest_cohort_session(issue_upload_ticket=True, filename=\"cohort.xlsx\")`，获取绑定当前 `user_namespace` 的一次性 `ticket_id`、`session_id` 与相对路径 `/api/sessions/upload-ticket/<ticket_id>`（有效期 `600` 秒）；\n"
+            "  2. 客户端在本地终端执行 `curl -X POST https://<MCP_HOST>/api/sessions/upload-ticket/<ticket_id> -F \"file=@./cohort.xlsx\"` 完成流式上传（票据本身即单次凭证，无需附带 Web Basic 密码或用户头，消费后立即失效，重复使用返回 `UPLOAD_TICKET_INVALID`）；\n"
+            "  3. 调用 `ingest_cohort_session(session_id=\"<session_id>\")` 读取零个体行泄漏的表级脱敏画像 `profile` 与推荐列映射 `default_mapping`。\n\n"
+            "## 3. 第 1–6 阶段完整 MCP 工具链与硬检查点\n"
+            "1. **第 1 阶段 · 起点建档**：无数据临床想法调用 `parse_research_idea`（走 `simulated_cohort` / `synthetic_only`）；自有脱敏表格走 `ingest_cohort_session(issue_upload_ticket=True)` → `profile_cohort_session` / `ingest_cohort_session`。\n"
+            "2. **第 2 阶段 · 锚定目标 RCT 与四维体检**：调用 `search_target_rcts` 与 `audit_target_rct_alignment` 核查设计、人群、双臂、终点与随访窗；遇双臂或四维偏离（`422 ARM_MISMATCH_CONFIRMATION_REQUIRED` / `PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED`）须经研究者明确拍板确认后方可传 `confirm_arm_mismatch=True` / `confirm_protocol_mismatch=True`。\n"
+            "3. **第 3 阶段 · 审阅锁定中文《研究设计方案》（必停硬检查点）**：调用 `draft_tte_protocol` + `render_tte_protocol_document`（及 `validate_tte_protocol` / `validate_ccw_protocol`）生成确定性中文五章七要素方案书（`.md` / `.html`），**必须请研究者确认时间零点 t0、地标/宽限期窗口、混杂控制变量与阻断门禁阈值后，才允许进入计算阶段**。\n"
+            "4. **第 4 阶段 · 秒级纳排与均衡预检**：调用 `diagnose_tte_feasibility` 检查纳排漏斗、Kish ESS 与加权后 `|SMD|`；若 `gate_status == \"blocked\"`，必须退回第 3 阶段调整方案，严禁强行解读点估计。\n"
+            "5. **第 5 阶段 · 正式模拟与三阶去偏梯队**：调用 `run_static_or_landmark_tte` 或合成 `run_grace_period_ccw`，轮询 `get_tte_run_status` 后通过 `get_tte_result_summary` 按「① 未校正粗分析 → ② 常规 1:1 PSM / 简单 IPTW → ③ 完整 TTE + 额外受控偏倚归因」三阶梯队汇报，并附 `RR_CIF` E-value 与四大识别假设边界。\n"
+            "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效）；最后调用 `export_tte_artifact` 将 `protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
+            "## 4. 关键失败关闭（Fail-Closed）与功能回滚开关\n"
+            "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html` 与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`。\n"
+            "- `ROW_LEVEL_DATA_PROHIBITED`：`render_tte_protocol_document` 严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷。\n"
+            "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
         )
 
     register_benchmark_tools(mcp, runner)

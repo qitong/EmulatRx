@@ -473,6 +473,8 @@ class TTECompetingRisksBenchmarkTests(unittest.TestCase):
             pipe_files,
             {
                 "normalized_protocol.json",
+                "protocol_document.md",
+                "protocol_document.html",
                 "attrition_table.csv",
                 "balance_diagnostics.csv",
                 "diagnostics_summary.json",

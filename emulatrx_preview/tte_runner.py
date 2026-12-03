@@ -22,6 +22,7 @@ import uuid
 
 from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte import (
+    attach_protocol_documents_to_bundle_dir,
     build_simulated_protocol_and_dgp,
     diagnose_cohort,
     generate_synthetic_cohort,
@@ -34,6 +35,7 @@ from emulatrx_tte import (
     run_user_cohort_pipeline,
     validate_protocol_dict,
     verify_and_enrich_target_rct,
+    write_protocol_documents_to_dir,
 )
 from emulatrx_tte._common import (
     ContractError,
@@ -677,6 +679,7 @@ class TTERunner:
                     shutil.copytree(item, target)
                 elif item.is_file():
                     shutil.copyfile(item, target)
+            attach_protocol_documents_to_bundle_dir(staging)
             state = "completed" if gate_status == "passed" else "blocked"
             status = {
                 "run_id": run_id,
@@ -1496,6 +1499,7 @@ class TTERunner:
                     if est_manifest["diagnostics_manifest_sha256"] != _sha256(path / "diagnostics" / "run_manifest.json"):
                         raise RuntimeError("estimate diagnostic lineage mismatch")
             advance("artifact_audit")
+            write_protocol_documents_to_dir(path, protocol)
             files = [p for p in path.rglob("*") if p.is_file()]
             total_bytes = sum(p.stat().st_size for p in files)
             if total_bytes > MAX_ARTIFACT_BYTES:
@@ -1557,6 +1561,9 @@ class TTERunner:
             else:
                 status["cohort_columns"] = []
             status["gate_status"] = "blocked" if code == 3 else "passed"
+            for doc_name in ("protocol_document.md", "protocol_document.html"):
+                if (bundle_dir / doc_name).is_file():
+                    shutil.copyfile(bundle_dir / doc_name, path / doc_name)
 
             files = [p for p in path.rglob("*") if p.is_file() and p.name != "status.json" and not p.name.startswith(".status-")]
             preview_man = {
@@ -1623,6 +1630,9 @@ class TTERunner:
                 status["cohort_columns"], _ = _csv_rows(bundle_dir / "standardized_cohort.csv", limit=1)
             else:
                 status["cohort_columns"] = []
+            for doc_name in ("protocol_document.md", "protocol_document.html"):
+                if (bundle_dir / doc_name).is_file():
+                    shutil.copyfile(bundle_dir / doc_name, path / doc_name)
 
             files = [p for p in path.rglob("*") if p.is_file() and p.name != "status.json" and not p.name.startswith(".status-")]
             preview_man = {
@@ -1777,6 +1787,9 @@ class TTERunner:
         if kind == "grace_period_ccw":
             names = [
                 "status.json",
+                "normalized_protocol.json",
+                "protocol_document.md",
+                "protocol_document.html",
                 "ccw_estimates.json",
                 "ccw_preview_report.html",
                 "audit_report.md",
@@ -1791,6 +1804,8 @@ class TTERunner:
         if kind == "synthetic_tte":
             names = [
                 "protocol.json",
+                "protocol_document.md",
+                "protocol_document.html",
                 "preview_manifest.json",
                 "protocol_check/normalized_protocol.json",
                 "protocol_check/protocol_check_report.md",
@@ -1822,10 +1837,14 @@ class TTERunner:
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
             "dualmode_report.html",
+            "protocol_document.md",
+            "protocol_document.html",
             "preview_manifest.json",
             "target_rct.json",
             "bundle/normalized_protocol.json",
             "bundle/protocol_check_report.md",
+            "bundle/protocol_document.md",
+            "bundle/protocol_document.html",
             "bundle/ingest_manifest.json",
             "bundle/ingest_attrition.csv",
             "bundle/dgp_truth.json",

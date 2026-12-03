@@ -39,6 +39,7 @@ from .competing_risks import (
 )
 from .diagnostics import diagnose_cohort
 from .protocol import load_and_validate_protocol, validate_protocol_command, validate_protocol_dict
+from .protocol_doc import write_protocol_documents_to_dir
 from .synthetic import generate_synthetic_cohort
 from .weighting import ALLOWED_WEIGHT_METHODS, parse_truncate_quantiles
 
@@ -140,6 +141,7 @@ def run_synthetic_pipeline(
         est_dir = work / "04_estimate"
 
         validate_protocol_command(protocol_path, val_dir)
+        write_protocol_documents_to_dir(val_dir, protocol)
         generate_synthetic_cohort(
             protocol_path,
             seed=seed,
@@ -158,6 +160,8 @@ def run_synthetic_pipeline(
         if diag_code == 3:
             blocked_files = [
                 ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
+                ("protocol_document.md", val_dir / "protocol_document.md"),
+                ("protocol_document.html", val_dir / "protocol_document.html"),
                 ("attrition_table.csv", diag_dir / "attrition_table.csv"),
                 ("balance_diagnostics.csv", diag_dir / "balance_diagnostics.csv"),
                 ("diagnostics_summary.json", diag_dir / "diagnostics_summary.json"),
@@ -226,6 +230,8 @@ def run_synthetic_pipeline(
         files_to_copy: list[tuple[str, Path]] = [
             ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
             ("protocol_check_report.md", val_dir / "protocol_check_report.md"),
+            ("protocol_document.md", val_dir / "protocol_document.md"),
+            ("protocol_document.html", val_dir / "protocol_document.html"),
             ("dgp_truth.json", synth_dir / "dgp_truth.json"),
             ("PURPOSE.txt", synth_dir / "PURPOSE.txt"),
             ("attrition_table.csv", diag_dir / "attrition_table.csv"),
@@ -502,6 +508,7 @@ def run_simulated_cohort_pipeline(
         est_dir = work / "04_estimate"
 
         validate_protocol_command(protocol_path, val_dir)
+        write_protocol_documents_to_dir(val_dir, protocol)
         generate_synthetic_cohort(
             protocol_path,
             seed=seed,
@@ -519,6 +526,8 @@ def run_simulated_cohort_pipeline(
         if diag_code == 3:
             blocked_files = [
                 ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
+                ("protocol_document.md", val_dir / "protocol_document.md"),
+                ("protocol_document.html", val_dir / "protocol_document.html"),
                 ("dgp_truth.json", synth_dir / "dgp_truth.json"),
                 ("attrition_table.csv", diag_dir / "attrition_table.csv"),
                 ("balance_diagnostics.csv", diag_dir / "balance_diagnostics.csv"),
@@ -629,6 +638,8 @@ def run_simulated_cohort_pipeline(
         files_to_copy: list[tuple[str, Path]] = [
             ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
             ("protocol_check_report.md", val_dir / "protocol_check_report.md"),
+            ("protocol_document.md", val_dir / "protocol_document.md"),
+            ("protocol_document.html", val_dir / "protocol_document.html"),
             ("cohort.csv", synth_dir / "cohort.csv"),
             ("dgp_truth.json", synth_dir / "dgp_truth.json"),
             ("PURPOSE.txt", synth_dir / "PURPOSE.txt"),
@@ -717,7 +728,15 @@ def run_user_cohort_pipeline(
         std_cohort_path = ingest_dir / "standardized_cohort.csv"
         ingest_manifest_path = ingest_dir / "ingest_manifest.json"
 
+        import json as _json_u
+
         validate_protocol_command(proto_path, val_dir)
+        write_protocol_documents_to_dir(
+            val_dir,
+            _json_u.loads(proto_path.read_text(encoding="utf-8")),
+            ingest_manifest=_json_u.loads(ingest_manifest_path.read_text(encoding="utf-8")),
+            target_rct=target_rct,
+        )
         diag_res, diag_code = diagnose_cohort(
             proto_path,
             std_cohort_path,
@@ -728,6 +747,8 @@ def run_user_cohort_pipeline(
         if diag_code == 3:
             blocked_files = [
                 ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
+                ("protocol_document.md", val_dir / "protocol_document.md"),
+                ("protocol_document.html", val_dir / "protocol_document.html"),
                 ("ingest_manifest.json", ingest_manifest_path),
                 ("ingest_attrition.csv", ingest_dir / "ingest_attrition.csv"),
                 ("attrition_table.csv", diag_dir / "attrition_table.csv"),
@@ -786,6 +807,8 @@ def run_user_cohort_pipeline(
         files_to_copy: list[tuple[str, Path]] = [
             ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
             ("protocol_check_report.md", val_dir / "protocol_check_report.md"),
+            ("protocol_document.md", val_dir / "protocol_document.md"),
+            ("protocol_document.html", val_dir / "protocol_document.html"),
             ("ingest_manifest.json", ingest_manifest_path),
             ("ingest_attrition.csv", ingest_dir / "ingest_attrition.csv"),
             ("standardized_cohort.csv", std_cohort_path),
