@@ -43,42 +43,50 @@ def _parse_strict_cli_int(raw: str) -> int:
 
 
 def _assert_cli_cohort_syn_ids(cohort_path: Path) -> None:
-    """Reject any CLI cohort CSV lacking SYN-* subject IDs when synthetic-only lock is active."""
+    """Reject any CLI cohort CSV lacking SYN-* subject IDs across ALL recognized ID columns when hardlocked."""
     import csv
 
+    explicit_id_cols = {
+        "synthetic_case_id",
+        "subject_id",
+        "__subject_id",
+        "deid_patient_id",
+        "case_no",
+        "patient_id",
+        "id",
+    }
     try:
         with cohort_path.open("r", encoding="utf-8-sig", newline="") as stream:
-            reader = csv.DictReader(stream)
-            headers = list(reader.fieldnames or [])
-            if not headers:
+            reader = csv.reader(stream)
+            raw_headers = next(reader, None)
+            if not raw_headers:
                 raise ContractError("SYNTHETIC_INSTANCE_ONLY", "纯合成隔离实例拒绝读取空表头外部队列文件。")
-            id_col = None
-            for cand in (
-                "synthetic_case_id",
-                "subject_id",
-                "__subject_id",
-                "deid_patient_id",
-                "case_no",
-                "patient_id",
-                "id",
-            ):
-                if cand in headers:
-                    id_col = cand
-                    break
-            if id_col is None:
+            matched_id_cols = [
+                (idx, str(col).strip())
+                for idx, col in enumerate(raw_headers)
+                if str(col).strip().lower() in explicit_id_cols
+            ]
+            if not matched_id_cols:
                 raise ContractError(
                     "SYNTHETIC_INSTANCE_ONLY",
                     f"纯合成隔离实例拒绝缺少显式受试者标识列的外部队列文件（{cohort_path.name}）。",
                 )
+            expected_width = len(raw_headers)
             rows_seen = 0
             for row in reader:
                 rows_seen += 1
-                val = str(row.get(id_col) or "").strip()
-                if not val.startswith("SYN-"):
+                if len(row) != expected_width:
                     raise ContractError(
                         "SYNTHETIC_INSTANCE_ONLY",
-                        f"纯合成隔离实例拒绝非 SYN-* 受试者标识（列 {id_col}: {val!r}）。",
+                        f"纯合成隔离实例拒绝列数不一致的外部队列行（第 {rows_seen} 行）。",
                     )
+                for col_idx, col_label in matched_id_cols:
+                    val = str(row[col_idx]).strip()
+                    if not val.startswith("SYN-") or len(val) <= 4:
+                        raise ContractError(
+                            "SYNTHETIC_INSTANCE_ONLY",
+                            f"纯合成隔离实例拒绝非 SYN-* 受试者标识（列 {col_label}: {val!r}）。",
+                        )
             if rows_seen == 0:
                 raise ContractError("SYNTHETIC_INSTANCE_ONLY", "纯合成隔离实例拒绝空队列文件。")
     except ContractError:

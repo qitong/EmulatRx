@@ -83,6 +83,7 @@ _EXPLICIT_ID_COLUMNS = (
     "patient_id",
     "id",
 )
+_EXPLICIT_ID_COLUMNS_SET = frozenset(_EXPLICIT_ID_COLUMNS)
 
 
 def forbidden_legacy_roots(env: dict[str, str] | None = None) -> list[str]:
@@ -167,27 +168,31 @@ def _csv_all_rows_have_syn_id(
     allow_empty_rows: bool = False,
 ) -> tuple[bool, str]:
     try:
-        with cohort_file.open("r", encoding="utf-8", newline="") as stream:
-            reader = csv.DictReader(stream)
-            headers = [str(h).strip() for h in (reader.fieldnames or [])]
-            if not headers:
+        with cohort_file.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream)
+            raw_headers = next(reader, None)
+            if not raw_headers:
                 return False, "cohort CSV has empty header"
-            id_col = None
-            for candidate in _EXPLICIT_ID_COLUMNS:
-                if candidate in headers:
-                    id_col = candidate
-                    break
-            if id_col is None:
+            matched_id_cols = [
+                (idx, str(col).strip())
+                for idx, col in enumerate(raw_headers)
+                if str(col).strip().lower() in _EXPLICIT_ID_COLUMNS_SET
+            ]
+            if not matched_id_cols:
                 return False, f"cohort CSV {cohort_file.name!r} lacks a recognized subject ID column"
+            expected_width = len(raw_headers)
             row_count = 0
             for row in reader:
                 row_count += 1
-                val = str(row.get(id_col) or "").strip()
-                if not val.startswith("SYN-") or len(val) <= 4:
-                    return False, f"non-synthetic subject identifier {val!r} in column {id_col!r}"
+                if len(row) != expected_width:
+                    return False, f"cohort CSV {cohort_file.name!r} row {row_count} has mismatched column count"
+                for col_idx, col_label in matched_id_cols:
+                    val = str(row[col_idx]).strip()
+                    if not val.startswith("SYN-") or len(val) <= 4:
+                        return False, f"non-synthetic subject identifier {val!r} in column {col_label!r}"
             if row_count == 0 and not allow_empty_rows:
                 return False, "cohort CSV contains zero rows"
-            return True, id_col
+            return True, ",".join(label for _idx, label in matched_id_cols)
     except (OSError, UnicodeError, csv.Error) as exc:
         return False, f"failed to inspect cohort CSV {cohort_file.name!r}: {exc}"
 

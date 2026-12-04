@@ -720,6 +720,84 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
             self.assertIn("SYNTHETIC_INSTANCE_ONLY", proc.stderr)
             self.assertFalse(out_dir.exists())
 
+        # Dual-ID-column CSV (first column SYN-*, second column REAL-001) -> rejected fail-closed on CLI ingest, run-user-cohort, and diagnose!
+        dual_id_csv = self.base / "dual_id_cli.csv"
+        dual_id_csv.write_text(
+            "synthetic_case_id,subject_id,age,sex,initiated_drug,followup_days,outcome_event\n"
+            "SYN-000001,REAL-001,60,1,ActiveDrug,180,1\n"
+            "SYN-000002,SYN-000002,65,0,ControlDrug,210,0\n",
+            encoding="utf-8",
+        )
+        dual_mapping = self.base / "dual_mapping.json"
+        dual_mapping.write_text(
+            json.dumps(
+                {
+                    "id_column": "synthetic_case_id",
+                    "treatment_column": "initiated_drug",
+                    "comparator_value": "ControlDrug",
+                    "active_value": "ActiveDrug",
+                    "time_column": "followup_days",
+                    "time_unit": "days",
+                    "outcome_column": "outcome_event",
+                    "primary_event_values": ["1"],
+                    "competing_event_values": ["2"],
+                    "censor_values": ["0"],
+                    "covariate_columns": ["age", "sex"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        for subcmd in ("ingest-cohort", "run-user-cohort"):
+            out_dir = self.base / f"cli_dual_out_{subcmd}"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "emulatrx_tte",
+                    subcmd,
+                    "--cohort",
+                    str(dual_id_csv),
+                    "--mapping",
+                    str(dual_mapping),
+                    "--out",
+                    str(out_dir),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, (subcmd, proc.stdout, proc.stderr))
+            self.assertIn("SYNTHETIC_INSTANCE_ONLY", proc.stderr)
+            self.assertFalse(out_dir.exists())
+
+        proto_path = ROOT / "examples" / "tte_protocol_v1.json"
+        if proto_path.is_file():
+            diag_out = self.base / "cli_dual_diag_out"
+            proc_diag = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "emulatrx_tte",
+                    "diagnose",
+                    "--protocol",
+                    str(proto_path),
+                    "--cohort",
+                    str(dual_id_csv),
+                    "--out",
+                    str(diag_out),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_diag.returncode, 2, (proc_diag.stdout, proc_diag.stderr))
+            self.assertIn("SYNTHETIC_INSTANCE_ONLY", proc_diag.stderr)
+            self.assertFalse(diag_out.exists())
+
     def test_end_to_end_carolina_syn_sample_simulated_legacy_and_wizard_ccw_succeed(self):
         # 1. Built-in CAROLINA (SYN-*) Web + MCP + restart volume check + benchmark + delete -> 404
         up = self.client.post(
@@ -951,6 +1029,67 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
             _assert_run_rejected_everywhere(forged_rid, "cohort/cohort.csv")
         finally:
             shutil.rmtree(forged_dir)
+
+        # 1b. Round-2 QA Blocking reproducer: multi-ID-column CSV (synthetic_case_id=SYN-000001 + second ID column=REAL-001)
+        #     with valid recomputed preview_manifest.json + run_manifest.json output_sha256 -> MUST fail closed everywhere!
+        from emulatrx_preview.isolation_guard import verify_synthetic_run_dir
+
+        for variant_idx, dual_csv_payload in enumerate(
+            (
+                "synthetic_case_id,subject_id\nSYN-000001,REAL-001\n",
+                "synthetic_case_id, Patient_ID \nSYN-000001,REAL-001\n",
+                "synthetic_case_id,synthetic_case_id\nSYN-000001,REAL-001\n",
+            )
+        ):
+            with self.subTest(dual_id_variant=variant_idx):
+                dual_rid = f"{variant_idx + 4:01x}" * 32
+                dual_dir = self.runs_dir / dual_rid
+                shutil.copytree(self.runs_dir / base_syn_rid, dual_dir)
+                dual_csv_p = dual_dir / "cohort" / "cohort.csv"
+                dual_csv_p.write_text(dual_csv_payload, encoding="utf-8")
+                dual_sha = hashlib.sha256(dual_csv_p.read_bytes()).hexdigest()
+                for mname in ("preview_manifest.json", "run_manifest.json"):
+                    mobj = json.loads((dual_dir / mname).read_text(encoding="utf-8"))
+                    mobj["output_sha256"]["cohort/cohort.csv"] = dual_sha
+                    (dual_dir / mname).write_text(json.dumps(mobj), encoding="utf-8")
+                try:
+                    with self.assertRaises(ContractError) as v_ctx:
+                        verify_synthetic_run_dir(dual_dir)
+                    self.assertEqual(v_ctx.exception.code, "SYNTHETIC_INSTANCE_ONLY")
+                    _assert_run_rejected_everywhere(dual_rid, "cohort/cohort.csv")
+                finally:
+                    shutil.rmtree(dual_dir)
+
+        # Also verify grace_period_ccw cohort.csv with synthetic_case_id=SYN-000001 + subject_id=REAL-001 & recomputed run_manifest SHA fails closed!
+        ccw_base_resp = self.client.post(
+            "/api/v1/tte/ccw/run-synthetic",
+            json={
+                "source_mode": "synthetic_only",
+                "scenario": "null_effect",
+                "cases": 300,
+                "bootstrap_iterations": 10,
+                "seed": 20261130,
+            },
+            headers=self.web_auth,
+        )
+        self.assertEqual(ccw_base_resp.status_code, 200, ccw_base_resp.text)
+        base_ccw_rid = ccw_base_resp.json()["run_id"]
+        dual_ccw_rid = "7" * 32
+        dual_ccw_dir = self.runs_dir / dual_ccw_rid
+        shutil.copytree(self.runs_dir / base_ccw_rid, dual_ccw_dir)
+        ccw_csv_p = dual_ccw_dir / "cohort.csv"
+        ccw_csv_p.write_text("synthetic_case_id,subject_id\nSYN-000001,REAL-001\n", encoding="utf-8")
+        ccw_man_p = dual_ccw_dir / "run_manifest.json"
+        ccw_man = json.loads(ccw_man_p.read_text(encoding="utf-8"))
+        ccw_man["output_sha256"]["cohort.csv"] = hashlib.sha256(ccw_csv_p.read_bytes()).hexdigest()
+        ccw_man_p.write_text(json.dumps(ccw_man), encoding="utf-8")
+        try:
+            with self.assertRaises(ContractError) as ccw_v_ctx:
+                verify_synthetic_run_dir(dual_ccw_dir)
+            self.assertEqual(ccw_v_ctx.exception.code, "SYNTHETIC_INSTANCE_ONLY")
+            _assert_run_rejected_everywhere(dual_ccw_rid, "run_manifest.json")
+        finally:
+            shutil.rmtree(dual_ccw_dir)
 
         # 2a. 1-byte modification in completed synthetic_tte cohort/cohort.csv (keeping SYN-* IDs!) -> rejected
         tampered_syn_rid = "b" * 32

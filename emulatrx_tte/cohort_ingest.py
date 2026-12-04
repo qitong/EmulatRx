@@ -720,24 +720,39 @@ def assert_synthetic_builtin_cohort_bytes(raw_bytes: bytes, df: pd.DataFrame | N
             "纯合成隔离实例已硬锁关闭外部队列表格摄入；仅允许内置确定性 SYN-* 合成样表。",
         )
     if df is not None:
-        id_col = None
-        for cand_col in ("deid_patient_id", "case_no", "subject_id"):
-            if cand_col in df.columns:
-                id_col = cand_col
-                break
-        if id_col is None and len(df.columns) > 0:
-            id_col = str(df.columns[0])
-        if not id_col or id_col not in df.columns or len(df) == 0:
+        explicit_id_cols = {
+            "synthetic_case_id",
+            "subject_id",
+            "__subject_id",
+            "deid_patient_id",
+            "case_no",
+            "patient_id",
+            "id",
+        }
+        matched_cols = [col for col in df.columns if str(col).strip().lower() in explicit_id_cols]
+        if not matched_cols or len(df) == 0:
             raise ContractError(
                 "SYNTHETIC_INSTANCE_ONLY",
                 "纯合成隔离实例要求所有受试者标识以 SYN- 开头。",
             )
-        id_vals = df[id_col].dropna().astype(str).str.strip()
-        if len(id_vals) != len(df) or not bool(id_vals.str.startswith("SYN-").all()):
-            raise ContractError(
-                "SYNTHETIC_INSTANCE_ONLY",
-                "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝摄入。",
-            )
+        for id_col in matched_cols:
+            col_obj = df[id_col]
+            series = col_obj if isinstance(col_obj, pd.Series) else col_obj.iloc[:, 0]
+            if isinstance(col_obj, pd.DataFrame):
+                for sub_idx in range(col_obj.shape[1]):
+                    sub_vals = col_obj.iloc[:, sub_idx].dropna().astype(str).str.strip()
+                    if len(sub_vals) != len(df) or not bool((sub_vals.str.startswith("SYN-") & (sub_vals.str.len() > 4)).all()):
+                        raise ContractError(
+                            "SYNTHETIC_INSTANCE_ONLY",
+                            "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝摄入。",
+                        )
+                continue
+            id_vals = series.dropna().astype(str).str.strip()
+            if len(id_vals) != len(df) or not bool((id_vals.str.startswith("SYN-") & (id_vals.str.len() > 4)).all()):
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝摄入。",
+                )
     return matched_sample
 
 
