@@ -138,7 +138,7 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: 8e3f7470（含 PR #40 中文方案导出、MCP 方案接口与六步引导）</span>
+      <span class="badge badge-main">main 基线: 334cd753（含 PR #40 中文方案导出与 PR #42 纯合成硬锁、启动零删盘）</span>
       <span class="badge badge-pr">本 Draft PR #41: MCP 完整回传范围 A；4h 留存规则仅交亲审 PRD</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
@@ -341,17 +341,17 @@
         <tr>
           <td><strong><code>tte-foundation</code></strong><br><small><code>synthetic-contract.yml</code></small></td>
           <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_*.py' -v</code></td>
-          <td><strong>白盒数学解析基准与对抗性因果探针层（48 项：<code>test_tte_foundation.py</code> + <code>test_tte_competing_risks.py</code> + <code>test_tte_ccw.py</code> + <code>test_tte_dualmode.py</code> + <code>test_tte_clinical_ladder.py</code> 三阶梯队：基线混杂、宽限期不朽时间真零效应、竞争死亡 <code>1-KM</code> 高估、GB18030 语义缺口）</strong>：双指数竞争风险解析真值、协变量依赖删失 Fine–Gray 联合 IPCW 得分方程与稳健方差 oracle、P1 双侧宽限期 CCW 零效应消偏/保护效应恢复/<code>X_tv</code> 时变协变量/截尾前极值阻断、五维 PICO-T 对齐（<code>NCT03959501</code>、<code>NCT00842556</code>、<code>Exclusion Criteria</code> 陷阱、肿瘤 <code>EGFR</code> 突变与肾脏 <code>CKD</code> 消歧、<code>user_cohort</code> 对称终点核验、显式短缩写 <code>ORR</code>/<code>CRP</code>/<code>CEA</code>/<code>LDH</code>/<code>PSA</code> 对 FLAURA 失败关闭、<code>OS</code>/<code>PFS</code> 仍对齐、CAROLINA 双盲双模拟安慰剂与 FLAURA 研究者选择 Gefitinib or Erlotinib 正对照）及三层 LLM 隐私脱敏单测。</td>
+          <td><strong>白盒数学解析基准与对抗性因果探针层（项数以运行器为准：<code>test_tte_foundation.py</code> + <code>test_tte_competing_risks.py</code> + <code>test_tte_ccw.py</code> + <code>test_tte_dualmode.py</code> + <code>test_tte_clinical_ladder.py</code> 三阶梯队：基线混杂、宽限期不朽时间真零效应、竞争死亡 <code>1-KM</code> 高估、GB18030 语义缺口）</strong>：双指数竞争风险解析真值、协变量依赖删失 Fine–Gray 联合 IPCW 得分方程与稳健方差 oracle、P1 双侧宽限期 CCW 零效应消偏/保护效应恢复/<code>X_tv</code> 时变协变量/截尾前极值阻断、五维 PICO-T 对齐（<code>NCT03959501</code>、<code>NCT00842556</code>、<code>Exclusion Criteria</code> 陷阱、肿瘤 <code>EGFR</code> 突变与肾脏 <code>CKD</code> 消歧、<code>user_cohort</code> 对称终点核验、显式短缩写 <code>ORR</code>/<code>CRP</code>/<code>CEA</code>/<code>LDH</code>/<code>PSA</code> 对 FLAURA 失败关闭、<code>OS</code>/<code>PFS</code> 仍对齐、CAROLINA 双盲双模拟安慰剂与 FLAURA 研究者选择 Gefitinib or Erlotinib 正对照）及三层 LLM 隐私脱敏单测。</td>
         </tr>
         <tr>
           <td><strong><code>service</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_preview_service.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_dualmode_workbench.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v</code></td>
-          <td><strong>公开入口黑盒契约层</strong>：本地 <code>127.0.0.1</code> 回环和合成 <code>NCT*</code> 夹具验证双入口、鉴权、上传、物理清除、17 个常规 MCP 工具，以及 <code>test_mcp_handback_scope_a.py</code> 的清单、分块续传和显式 ACK。测试项数以运行器输出为准。</td>
+          <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_preview_service.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_dualmode_workbench.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v</code></td>
+          <td><strong>公开入口黑盒契约层</strong>：本地 <code>127.0.0.1</code> 回环和合成 <code>NCT*</code> 夹具验证双入口、鉴权、上传、物理清除、17 个常规 MCP 工具，以及范围 A 清单/分块/ACK、中文方案导出与纯合成硬锁的独立测试。测试项数以运行器输出为准。</td>
         </tr>
         <tr>
           <td><strong><code>arm64-image</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>docker build --platform linux/arm64 -f Dockerfile.preview ...</code> + 容器内 <code>run-synthetic</code> / <code>run-ccw-synthetic</code> 冒烟 + 实启容器 <code>127.0.0.1:18602</code> HTTP/MCP 黑盒检查</td>
-          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁，运行静态竞争风险与 P1 CCW CLI 冒烟，并在真实容器网络端口上验证 <code>/healthz</code>、Basic/Bearer 隔离、CAROLINA 离线四维匹配与会话删除 <code>404</code>。</td>
+          <td><code>docker build --platform linux/arm64 -f Dockerfile.preview ...</code> + 容器内 <code>run-synthetic</code> / <code>run-ccw-synthetic</code> 冒烟 + 实启容器 <code>127.0.0.1:18602</code> HTTP/MCP 与独立纯合成 <code>127.0.0.1:18614</code> 黑盒检查</td>
+          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁，运行静态竞争风险与 P1 CCW CLI 冒烟，并在真实容器网络端口上验证 <code>/healthz</code>、Basic/Bearer 隔离、18 个已注册工具（17 个常规工具加对标工具）与 6 项只读资源、CAROLINA 离线四维匹配与会话删除 <code>404</code>，并验证纯合成硬锁拒绝外部摄入。</td>
         </tr>
       </tbody>
     </table>
@@ -401,6 +401,7 @@
   <p>Agent 在上传前自行保留原输入。<code>get_tte_artifact_manifest(run_id)</code> / <code>GET /api/runs/{run_id}/manifest</code> 返回全部获准工件的字节数、SHA-256、媒体类型和 16 KiB 分块提示；有效 run 的聚合对标与阴性对照结果存为 <code>benchmark_result.json</code> 并列入清单。<code>user_cohort</code> 的原始上传表、<code>standardized_cohort.csv</code>、<code>weighted_cohort.csv</code> 不在导出白名单。</p>
   <p><code>export_tte_artifact(mode="text")</code> 超过 200000 字符时显式返回 <code>truncated=true</code>、长度、警告与 <code>recommended_mode="base64_chunk"</code>；同租户锁内单次快照保证分块、字节数与 SHA-256 来自同一版本。非 UTF-8 文本返回 <code>ARTIFACT_NOT_TEXT</code>，非法 JSON 返回 <code>ARTIFACT_NOT_JSON</code>，均提示分块模式。Agent 保存并核对后调用 <code>acknowledge_tte_handback</code> / <code>POST /api/runs/{run_id}/handback-ack</code>。ACK 是 Agent 声明；字节数与 SHA-256 是可核验证据，服务端绝不猜测已保存。</p>
   <p><code>get_tte_run_status</code>、遗留 <code>get_tte_run</code> 完整/压缩分支及 REST 状态接口均区分计算 <code>state</code> 与回传 <code>handback_state</code>（<code>not_ready/pending_ack/acked/not_applicable</code>）；HTML 运行页只显示安全转义状态。清单更新后旧 ACK 失效，同摘要合法重试幂等；字段类型错误 400、未保存 422、未就绪/失败运行或摘要冲突 409。范围 A 不等同于 20–30 分钟会话可靠，也不代表恢复 <code>ymadmin</code> 预览；4h 留存规则待启曈亲审。</p>
+  <p>在 PR #42 的纯合成实例硬锁下，<code>benchmark_result.json</code> 与 <code>handback_ack.json</code> 作为运行后侧车文件须通过聚合/收据内容校验才能通过卷核验；ACK 的自由文本 <code>client_note</code> 返回 <code>403 SYNTHETIC_INSTANCE_ONLY</code>，避免把未审文本写入纯合成卷。普通实例沿用范围 A 的 ACK 契约。</p>
 </section>
 <section id="emulatrx-m3-protocol-guided-skill" aria-labelledby="m3-title">
   <h2 id="m3-title">EmulatRx-M3 &amp; Item #180 · 确定性中文方案导出、MCP 方案接口与六步引导技能（Issue #30，已合入 PR #40）</h2>
@@ -410,6 +411,16 @@
     <tr><td>运行导出包内置方案书与统一清单</td><td>静态/地标（含 <code>synthetic_only</code>）、模拟预演、自有队列与宽限期 CCW 运行自动写出中文方案书、离线自包含 <code>report.html</code>（门禁通过时）与统一根级 <code>run_manifest.json</code>，纳入 <code>available_artifacts</code>、<code>export_tte_artifact</code> 与 Web 下载白名单。</td><td>门禁通过时第 6 站全套产物 SHA-256 与统一 <code>run_manifest.json["output_sha256"]</code> 逐字节一致；<code>exit 3</code>（<code>gate_status="blocked"</code>）诊断阻断时保留 <code>protocol_document.md/.html</code> 与统一 <code>run_manifest.json</code>，但严格不产出 <code>estimates.json</code> / <code>ccw_estimates.json</code>；跨租户读取返回 <code>404 RUN_NOT_FOUND</code>。</td></tr>
     <tr><td>MCP <code>render_tte_protocol_document</code> &amp; <code>EMULATRX_ENABLE_PROTOCOL_DOC</code></td><td>支持跑前立项审阅（绑定 <code>NCT########</code> 时无条件经权威注册库/目录核验，拒绝伪造双臂或冲突/不可核验 NCT，并对疾病人群、终点、随访实质语义执行四维门禁）与跑后归档（传同命名空间 <code>run_id</code>）。</td><td>返回双格式文本、SHA-256 指纹与规范化协议；冲突或不可核验 NCT 报 <code>CONFLICTING_TARGET_RCT_IDS</code> / <code>UNVERIFIABLE_TARGET_RCT</code>；<code>EMULATRX_ENABLE_PROTOCOL_DOC=0</code> 报 <code>PROTOCOL_DOC_FEATURE_DISABLED</code>。</td></tr>
     <tr><td>只读资源与 6 步引导 Skill</td><td>新增 <code>emulatrx://schemas/tte-benchmark-v1</code> 与 <code>emulatrx://guides/multiuser-upload-and-stages</code>；新增 <code>skills/emulatrx-tte-guided/SKILL.md</code> 互链 <code>skills/emulatrx-tte/SKILL.md</code>。</td><td>执行第 1–6 站状态机、严禁聊天框粘贴 IPD、第 3 站锁定中文方案必停硬检查点、第 5 站三阶去偏梯队及第 6 站本地全量 SHA-256 归档。回归：<code>tests/test_protocol_doc_and_guided_mcp.py</code>。</td></tr>
+  </tbody></table>
+</section>
+<section id="item-192-synthetic-hardlock" aria-labelledby="hardlock-title">
+  <h2 id="hardlock-title">Item #192 · 独立预览实例服务端纯合成硬锁、启动零删盘与旧卷隔离预检（已合入 PR #42）</h2>
+  <p>已合入 <code>origin/main@334cd753</code>，为未来经审批的独立纯合成预览实例（<code>:8614</code>，<code>/opt/emulatrx-synth-preview-8614</code>）提供代码级不可绕过的纯合成输入边界、启动零删盘保护与旧卷物理隔离预检。<code>Item #176</code> <code>ymadmin</code> 冻结继续生效；<code>Item #185</code> 留存参数（24 小时 / 100 次运行 / 60 个会话）完全不动。</p>
+  <table><thead><tr><th>模块 / 开关 / 工具</th><th>输入与行为</th><th>返回 / 隔离与治理边界</th></tr></thead><tbody>
+    <tr><td><code>EMULATRX_SYNTHETIC_INSTANCE_ONLY=1</code></td><td>严格布尔解析（非法字符串立即抛 <code>RuntimeError</code>）。关闭一切外部文件上传、单次上传票据、MCP <code>file_path</code>/<code>csv_text</code>/<code>csv_base64</code> 摄入与自由文本备注；4 套内置样表与 <code>simulated_cohort</code> 全行生成 <code>SYN-*</code> 主键。</td><td>Web/REST 返回 <code>HTTP 403 SYNTHETIC_INSTANCE_ONLY</code>（票据路由未登录 <code>401</code>、已登录 <code>403</code>），MCP 抛 <code>ContractError("SYNTHETIC_INSTANCE_ONLY")</code>，CLI 退出码 <code>2</code>，<strong>0 字节落盘</strong>。</td></tr>
+    <tr><td><code>EMULATRX_DISABLE_STARTUP_PURGE</code>（默认 <code>"1"</code>）</td><td><code>TTERunner.__init__</code> 与 <code>cleanup(startup=True)</code> 仅将 <code>queued</code>/<code>running</code> 标记为 <code>interrupted</code>。</td><td>启动/重启/回滚阶段执行 <strong>0 次 <code>shutil.rmtree</code>、0 次 <code>unlink</code></strong>，绝不误删历史会话或运行目录。</td></tr>
+    <tr><td>旧卷与环境隔离守卫</td><td>创建任何目录前只读拒绝 <code>/opt/emulatrx-preview</code> 重叠/软链、<code>users/*</code> 多租户残留、<code>EMULATRX_MCP_USER_TOKENS_FILE</code>、<code>EMULATRX_MCP_ALLOWED_INGEST_DIR</code>、<code>EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER=1</code> 及 <code>tte.medinc.cn</code> / <code>:8600</code> / <code>:8602</code>。</td><td>启动即抛 <code>RuntimeError("SYNTHETIC_ISOLATION_VIOLATION: ...")</code> 或 <code>SYNTHETIC_VOLUME_CONTAMINATION</code>，零写盘零删盘。</td></tr>
+    <tr><td><code>compose.synthetic-isolated.yaml</code> &amp; <code>scripts/preflight_synthetic_isolated_preview.py</code></td><td>独立 <code>emulatrx-synth-8614</code> 编排模板与标准库只读预检（<code>--mode preflight</code>）、零漂移后验（<code>--mode postcheck</code>）及一键回滚输出（<code>--mode print-rollback</code>）。</td><td>端口冲突、路径重叠或旧卷 <code>lstat</code> 漂移一律返回退出码 <code>2</code>。详见 <code>docs/EmulatRx-Synthetic-Isolated-Preview-Hardlock-PRD-2026-12-04.md</code>；回归：<code>tests/test_synthetic_instance_hardlock.py</code>。</td></tr>
   </tbody></table>
 </section>
 </main>

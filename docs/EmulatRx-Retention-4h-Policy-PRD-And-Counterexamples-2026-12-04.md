@@ -4,18 +4,18 @@
 
 ## 1. 现行基线与精确源码锚点
 
-以下是合并 `origin/main@8e3f7470c1759f90afc3219d0581dae2660a63ba` 后 `emulatrx_preview/tte_runner.py` 的精确行号；本次 merge commit 提交前已逐项核对。引用的留存源码在本 PR 字节级不变。
+以下是合并 `origin/main@334cd753c60a1615b956d8ded116d5b40b8d0914` 后 `emulatrx_preview/tte_runner.py` 的精确行号；提交前逐项核对。PR #42 已引入 `EMULATRX_DISABLE_STARTUP_PURGE`（默认 `"1"`）控制启动清理，启动/重启默认零删盘；本 PR 相对该 `main` 不修改留存常量、非启动删除策略或五处写路径触发点。
 
 | 现行事实 | 精确源码锚点 | 风险 |
 | --- | --- | --- |
-| `RETENTION_SECONDS = 24 * 60 * 60`、`MAX_RUNS_PER_USER = 100`、`MAX_SESSIONS_PER_USER = 60` | `tte_runner.py:111-113` | 当前是 24h/100/60，不是 4h。 |
-| `cleanup()` 遍历 default 和命名租户，调用 `_cleanup_namespace()` | `tte_runner.py:403-416` | 有租户路径隔离基础，但新规则仍须证明零跨租户波及。 |
-| 六处清理触发点：启动 `__init__`；五处写路径 `save_session_cohort`、`adopt_ccw_directory`、`start`、`start_simulated_cohort`、`start_user_cohort` | `tte_runner.py:283,503,664,916,1311,1415` | 无独立定时调度；写入可能即刻触发配额淘汰。 |
-| `_path`、`_session_path` 与清理均以目录 `st_mtime` 判龄 | `tte_runner.py:382,392,431,461` | 文件系统修改时间并非确定性业务终态时间。 |
-| `[:-MAX_RUNS_PER_USER]` / `[:-MAX_SESSIONS_PER_USER]` 按 `st_mtime` 静默截断 | `tte_runner.py:450,465` | 不检查 `queued/running`、`pending_ack`，也不保护仍被 run 引用的 session。 |
-| 五处留存删除用 `shutil.rmtree(..., ignore_errors=True)` | `tte_runner.py:435,444,451,462,466` | 删除或权限错误可被吞掉，无零 PII 审计。`tte_runner.py:739` 另有临时 staging 失败清理，不属于这五处留存删除。 |
+| `RETENTION_SECONDS = 24 * 60 * 60`、`MAX_RUNS_PER_USER = 100`、`MAX_SESSIONS_PER_USER = 60` | `tte_runner.py:121-123` | 当前是 24h/100/60，不是 4h。 |
+| `cleanup()` 遍历 default 和命名租户，调用 `_cleanup_namespace()` | `tte_runner.py:511-527` | 有租户路径隔离基础，但新规则仍须证明零跨租户波及。 |
+| 启动分支由 `EMULATRX_DISABLE_STARTUP_PURGE` 控制：默认 `"1"` 时仅标记在途任务为 `interrupted`，显式关闭该开关才调用 `cleanup(startup=True)`；五处写路径 `save_session_cohort`、`adopt_ccw_directory`、`start`、`start_simulated_cohort`、`start_user_cohort` 仍调用非启动清理 | `tte_runner.py:301-304,511-514,690,880,1139,1537,1642` | 默认启动零删盘，但无独立定时调度；写路径仍可能即刻触发配额淘汰。 |
+| `_path`、`_session_path` 与清理均以目录 `st_mtime` 判龄 | `tte_runner.py:456,466,542,572` | 文件系统修改时间并非确定性业务终态时间。 |
+| `[:-MAX_RUNS_PER_USER]` / `[:-MAX_SESSIONS_PER_USER]` 按 `st_mtime` 静默截断 | `tte_runner.py:561,576` | 不检查 `queued/running`、`pending_ack`，也不保护仍被 run 引用的 session。 |
+| 五处留存删除用 `shutil.rmtree(..., ignore_errors=True)` | `tte_runner.py:546,555,562,573,577` | 删除或权限错误可被吞掉，无零 PII 审计。`tte_runner.py:957` 另有临时 staging 失败清理，不属于这五处留存删除。 |
 
-**N6 时间戳副作用。** 范围 A 将聚合结果写入 `benchmark_result.json`（`tte_runner.py:2088-2101`），将 ACK 写入 `handback_ack.json`（`tte_runner.py:2196-2210`）；私有原子写入在 `tte_runner.py:160-170` 使用 `os.replace`。在 Unix 上，目录项创建/替换刷新 run 目录 `st_mtime`，使现有 24h 窗口滑动。未来 4h run 留存起算必须基于 `status.json` 的**确定性完成/终态时间戳**（现有 `finished_utc` 或获批的新终态字段），不得继续以目录 `st_mtime` 为时钟；缺失、无效或倒退的终态时间必须失败关闭并进入显式迁移/修复队列，不能猜测。
+**N6 时间戳副作用。** 范围 A 将聚合结果写入 `benchmark_result.json`（`tte_runner.py:2332-2347`），将 ACK 写入 `handback_ack.json`（`tte_runner.py:2444-2458`）；私有原子写入在 `tte_runner.py:170-180` 使用 `os.replace`。在 Unix 上，目录项创建/替换刷新 run 目录 `st_mtime`，使现有 24h 窗口滑动。未来 4h run 留存起算必须基于 `status.json` 的**确定性完成/终态时间戳**（现有 `finished_utc` 或获批的新终态字段），不得继续以目录 `st_mtime` 为时钟；缺失、无效或倒退的终态时间必须失败关闭并进入显式迁移/修复队列，不能猜测。
 
 **红灯基线。** 现有完全合成测试已复现：100/60 配额能删最老的在途 run 与被引用 session；`t0+4h+60s` 的未 ACK run 在当前 24h 策略下仍留盘。该行为并非 4h 保护已实施。
 
@@ -111,14 +111,14 @@
 
 | 类别 | 具体合成输入与假时钟节点 | 拟议通过断言与失败关闭断言 | 现行红灯基线 |
 | --- | --- | --- | --- |
-| 1. 4h 单租户 | `tte1/tte2` 各一已完成 run 与 session；A 终态 `t0`，B 终态 `t0+1h`；推进 `t0+3h59m`、`t0+4h+1s`，随后互换 A/B 时间重跑 | 前节点均在；后节点仅回收 A 的合格对象，B 文件大小/SHA 不变；互换后仅 B 回收。读操作及新增 ACK/对标文件不续期。跨租户候选立即失败关闭 | 当前 24h 在 `4h+1s` 不删，目录 `st_mtime` 会滑动。 |
+| 1. 4h 单租户 | `tte1/tte2` 各一已完成 run 与 session；A 终态 `t0`，B 终态 `t0+1h`；推进 `t0+3h59m`、`t0+4h+1s`，随后互换 A/B 时间重跑 | 前节点均在；后节点仅回收 A 的合格对象，B 文件大小/SHA 不变；互换后仅 B 回收。读操作及新增 ACK/对标文件不续期。跨租户候选立即失败关闭 | 当前 24h 在 `4h+1s` 不删，目录 `st_mtime` 会滑动；PR #42 仅使默认启动零删盘。 |
 | 2. 在途有界 | A 建 `queued` 与 `running` 各一，持久入队时间 `t0`；推进 `t0+29m59s`、`t0+30m+1s`、`t0+4h+1s` | 30m 前保护；后节点原子标 `interrupted`、记事件并释放保护；4h 后按终态规则可清理。重启/读不重置入队时间；状态写失败不得删除 | 当前 100 配额截断可在 30m 前删在途对象。 |
 | 3. 未收妥有界 | A 完成 run 有两件工件，无 ACK；另一 run 在 `t0+3h59m` ACK；推进 `t0+3h59m`、`t0+4h+1s` | 未 ACK 在 4h 前为 `pending_ack` 且保留；已 ACK 下次清理可回收；未 ACK 在 4h+1s 进入可删池；状态接口先给预计回收时间；仅下载分块不置 `acked` | 当前 24h 仍留盘，100 配额却可能提前删。 |
 | 4. 100/60 与硬上限 | A 造 101 run/61 session，含一在途、一 `pending_ack`、一被未 ACK run 引用；其余可删；B 保持 1+1；继续填满拟定硬上限并尝试新建 | 只淘汰 A 可删对象；三个保护对象与 B 字节完整；保护对象占满则 `429/409 QUOTA_EXHAUSTED_PROTECTED`，目录数不越硬上限；不能跨租户借配额 | 当前 `[:-100]`、`[:-60]` 会静默删除最老受保护对象，范围 A 基线测试已复现。 |
 | 5. 读/删竞态 | A 64 KiB 工件，两个进程与进程内两线程用 `Barrier` 卡住分块读取和合法清理；B 同时读自己数据；推进到 `t0+4h+1s` | 单块完整且哈希自洽，或明确 `404/410`；块间合法淘汰后下一块报错；无半文件、版本错配、跨租户删除或隐式 ACK；锁超时失败关闭 | 现有清理、ACK、对标与范围 A 的 MCP 单块快照使用进程内 `RLock`；跨进程/FileResponse 仍未统一锁。 |
 | 6. 永不 ACK 硬天花板 | A `pending_ack`，异常操作使其暂留；Agent 永不 ACK；推进 `t0+4h+1s`、`t0+23h59m`、`t0+24h+1s`，23h 重启 runner | 4h 后正常可删；若因已批准例外仍在，24h+1s 必须强制淘汰并记录零 PII `FORCED_EVICTION`；重启前后截止时刻相同 | 当前窗口随目录 `st_mtime` 滑动，无强制淘汰审计。 |
 | 7. 零 PII 审计 | 合成备注含 `SYN-NAME-ALICE`、`SYN-ID-0001`、自由文本；触发保护、可删、强制淘汰、权限拒绝和审计写失败；推进 `t0`、`t0+4h+1s`、`t0+24h+1s` | JSONL `0600`、父目录 `0700`；仅白名单字段与加盐哈希；全日志无原文、`client_note` 或原路径；审计写失败时实际删除数为 0 并返回错误；删除失败有事件 | 当前五处 `ignore_errors=True` 可吞权限错误，且无该审计文件。 |
-| 8. dry-run/回滚 | A/B 各一合成到期对象；先设 `DRY_RUN=true`，后设 `PAUSED=true`；模拟卷外快照写失败及哈希不符；推进 `t0+4h+1s`，连续观察 24h | dry-run 只列拟删哈希清单、真实删除数 0；暂停立即止血；快照失败/校验不符则升级中止且开关不切换；批准后才可真删，恢复演练字节/SHA 与快照一致 | 当前无 dry-run、暂停或卷外快照门槛，写路径可直接真删。 |
+| 8. dry-run/回滚 | A/B 各一合成到期对象；先设 `DRY_RUN=true`，后设 `PAUSED=true`；模拟卷外快照写失败及哈希不符；推进 `t0+4h+1s`，连续观察 24h | dry-run 只列拟删哈希清单、真实删除数 0；暂停立即止血；快照失败/校验不符则升级中止且开关不切换；批准后才可真删，恢复演练字节/SHA 与快照一致 | PR #42 默认禁用启动清理，但当前仍无留存 dry-run、运行时暂停或卷外快照门槛；五处写路径仍可直接真删。 |
 
 额外失败关闭输入：终态时间戳缺失/倒退、受保护对象占满硬上限、审计不可写、锁超时、哈希损坏和跨租户路径注入；每例均要求明确错误码与“零猜测性删除”。
 

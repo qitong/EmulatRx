@@ -14,6 +14,11 @@ from ._common import (
     SOURCE_MODE_SYNTHETIC_ONLY,
     SOURCE_MODE_USER_COHORT,
     USER_COHORT_CAUSAL_CLAIMS,
+    is_blank_or_synthetic_volume_required,
+    is_startup_purge_disabled,
+    is_synthetic_instance_only,
+    parse_strict_bool_env,
+    validate_synthetic_instance_env,
 )
 from .cohort_ingest import (
     ingest_user_cohort,
@@ -87,6 +92,7 @@ from .rct_matcher import (
 from .sample_cohorts import (
     CLINICAL_IDEA_PRESETS,
     SAMPLE_COHORT_SPECS,
+    builtin_syn_sample_digests,
     generate_sample_cohort_csv_bytes,
 )
 from .synthetic import generate_synthetic_cohort
@@ -162,5 +168,11 @@ __all__ = [
     "assert_no_row_level_data",
     "assert_protocol_doc_enabled",
     "attach_protocol_documents_to_bundle_dir",
+    "builtin_syn_sample_digests",
+    "is_blank_or_synthetic_volume_required",
     "is_protocol_doc_enabled",
+    "is_startup_purge_disabled",
+    "is_synthetic_instance_only",
+    "parse_strict_bool_env",
+    "validate_synthetic_instance_env",
 ]

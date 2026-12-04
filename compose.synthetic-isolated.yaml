@@ -1,0 +1,61 @@
+name: emulatrx-synth-8614
+services:
+  synth-preview:
+    container_name: emulatrx-synth-preview-8614
+    build:
+      context: .
+      dockerfile: Dockerfile.preview
+      args:
+        CODE_COMMIT: ${EMULATRX_CODE_COMMIT:?Set tested 40-hex commit SHA}
+        TTE_DEPENDENCY_COMMIT: ${EMULATRX_TTE_DEPENDENCY_COMMIT:?Set pinned reviewed 40-hex commit SHA}
+    image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?Set tested 40-hex commit SHA}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "${EMULATRX_SYNTH_BIND_IP:-127.0.0.1}:${EMULATRX_SYNTH_PORT:-8614}:8000"
+    networks:
+      - synth_isolated_net
+    environment:
+      EMULATRX_SYNTHETIC_INSTANCE_ONLY: "1"
+      EMULATRX_DISABLE_STARTUP_PURGE: "1"
+      EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME: "1"
+      EMULATRX_FORBIDDEN_LEGACY_ROOTS: "/opt/emulatrx-preview"
+      EMULATRX_WEB_PASSWORD_FILE: /run/secrets/synth_web_password
+      EMULATRX_MCP_TOKEN_FILE: /run/secrets/synth_mcp_token
+      EMULATRX_ALLOWED_HOSTS: ${EMULATRX_SYNTH_ALLOWED_HOSTS:?Set private host:8614 list without tte.medinc.cn, :8600, or :8602}
+      # Explicitly disable outbound LLM key mounting and multi-tenant user token files in isolated synthetic mode.
+      EMULATRX_LLM_API_KEY_FILE: /nonexistent/disabled_in_synthetic_isolated
+      EMULATRX_OFFLINE_RCT_CATALOG: "${EMULATRX_OFFLINE_RCT_CATALOG:-0}"
+    secrets:
+      - synth_web_password
+      - synth_mcp_token
+    volumes:
+      - /opt/emulatrx-synth-preview-8614/data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3).read()); assert d.get('synthetic_instance_only') is True and d.get('startup_purge_disabled') is True",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+networks:
+  synth_isolated_net:
+    driver: bridge
+secrets:
+  synth_web_password:
+    file: /opt/emulatrx-synth-preview-8614/secrets/web_password
+  synth_mcp_token:
+    file: /opt/emulatrx-synth-preview-8614/secrets/mcp_token

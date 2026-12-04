@@ -50,6 +50,16 @@ from emulatrx_tte.llm_assist import (
     extract_untrusted_Note_forbidden_tokens,
     is_whitelisted_clinical_category,
 )
+from .isolation_guard import (
+    assert_disjoint_from_legacy_roots,
+    is_blank_or_synthetic_volume_required,
+    is_startup_purge_disabled,
+    is_synthetic_instance_only,
+    validate_synthetic_instance_env,
+    verify_synthetic_run_dir,
+    verify_synthetic_session_record,
+    verify_volume_blank_or_synthetic,
+)
 from .tte_screen import screen_cohort, validate_screening_criteria
 from .user_context import CURRENT_USER_NAMESPACE, resolve_user_namespace
 
@@ -271,7 +281,15 @@ def _read_curve_series(curves_dir: Path) -> list[dict]:
 
 class TTERunner:
     def __init__(self, root):
-        self.root = Path(root).resolve()
+        validate_synthetic_instance_env()
+        raw_root = Path(root).expanduser()
+        if is_synthetic_instance_only():
+            assert_disjoint_from_legacy_roots(raw_root)
+            if os.path.islink(raw_root):
+                raise RuntimeError("SYNTHETIC_ISOLATION_VIOLATION: runs root must not be a symlink")
+        if is_blank_or_synthetic_volume_required():
+            verify_volume_blank_or_synthetic(raw_root)
+        self.root = raw_root.resolve()
         _mkdir_0700(self.root)
         self.sessions_root = self.root / "sessions"
         _mkdir_0700(self.sessions_root)
@@ -280,7 +298,10 @@ class TTERunner:
         self._maintenance = threading.Lock()
         self._lock_guard = threading.Lock()
         self._user_locks: dict[str, threading.RLock] = {}
-        self.cleanup(startup=True)
+        if is_startup_purge_disabled():
+            self._mark_interrupted_on_startup()
+        else:
+            self.cleanup(startup=True)
 
     def _user_lock(self, ns: str) -> threading.RLock:
         with self._lock_guard:
@@ -291,21 +312,74 @@ class TTERunner:
             return lock
 
     def _namespace(self, explicit: str | None = None) -> str:
-        return resolve_user_namespace(explicit)
+        ns = resolve_user_namespace(explicit)
+        if is_synthetic_instance_only() and ns != "default":
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例仅允许单命名空间 default，禁止多租户用户目录访问。",
+            )
+        return ns
 
     def _assert_contained(self, path: Path) -> Path:
         """Reject symlink escapes. The resolved path must stay inside ``self.root``."""
         root = self.root.resolve()
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if os.path.islink(path):
+            raise ContractError(err_code, "symlink traversal blocked")
+        try:
+            lex_rel = path.relative_to(self.root)
+            cursor = self.root
+            for part in lex_rel.parts:
+                if part in ("", ".", ".."):
+                    raise ContractError(err_code, "unsafe relative segment blocked")
+                cursor = cursor / part
+                if os.path.islink(cursor):
+                    raise ContractError(err_code, "symlink traversal blocked")
+        except ValueError:
+            pass
         try:
             relative = path.resolve().relative_to(root)
         except ValueError as exc:
-            raise ContractError("PATH_TRAVERSAL_BLOCKED", "resolved path escaped the runs root") from exc
+            raise ContractError(err_code, "resolved path escaped the runs root") from exc
         cursor = root
         for part in relative.parts:
             cursor = cursor / part
             if cursor.is_symlink():
-                raise ContractError("PATH_TRAVERSAL_BLOCKED", "symlink traversal blocked")
+                raise ContractError(err_code, "symlink traversal blocked")
         return cursor
+
+    def _assert_run_artifact_contained(self, run_dir: Path, candidate: Path) -> Path:
+        """Walk every component from ``self.root`` and ``run_dir`` to ``candidate`` and reject any symlink or escape."""
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        self._assert_contained(run_dir)
+        try:
+            rel_lex = candidate.relative_to(run_dir)
+        except ValueError as exc:
+            raise ContractError(err_code, "artifact path escaped run directory") from exc
+        if not rel_lex.parts or any(part in ("", ".", "..") for part in rel_lex.parts):
+            raise ContractError(err_code, "invalid relative artifact path")
+        cursor = run_dir
+        for part in rel_lex.parts:
+            cursor = cursor / part
+            if os.path.islink(cursor):
+                raise ContractError(err_code, f"symlink component {part!r} blocked inside run directory")
+        resolved_run = run_dir.resolve()
+        resolved_cand = candidate.resolve()
+        try:
+            resolved_rel = resolved_cand.relative_to(resolved_run)
+        except ValueError as exc:
+            raise ContractError(err_code, "resolved artifact path escaped run directory") from exc
+        walk = resolved_run
+        for part in resolved_rel.parts:
+            walk = walk / part
+            if os.path.islink(walk):
+                raise ContractError(err_code, "symlink traversal blocked")
+        return resolved_cand
+
+    def _is_contained_regular_artifact(self, run_dir: Path, rel_name: str) -> bool:
+        target = run_dir / rel_name
+        self._assert_run_artifact_contained(run_dir, target)
+        return target.is_file() and not os.path.islink(target)
 
     def _user_dirs(self, ns: str) -> tuple[Path, Path]:
         """Return ``(sessions_dir, runs_dir)`` for a namespace.
@@ -400,7 +474,44 @@ class TTERunner:
     def _write_status(self, path, status):
         _atomic_write_bytes(path / "status.json", _bytes(status))
 
+    def _mark_interrupted_namespace(self, runs_parent: Path, ns: str, *, skip_names: frozenset[str]) -> None:
+        """Startup-only recovery: mark queued/running runs as interrupted with ZERO file/dir deletions."""
+        with self._user_lock(ns):
+            if not runs_parent.is_dir() or runs_parent.is_symlink():
+                return
+            for path in runs_parent.iterdir():
+                if path.name in skip_names:
+                    continue
+                if path.is_symlink() or not path.is_dir() or not RUN_ID.fullmatch(path.name):
+                    continue
+                status_file = path / "status.json"
+                if status_file.is_symlink() or not status_file.is_file():
+                    continue
+                try:
+                    status = self._status(path)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(status, dict) and status.get("state") in ("queued", "running"):
+                    status.update(state="interrupted", error="Server restarted before this run finished")
+                    self._write_status(path, status)
+
+    def _mark_interrupted_on_startup(self) -> None:
+        with self._maintenance:
+            self._mark_interrupted_namespace(self.root, "default", skip_names=_LEGACY_ROOT_SKIP)
+            users = self.root / "users"
+            if users.is_symlink() or not users.is_dir():
+                return
+            for child in list(users.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", child.name):
+                    continue
+                self._mark_interrupted_namespace(child / "runs", child.name, skip_names=frozenset())
+
     def cleanup(self, startup=False):
+        if startup and is_startup_purge_disabled():
+            self._mark_interrupted_on_startup()
+            return
         with self._maintenance:
             self._cleanup_namespace(self.root, self.sessions_root, "default", startup=startup, skip_names=_LEGACY_ROOT_SKIP)
             users = self.root / "users"
@@ -479,11 +590,88 @@ class TTERunner:
         sample_id: str | None = None,
         user_namespace: str | None = None,
     ) -> dict:
+        ns = self._namespace(user_namespace)
+        synth_only = is_synthetic_instance_only()
+        canonical_sample_id: str | None = None
+        synthetic_builtin_verified = False
+
+        if synth_only:
+            from emulatrx_tte.sample_cohorts import (
+                SAMPLE_COHORT_SPECS,
+                SAMPLE_ID_ALIASES,
+                generate_sample_cohort_csv_bytes,
+            )
+
+            if (user_note or "").strip() != "":
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例禁止提交自由文本临床备注（user_note）。",
+                )
+            raw_sid = (sample_id or "").strip()
+            canonical_sample_id = SAMPLE_ID_ALIASES.get(raw_sid, raw_sid)
+            if not raw_sid or canonical_sample_id not in SAMPLE_COHORT_SPECS:
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例已硬锁关闭外部队列上传；请仅载入内置 SYN-* 合成样表或使用无数据模拟预演。",
+                )
+            expected_fname, expected_bytes = generate_sample_cohort_csv_bytes(
+                canonical_sample_id,
+                force_syn_ids=True,
+            )
+            if (
+                len(raw_bytes) != len(expected_bytes)
+                or hashlib.sha256(raw_bytes).hexdigest() != hashlib.sha256(expected_bytes).hexdigest()
+            ):
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例拒绝非内置确定性 SYN-* 样表字节流。",
+                )
+            filename = expected_fname
+            if session_id and SESSION_ID.fullmatch(session_id):
+                existing_cand = self._sessions_parent(ns) / session_id
+                if os.path.lexists(existing_cand):
+                    verify_synthetic_session_record(existing_cand)
+
         if len(raw_bytes) > MAX_USER_COHORT_BYTES:
             raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
 
         df, delimiter, encoding = read_tabular_cohort_bytes(raw_bytes, filename=filename)
         input_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        if synth_only:
+            explicit_id_cols = {
+                "synthetic_case_id",
+                "subject_id",
+                "__subject_id",
+                "deid_patient_id",
+                "case_no",
+                "patient_id",
+                "id",
+            }
+            matched_cols = [col for col in df.columns if str(col).strip().lower() in explicit_id_cols]
+            if not matched_cols or len(df) == 0:
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例要求所有受试者主键列非空且以 SYN- 开头。",
+                )
+            for id_col in matched_cols:
+                col_obj = df[id_col]
+                if hasattr(col_obj, "ndim") and col_obj.ndim == 2:
+                    for sub_idx in range(col_obj.shape[1]):
+                        sub_series = col_obj.iloc[:, sub_idx].dropna().astype(str).str.strip()
+                        if len(sub_series) != len(df) or not bool((sub_series.str.startswith("SYN-") & (sub_series.str.len() > 4)).all()):
+                            raise ContractError(
+                                "SYNTHETIC_INSTANCE_ONLY",
+                                "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝写入会话。",
+                            )
+                else:
+                    id_series = col_obj.dropna().astype(str).str.strip()
+                    if len(id_series) != len(df) or not bool((id_series.str.startswith("SYN-") & (id_series.str.len() > 4)).all()):
+                        raise ContractError(
+                            "SYNTHETIC_INSTANCE_ONLY",
+                            "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝写入会话。",
+                        )
+            synthetic_builtin_verified = True
 
         # Collect all non-whitelisted cohort strings & note identifiers so every outbound LLM call in this session enforces 0 leakage
         profile = profile_cohort_dataframe(df, filename=filename, input_sha256=input_sha)
@@ -499,7 +687,6 @@ class TTERunner:
             sample_id=sample_id,
         )
 
-        ns = self._namespace(user_namespace)
         self.cleanup()
         sessions_parent = self._sessions_parent(ns)
         with self._user_lock(ns):
@@ -512,6 +699,8 @@ class TTERunner:
                 session_id=session_id,
                 user_note=user_note,
                 sample_id=sample_id,
+                canonical_sample_id=canonical_sample_id,
+                synthetic_builtin_verified=synthetic_builtin_verified,
                 input_sha=input_sha,
                 delimiter=delimiter,
                 encoding=encoding,
@@ -529,6 +718,8 @@ class TTERunner:
         session_id: str | None,
         user_note: str,
         sample_id: str | None,
+        canonical_sample_id: str | None = None,
+        synthetic_builtin_verified: bool = False,
         input_sha: str,
         delimiter: str,
         encoding: str,
@@ -575,6 +766,9 @@ class TTERunner:
             "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "run_ids": prev_runs,
         }
+        if synthetic_builtin_verified and canonical_sample_id:
+            meta["synthetic_builtin_verified"] = True
+            meta["canonical_sample_id"] = canonical_sample_id
         _atomic_write_bytes(sdir / "profile.json", _bytes(profile))
         _atomic_write_bytes(sdir / "interpretation.json", _bytes(interpretation))
         _atomic_write_bytes(sdir / "default_mapping.json", _bytes(default_mapping))
@@ -591,7 +785,17 @@ class TTERunner:
 
     def get_session(self, session_id: str) -> dict:
         sdir = self._session_path(session_id)
-        meta = json.loads((sdir / "session_meta.json").read_text(encoding="utf-8"))
+        try:
+            meta = json.loads((sdir / "session_meta.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if is_synthetic_instance_only():
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例拒绝读取元数据缺失或损坏的会话。",
+                ) from exc
+            raise
+        if is_synthetic_instance_only():
+            meta = verify_synthetic_session_record(sdir, meta)
         profile = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
         interpretation = json.loads((sdir / "interpretation.json").read_text(encoding="utf-8"))
         default_mapping = json.loads((sdir / "default_mapping.json").read_text(encoding="utf-8"))
@@ -607,6 +811,11 @@ class TTERunner:
 
     def issue_upload_ticket(self, filename: str = "cohort.csv") -> dict:
         """Reserve a single-use 600s upload ticket bound to the caller's user namespace."""
+        if is_synthetic_instance_only():
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例已硬锁关闭外部文件与上传票据入口；请仅使用内置 SYN-* 合成样表或无数据模拟预演。",
+            )
         ns = self._namespace()
         ticket = secrets.token_urlsafe(32)
         session_id = uuid.uuid4().hex
@@ -629,6 +838,11 @@ class TTERunner:
         return record
 
     def consume_upload_ticket(self, ticket_id: str, raw: bytes, filename: str | None = None) -> dict:
+        if is_synthetic_instance_only():
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例已硬锁关闭外部文件与上传票据入口；请仅使用内置 SYN-* 合成样表或无数据模拟预演。",
+            )
         if not isinstance(ticket_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", ticket_id):
             raise ContractError("UPLOAD_TICKET_INVALID", "upload ticket is unknown or already used")
         path = self.root / "upload_tickets" / f"{ticket_id}.json"
@@ -660,6 +874,8 @@ class TTERunner:
         if session_id:
             if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
                 raise ContractError("INVALID_SESSION_ID", "无效的会话编号。")
+            if is_synthetic_instance_only():
+                self.get_session(session_id)
         ns = self._namespace()
         self.cleanup()
         parent = self._runs_parent(ns)
@@ -680,6 +896,7 @@ class TTERunner:
                         "state": "adopting",
                         "kind": "grace_period_ccw",
                         "project_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                        "source_mode": SOURCE_MODE_SYNTHETIC_ONLY,
                         "gate_status": gate_status,
                         "stage": "adopting",
                         "seed": seed,
@@ -719,6 +936,7 @@ class TTERunner:
                 "state": state,
                 "kind": "grace_period_ccw",
                 "project_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                "source_mode": SOURCE_MODE_SYNTHETIC_ONLY,
                 "gate_status": gate_status,
                 "stage": state,
                 "seed": seed,
@@ -755,6 +973,11 @@ class TTERunner:
         return ()
 
     def update_session_note(self, session_id: str, user_note: str) -> dict:
+        if is_synthetic_instance_only():
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例禁止写入自由文本会话备注。",
+            )
         sess = self.get_session(session_id)
         sdir = self._session_path(session_id)
         existing_forbidden = list(self.get_session_forbidden_values(session_id))
@@ -923,6 +1146,7 @@ class TTERunner:
                     "state": "queued",
                     "kind": "synthetic_tte",
                     "project_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                    "source_mode": SOURCE_MODE_SYNTHETIC_ONLY,
                     "case_count": cases,
                     "seed": seed,
                     "bootstrap_iterations": bootstrap_iterations,
@@ -1080,6 +1304,8 @@ class TTERunner:
         ns = self._namespace()
         sdir = self._sessions_parent(ns) / session_id
         meta_file = sdir / "session_meta.json"
+        if is_synthetic_instance_only() and os.path.lexists(sdir):
+            verify_synthetic_session_record(sdir)
         if sdir.is_symlink() or not meta_file.is_file():
             return
         raw_probe = " ".join(p for p in (condition, intervention, comparator, outcome) if p)
@@ -1318,6 +1544,7 @@ class TTERunner:
                     "state": "queued",
                     "kind": "simulated_cohort_tte",
                     "project_mode": SOURCE_MODE_SIMULATED_COHORT,
+                    "source_mode": SOURCE_MODE_SIMULATED_COHORT,
                     "case_count": cases,
                     "seed": seed,
                     "bootstrap_iterations": bootstrap_iterations,
@@ -1416,13 +1643,15 @@ class TTERunner:
             started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
             def _queued(run_id: str) -> dict:
-                return {
+                smeta_src = sess.get("meta") or {}
+                out_st = {
                     "run_id": run_id,
                     "user_namespace": ns,
                     "session_id": session_id,
                     "state": "queued",
                     "kind": "user_cohort_tte",
                     "project_mode": SOURCE_MODE_USER_COHORT,
+                    "source_mode": SOURCE_MODE_USER_COHORT,
                     "seed": seed_i,
                     "bootstrap_iterations": boot_i,
                     "weight_method": chosen_weight,
@@ -1432,6 +1661,10 @@ class TTERunner:
                     "stage": "queued",
                     "started_utc": started_utc,
                 }
+                if smeta_src.get("synthetic_builtin_verified") is True:
+                    out_st["synthetic_builtin_verified"] = True
+                    out_st["sample_id"] = smeta_src.get("canonical_sample_id") or smeta_src.get("sample_id")
+                return out_st
 
             run_id, path, status = self._allocate_published_run(ns, _queued)
             _atomic_write_bytes(path / "mapping.json", _bytes(mapping))
@@ -1573,9 +1806,9 @@ class TTERunner:
                 raise RuntimeError("run artifacts exceed limit")
             status["artifact_bytes"] = total_bytes
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
             }
@@ -1667,9 +1900,9 @@ class TTERunner:
                 key=lambda item: str(item.relative_to(path)),
             )
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
             }
@@ -1771,12 +2004,12 @@ class TTERunner:
                 key=lambda item: str(item.relative_to(path)),
             )
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
-                and str(p.relative_to(path)) not in ("bundle/standardized_cohort.csv", "bundle/weighted_cohort.csv")
+                and p.relative_to(path).as_posix() not in ("bundle/standardized_cohort.csv", "bundle/weighted_cohort.csv")
             }
             preview_man = {**base_man, "output_sha256": out_sha}
             unified_man = {
@@ -1902,7 +2135,10 @@ class TTERunner:
 
     def get(self, run_id):
         path = self._path(run_id)
-        status = self._status(path)
+        if is_synthetic_instance_only():
+            status = verify_synthetic_run_dir(path)
+        else:
+            status = self._status(path)
         return self._materialize(path, status)
 
     def _materialize(self, path: Path, status: dict):
@@ -1984,7 +2220,11 @@ class TTERunner:
 
     def artifacts(self, run_id, *, _status_override: dict | None = None):
         path = self._path(run_id)
-        status = _status_override if isinstance(_status_override, dict) else self._status(path)
+        if is_synthetic_instance_only():
+            verified_st = verify_synthetic_run_dir(path)
+            status = _status_override if isinstance(_status_override, dict) else verified_st
+        else:
+            status = _status_override if isinstance(_status_override, dict) else self._status(path)
         if status["state"] not in ("completed", "blocked"):
             return []
         kind = status.get("kind", "synthetic_tte")
@@ -2007,7 +2247,7 @@ class TTERunner:
                 "curves/naive_cif_curves.csv",
             ]
             names.append("benchmark_result.json")
-            return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "synthetic_tte":
             names = [
                 "protocol.json",
@@ -2037,15 +2277,17 @@ class TTERunner:
                 "estimates/audit_report.md",
                 "estimates/run_manifest.json",
             ]
-            curve_dir = path / "estimates" / "curves"
-            if curve_dir.is_dir():
+            est_dir = path / "estimates"
+            curve_dir = est_dir / "curves"
+            if est_dir.is_dir() and not os.path.islink(est_dir) and curve_dir.is_dir() and not os.path.islink(curve_dir):
+                self._assert_run_artifact_contained(path, curve_dir)
                 names.extend(
                     f"estimates/curves/{p.name}"
                     for p in sorted(curve_dir.glob("*.csv"))
                     if p.is_file() and not p.is_symlink()
                 )
             names.append("benchmark_result.json")
-            return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
@@ -2076,20 +2318,24 @@ class TTERunner:
         ]
         if kind == "simulated_cohort_tte":
             candidates.extend(["bundle/cohort.csv", "bundle/weighted_cohort.csv"])
-        curve_dir = path / "bundle" / "curves"
-        if curve_dir.is_dir():
+        bdir = path / "bundle"
+        curve_dir = bdir / "curves"
+        if bdir.is_dir() and not os.path.islink(bdir) and curve_dir.is_dir() and not os.path.islink(curve_dir):
+            self._assert_run_artifact_contained(path, curve_dir)
             candidates.extend(
                 f"bundle/curves/{p.name}"
                 for p in sorted(curve_dir.glob("*.csv"))
                 if p.is_file() and not p.is_symlink()
             )
-        return [name for name in candidates if (path / name).is_file() and not (path / name).is_symlink()]
+        return [name for name in candidates if self._is_contained_regular_artifact(path, name)]
 
     def record_benchmark_artifact(self, run_id: str, benchmark_result: dict) -> None:
         """Keep the aggregate benchmark response with its namespace-bound run."""
         ns = self._namespace()
         with self._user_lock(ns):
             path = self._path(run_id)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(path)
             state = self._status(path).get("state")
             if state in ("queued", "running"):
                 raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run has no completed benchmark artifacts")
@@ -2181,6 +2427,8 @@ class TTERunner:
                 raise ContractError("INVALID_MANIFEST_SHA256", "[INVALID_MANIFEST_SHA256] manifest_sha256 must be a non-empty string")
             if not isinstance(client_note, str) or len(client_note) > 1000:
                 raise ContractError("INVALID_CLIENT_NOTE", "[INVALID_CLIENT_NOTE] client_note must be a string of at most 1000 characters")
+            if is_synthetic_instance_only() and client_note:
+                raise ContractError("SYNTHETIC_INSTANCE_ONLY", "[SYNTHETIC_INSTANCE_ONLY] free-text handback notes are disabled on the synthetic-only instance")
             if client_saved_confirmed is not True:
                 raise ContractError("HANDBACK_CLIENT_SAVE_NOT_CONFIRMED", "[HANDBACK_CLIENT_SAVE_NOT_CONFIRMED] Agent must confirm durable local save")
             manifest = self.artifact_manifest(run_id)
@@ -2211,12 +2459,22 @@ class TTERunner:
             return {**receipt, "handback_state": "acked", "idempotent_replay": False}
 
     def artifact_path(self, run_id, name):
+        run_dir = self._path(run_id)
+        if is_synthetic_instance_only():
+            verify_synthetic_run_dir(run_dir)
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if not isinstance(name, str) or not name or name.startswith("/"):
+            raise ContractError(err_code, "invalid artifact path")
+        parts = Path(name).parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            raise ContractError(err_code, "invalid artifact path")
+        candidate = run_dir / name
+        resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable for this run")
-        path = self._path(run_id) / name
-        if path.is_symlink() or not path.is_file():
+        if os.path.islink(candidate) or not resolved.is_file():
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable")
-        return path
+        return resolved
 
     def read_artifact_snapshot(self, run_id: str, name: str, *, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = MCP_CHUNK_BYTES) -> dict:
         """Read and encode one allowed artifact version under the namespace lock."""
@@ -2256,6 +2514,7 @@ class TTERunner:
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
             raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
         path = self.artifact_path(run_id, name)
+        self._assert_contained(path)
         size = path.stat().st_size
         if offset > size:
             raise ContractError("INVALID_RANGE", "offset exceeds artifact size")
@@ -2384,7 +2643,7 @@ class TTERunner:
                     cases=cases,
                     out_dir=work / "synth",
                     dgp_params_path=dgp_path,
-                    id_prefix="SIM",
+                    id_prefix="SYN" if is_synthetic_instance_only() else "SIM",
                 )
                 cohort_path = work / "synth" / "cohort.csv"
             else:

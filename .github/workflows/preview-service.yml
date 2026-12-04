@@ -25,6 +25,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v
       - name: Test protocol document export, MCP render tool, Stage-6 resources, and guided skill
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v
+      - name: Test pure synthetic instance hard-lock, startup zero-purge, and volume isolation preflight
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v
   arm64-image:
     runs-on: ubuntu-24.04-arm
     steps:
@@ -56,7 +58,7 @@ jobs:
             -v "$SMOKE_SECRETS/web_pass:/run/secrets/web_pass:ro" \
             -v "$SMOKE_SECRETS/mcp_token:/run/secrets/mcp_token:ro" \
             "emulatrx-preview:$COMMIT_SHA"
-          trap 'docker rm -f emulatrx-http-smoke >/dev/null 2>&1 || true; rm -rf "$SMOKE_SECRETS"' EXIT
+          trap 'docker rm -f emulatrx-http-smoke emulatrx-synth-hardlock-smoke >/dev/null 2>&1 || true; rm -rf "$SMOKE_SECRETS"' EXIT
           python3 - <<'PY'
           import base64, json, time, urllib.error, urllib.request
 
@@ -145,6 +147,127 @@ jobs:
           print("ARM64 live HTTP black-box smoke passed!")
           PY
           docker rm -f emulatrx-http-smoke
+          docker run -d --name emulatrx-synth-hardlock-smoke -p 127.0.0.1:18614:8000 \
+            -e EMULATRX_SYNTHETIC_INSTANCE_ONLY=1 \
+            -e EMULATRX_DISABLE_STARTUP_PURGE=1 \
+            -e EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME=1 \
+            -e EMULATRX_RUNS_DIR=/tmp/tte-synth-smoke-runs \
+            -e EMULATRX_OFFLINE_RCT_CATALOG=1 \
+            -e EMULATRX_ALLOWED_HOSTS=127.0.0.1:18614 \
+            -e EMULATRX_WEB_PASSWORD_FILE=/run/secrets/web_pass \
+            -e EMULATRX_MCP_TOKEN_FILE=/run/secrets/mcp_token \
+            -v "$SMOKE_SECRETS/web_pass:/run/secrets/web_pass:ro" \
+            -v "$SMOKE_SECRETS/mcp_token:/run/secrets/mcp_token:ro" \
+            "emulatrx-preview:$COMMIT_SHA"
+          python3 - <<'PY'
+          import base64, json, time, urllib.error, urllib.request
+
+          base = "http://127.0.0.1:18614"
+          web_hdr = {"Authorization": "Basic " + base64.b64encode(b"preview:" + b"w" * 40).decode()}
+          mcp_hdr = {
+              "Authorization": "Bearer " + "m" * 40,
+              "Content-Type": "application/json",
+              "Accept": "application/json, text/event-stream",
+          }
+
+          def status_of(req):
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      return resp.status, resp.read().decode("utf-8")
+              except urllib.error.HTTPError as exc:
+                  return exc.code, exc.read().decode("utf-8")
+
+          for _ in range(30):
+              try:
+                  code, txt = status_of(urllib.request.Request(f"{base}/healthz"))
+                  if code == 200:
+                      hz = json.loads(txt)
+                      assert hz.get("synthetic_instance_only") is True, hz
+                      assert hz.get("startup_purge_disabled") is True, hz
+                      break
+              except Exception:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("Isolated synthetic container /healthz did not become ready")
+
+          boundary = "----EmulatRxSynthSmokeBoundary"
+          mp_body = (
+              f"--{boundary}\r\n"
+              'Content-Disposition: form-data; name="file"; filename="ext.csv"\r\n'
+              "Content-Type: text/csv\r\n\r\n"
+              "id,trt,time,event\nP1,1,10,1\n"
+              f"\r\n--{boundary}--\r\n"
+          ).encode("utf-8")
+          mp_code, mp_txt = status_of(
+              urllib.request.Request(
+                  f"{base}/api/sessions/upload",
+                  data=mp_body,
+                  headers={**web_hdr, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                  method="POST",
+              )
+          )
+          assert mp_code == 403 and "SYNTHETIC_INSTANCE_ONLY" in mp_txt, (mp_code, mp_txt)
+
+          unauth_tk_code, _ = status_of(
+              urllib.request.Request(
+                  f"{base}/api/sessions/upload-ticket/aaaaaaaaaaaaaaaaaaaa",
+                  data=b"id,trt,time,event\n",
+                  method="POST",
+              )
+          )
+          assert unauth_tk_code == 401, unauth_tk_code
+
+          tk_code, tk_txt = status_of(
+              urllib.request.Request(
+                  f"{base}/api/sessions/upload-ticket/aaaaaaaaaaaaaaaaaaaa",
+                  data=b"id,trt,time,event\n",
+                  headers={**web_hdr, "Content-Type": "text/csv"},
+                  method="POST",
+              )
+          )
+          assert tk_code == 403 and "SYNTHETIC_INSTANCE_ONLY" in tk_txt, (tk_code, tk_txt)
+
+          for mcp_args in (
+              {"csv_text": "id,trt,time,event\nP1,1,10,1\n"},
+              {"issue_upload_ticket": True},
+          ):
+              m_code, m_txt = status_of(
+                  urllib.request.Request(
+                      f"{base}/mcp",
+                      data=json.dumps(
+                          {
+                              "jsonrpc": "2.0",
+                              "id": 11,
+                              "method": "tools/call",
+                              "params": {"name": "ingest_cohort_session", "arguments": mcp_args},
+                          }
+                      ).encode("utf-8"),
+                      headers=mcp_hdr,
+                      method="POST",
+                  )
+              )
+              assert m_code == 200 and "SYNTHETIC_INSTANCE_ONLY" in m_txt, (m_code, m_txt)
+
+          s_code, s_txt = status_of(
+              urllib.request.Request(
+                  f"{base}/api/sessions/upload",
+                  data=json.dumps({"sample_id": "t2dm_cv_carolina"}).encode("utf-8"),
+                  headers={**web_hdr, "Content-Type": "application/json"},
+                  method="POST",
+              )
+          )
+          assert s_code == 200, s_txt
+          sid = json.loads(s_txt)["session_id"]
+          dl_code, dl_csv = status_of(
+              urllib.request.Request(f"{base}/api/samples/t2dm_cv_carolina/download", headers=web_hdr)
+          )
+          assert dl_code == 200 and "SYN-HOSP-2024-0001" in dl_csv, dl_code
+          del_code, _ = status_of(urllib.request.Request(f"{base}/api/cohorts/{sid}", headers=web_hdr, method="DELETE"))
+          assert del_code == 200, del_code
+          assert status_of(urllib.request.Request(f"{base}/api/cohorts/{sid}", headers=web_hdr))[0] == 404
+          print("ARM64 isolated synthetic hard-lock container smoke passed!")
+          PY
+          docker rm -f emulatrx-synth-hardlock-smoke
           docker save "emulatrx-preview:$COMMIT_SHA" | gzip -1 > emulatrx-preview-arm64.tar.gz
           sha256sum emulatrx-preview-arm64.tar.gz > emulatrx-preview-arm64.tar.gz.sha256
       - uses: actions/upload-artifact@v4
