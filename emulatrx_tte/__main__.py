@@ -8,12 +8,20 @@ import os
 from pathlib import Path
 import sys
 
-from ._common import ALLOWED_SOURCE_MODES, ContractError, GateBlockedError, read_strict_json
+from ._common import (
+    ALLOWED_SOURCE_MODES,
+    ContractError,
+    GateBlockedError,
+    is_synthetic_instance_only,
+    read_strict_json,
+    validate_synthetic_instance_env,
+)
 from .ccw import (
     generate_synthetic_ccw_cohort,
     run_ccw_synthetic_pipeline,
     validate_ccw_protocol,
 )
+from .cohort_ingest import ingest_user_cohort
 from .competing_risks import ALLOWED_CENSORING_IPCW, estimate_competing_risks
 from .diagnostics import diagnose_cohort
 from .pipeline import (
@@ -34,7 +42,54 @@ def _parse_strict_cli_int(raw: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer value: '{raw}'") from exc
 
 
+def _assert_cli_cohort_syn_ids(cohort_path: Path) -> None:
+    """Reject any CLI cohort CSV lacking SYN-* subject IDs when synthetic-only lock is active."""
+    import csv
+
+    try:
+        with cohort_path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            headers = list(reader.fieldnames or [])
+            if not headers:
+                raise ContractError("SYNTHETIC_INSTANCE_ONLY", "纯合成隔离实例拒绝读取空表头外部队列文件。")
+            id_col = None
+            for cand in ("subject_id", "deid_patient_id", "case_no", "patient_id", "id"):
+                if cand in headers:
+                    id_col = cand
+                    break
+            if id_col is None:
+                id_col = headers[0]
+            rows_seen = 0
+            for row in reader:
+                rows_seen += 1
+                val = str(row.get(id_col) or "").strip()
+                if not val.startswith("SYN-"):
+                    raise ContractError(
+                        "SYNTHETIC_INSTANCE_ONLY",
+                        f"纯合成隔离实例拒绝非 SYN-* 受试者标识（列 {id_col}: {val!r}）。",
+                    )
+            if rows_seen == 0:
+                raise ContractError("SYNTHETIC_INSTANCE_ONLY", "纯合成隔离实例拒绝空队列文件。")
+    except ContractError:
+        raise
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise ContractError("SYNTHETIC_INSTANCE_ONLY", f"纯合成隔离实例拒绝解析外部队列文件：{exc}") from exc
+
+
+def _assert_cli_ingest_manifest_syn(manifest_path: Path) -> None:
+    from .sample_cohorts import builtin_syn_sample_digests
+
+    _, man_obj = read_strict_json(manifest_path, max_bytes=256 * 1024)
+    allowed_shas = {sha for _f, sha in builtin_syn_sample_digests().values()}
+    if str(man_obj.get("input_sha256") or "") not in allowed_shas:
+        raise ContractError(
+            "SYNTHETIC_INSTANCE_ONLY",
+            "纯合成隔离实例拒绝使用非内置 SYN-* 样表派生的 ingest_manifest。",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
+    validate_synthetic_instance_env()
     parser = argparse.ArgumentParser(prog="python -m emulatrx_tte")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -142,6 +197,15 @@ def main(argv: list[str] | None = None) -> int:
     rsim.add_argument("--ci-level", type=float, default=0.95)
     rsim.add_argument("--out", type=Path, required=True)
 
+    ic = subparsers.add_parser(
+        "ingest-cohort",
+        help="Ingest and standardize a cohort table according to ColumnMappingSpec",
+    )
+    ic.add_argument("--cohort", type=Path, required=True)
+    ic.add_argument("--mapping", type=Path, required=True, help="Path to ColumnMappingSpec JSON file")
+    ic.add_argument("--target-rct", type=Path, default=None, help="Optional Target RCT JSON file")
+    ic.add_argument("--out", type=Path, required=True)
+
     ruc = subparsers.add_parser(
         "run-user-cohort",
         help="Run user-uploaded cohort ingestion, attrition, diagnostics, and TTE estimation (source_mode=user_cohort)",
@@ -229,8 +293,17 @@ def main(argv: list[str] | None = None) -> int:
             namespace = coerce_user_namespace(args.user_namespace)
         except InvalidUserNamespace as exc:
             parser.error(str(exc))
+        if is_synthetic_instance_only():
+            if args.allow_ingest_dir:
+                raise RuntimeError(
+                    "SYNTHETIC_ISOLATION_VIOLATION: --allow-ingest-dir is forbidden when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+                )
+            if namespace != "default":
+                raise RuntimeError(
+                    "SYNTHETIC_ISOLATION_VIOLATION: non-default --user-namespace is forbidden when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+                )
         CURRENT_USER_NAMESPACE.set(namespace)
-        runs_dir = args.runs_dir.expanduser().resolve()
+        runs_dir = args.runs_dir.expanduser()
         allow = [Path(item).expanduser().resolve() for item in (args.allow_ingest_dir or [])]
         local_runner = TTERunner(runs_dir)
         server = FastMCP("EmulatRx TTE", stateless_http=True, json_response=True)
@@ -239,10 +312,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        synth_only = is_synthetic_instance_only()
         if args.command == "validate-protocol":
             result = validate_protocol_command(args.protocol, args.out)
             exit_code = 0
         elif args.command == "render-protocol":
+            if synth_only and args.ingest_manifest is not None:
+                _assert_cli_ingest_manifest_syn(args.ingest_manifest)
             result = render_protocol_command(
                 args.protocol,
                 args.out,
@@ -260,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 0
         elif args.command == "diagnose":
+            if synth_only:
+                _assert_cli_cohort_syn_ids(args.cohort)
             result, exit_code = diagnose_cohort(
                 args.protocol,
                 args.cohort,
@@ -269,6 +347,18 @@ def main(argv: list[str] | None = None) -> int:
                 covariate_day_offsets=args.covariate_offsets,
             )
         elif args.command == "estimate":
+            if synth_only:
+                if args.source_mode == "user_cohort":
+                    if args.ingest_manifest is None:
+                        raise ContractError(
+                            "SYNTHETIC_INSTANCE_ONLY",
+                            "纯合成隔离实例要求 user_cohort 估计必须携带已验证 SYN-* ingest_manifest。",
+                        )
+                    _assert_cli_ingest_manifest_syn(args.ingest_manifest)
+                if args.weighted_cohort is not None:
+                    _assert_cli_cohort_syn_ids(args.weighted_cohort)
+                elif args.diagnostics_dir is not None and (args.diagnostics_dir / "weighted_cohort.csv").is_file():
+                    _assert_cli_cohort_syn_ids(args.diagnostics_dir / "weighted_cohort.csv")
             result = estimate_competing_risks(
                 args.protocol,
                 diagnostics_dir=args.diagnostics_dir,
@@ -296,8 +386,19 @@ def main(argv: list[str] | None = None) -> int:
                 censoring_ipcw=args.censoring_ipcw,
                 ci_level=args.ci_level,
             )
+        elif args.command == "ingest-cohort":
+            _, mapping_obj = read_strict_json(args.mapping, io_error_code="MAPPING_IO_ERROR")
+            rct_obj = None
+            if args.target_rct is not None:
+                _, rct_obj = read_strict_json(args.target_rct, io_error_code="TARGET_RCT_IO_ERROR")
+            result = ingest_user_cohort(
+                args.cohort,
+                mapping_obj,
+                out_dir=args.out,
+                target_rct=rct_obj,
+            )
+            exit_code = 0
         elif args.command == "run-user-cohort":
-            from ._common import read_strict_json
             _, mapping_obj = read_strict_json(args.mapping, io_error_code="MAPPING_IO_ERROR")
             rct_obj = None
             if args.target_rct is not None:
@@ -360,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
                 cohort = None
                 weights = None
                 if args.cohort_csv is not None:
+                    if synth_only:
+                        _assert_cli_cohort_syn_ids(args.cohort_csv)
                     import pandas as pd
 
                     cohort = pd.read_csv(args.cohort_csv)
@@ -410,7 +513,8 @@ def main(argv: list[str] | None = None) -> int:
                 ci_level=args.ci_level,
             )
     except ContractError as exc:
-        print(f"{exc.code}: {exc}", file=sys.stderr)
+        msg = str(exc)
+        print(msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}", file=sys.stderr)
         return 2
     except GateBlockedError as exc:
         codes = ", ".join(f["code"] for f in exc.gate_failures)

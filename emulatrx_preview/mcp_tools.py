@@ -45,7 +45,9 @@ from emulatrx_tte.rct_matcher import (
     extract_condition_domains,
     normalize_intervention_spec,
 )
+from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES, builtin_syn_sample_digests
 from emulatrx_tte.synthetic import generate_synthetic_cohort
+from .isolation_guard import is_synthetic_instance_only, verify_synthetic_run_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_TEXT_LIMIT = 512 * 1024
@@ -172,6 +174,39 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         session_id: str = "",
         issue_upload_ticket: bool = False,
     ) -> dict:
+        if is_synthetic_instance_only():
+            if (
+                issue_upload_ticket
+                or file_path.strip()
+                or csv_text.strip()
+                or csv_base64.strip()
+                or user_note.strip()
+            ):
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例已硬锁关闭外部文件路径、CSV 文本/Base64、单次上传票据与自由文本备注入口；请仅使用内置 SYN-* 样表或已验证合成会话。",
+                )
+            if session_id.strip() and not sample_id.strip():
+                saved = runner.get_session(session_id.strip())
+                return _session_view(saved)
+            if sample_id.strip():
+                raw_sid = sample_id.strip()
+                canon_sid = SAMPLE_ID_ALIASES.get(raw_sid, raw_sid)
+                if canon_sid not in SAMPLE_COHORT_SPECS:
+                    raise ContractError("INVALID_SAMPLE_ID", f"Unknown sample_id: {raw_sid}")
+                fname, raw = generate_sample_cohort_csv_bytes(canon_sid, force_syn_ids=True)
+                saved = runner.save_session_cohort(
+                    raw,
+                    fname,
+                    session_id=session_id.strip() or None,
+                    user_note="",
+                    sample_id=canon_sid,
+                )
+                return _session_view(saved)
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例要求提供内置样表 sample_id 或已核验 SYN-* 会话编号 session_id。",
+            )
         if issue_upload_ticket:
             if transport == "stdio":
                 raise ContractError("UPLOAD_TICKET_HTTP_ONLY", "issue_upload_ticket is only available on the HTTP MCP server")
@@ -604,7 +639,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 intervention = intr_in or str(meta.get("override_intervention") or interp.get("intervention_query_en", ""))
                 comparator = comp_in or str(meta.get("override_comparator") or interp.get("comparator_query_en", ""))
                 outcome = out_in or str(meta.get("override_outcome") or interp.get("outcome_query_en", ""))
-            except ContractError:
+            except ContractError as exc:
+                if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+                    raise
                 pass
         forbidden_list = list(runner.get_session_forbidden_values(sid)) if sid else []
         if sid:
@@ -851,6 +888,13 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 assert_no_row_level_data(arg_val, context=arg_name)
 
         rid = run_id.strip()
+        if is_synthetic_instance_only() and ingest_manifest is not None and not rid:
+            allowed_shas = {sha for _f, sha in builtin_syn_sample_digests().values()}
+            if not isinstance(ingest_manifest, dict) or str(ingest_manifest.get("input_sha256") or "") not in allowed_shas:
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例拒绝渲染未经内置 SYN-* 样表校验的外部 ingest_manifest。",
+                )
         if rid:
             run_view = runner.get(rid)
             run_dir = runner._path(rid)
@@ -1161,7 +1205,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                     cases=int(cfg.get("cases", 400)),
                     out_dir=work / "synth",
                     dgp_params_path=(work / "dgp.json") if dgp is not None else None,
-                    id_prefix="SIM" if project_mode == SOURCE_MODE_SIMULATED_COHORT or normalized.get("project_mode") == SOURCE_MODE_SIMULATED_COHORT else "SYN",
+                    id_prefix="SYN" if is_synthetic_instance_only() else ("SIM" if project_mode == SOURCE_MODE_SIMULATED_COHORT or normalized.get("project_mode") == SOURCE_MODE_SIMULATED_COHORT else "SYN"),
                 )
                 cohort_path = work / "synth" / "cohort.csv"
             summary, code = diagnose_cohort(
@@ -1418,7 +1462,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     def _estimates_path(run_id: str) -> tuple[Path, str]:
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
         if kind == "grace_period_ccw":
             return root / "ccw_estimates.json", "grace_period_ccw"
@@ -1429,7 +1473,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.tool(description="Return the clinician-facing 3-tier summary. Blocked runs omit point estimates.")
     def get_tte_result_summary(run_id: str) -> dict:
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
         project_mode = status.get("project_mode") or SOURCE_MODE_SYNTHETIC_ONLY
         run_type = "grace_period_ccw" if kind == "grace_period_ccw" else "static_or_landmark"
@@ -1487,7 +1531,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "cif_curves.csv": "curves/ccw_cif_curves.csv",
         }
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         name = artifact_name
         if status.get("kind") == "grace_period_ccw" and name in aliases and not (root / name).is_file():
             name = aliases[name]
@@ -1567,6 +1611,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         return (
             "EmulatRx gate and error codes\n"
             "HTTP 401: Web Basic and MCP Bearer are different credentials.\n"
+            "HTTP 403 SYNTHETIC_INSTANCE_ONLY: isolated pure-synthetic instance (EMULATRX_SYNTHETIC_INSTANCE_ONLY=1) rejects external cohort uploads, upload tickets, file_path/csv_text/csv_base64 ingest, free-text session notes, and non-SYN-* sessions/runs fail-closed with zero bytes written to disk.\n"
             "HTTP 403 USER_NAMESPACE_MISMATCH: personal Bearer token and X-EmulatRx-User do not match.\n"
             "HTTP 413 COHORT_FILE_TOO_LARGE: cohort upload exceeds 25 MB.\n"
             "HTTP 422 ARM_MISMATCH_CONFIRMATION_REQUIRED: arm mismatch needs confirm_arm_mismatch.\n"

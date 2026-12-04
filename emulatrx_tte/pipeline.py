@@ -26,12 +26,18 @@ from ._common import (
     dependency_versions,
     is_strict_int,
     is_strict_number,
+    is_synthetic_instance_only,
     json_bytes,
     sha256_bytes,
     sha256_file,
     utc_now_iso,
 )
-from .cohort_ingest import apply_timeline_window, ingest_user_cohort
+from .cohort_ingest import (
+    apply_timeline_window,
+    assert_synthetic_builtin_cohort_bytes,
+    ingest_user_cohort,
+    read_tabular_cohort_bytes,
+)
 from .competing_risks import (
     ALLOWED_CENSORING_IPCW,
     estimate_competing_risks,
@@ -522,7 +528,7 @@ def run_simulated_cohort_pipeline(
             cases=cases,
             out_dir=synth_dir,
             dgp_params_path=dgp_params_path,
-            id_prefix="SIM",
+            id_prefix="SYN" if is_synthetic_instance_only() else "SIM",
         )
         diag_res, diag_code = diagnose_cohort(
             protocol_path,
@@ -718,6 +724,14 @@ def run_user_cohort_pipeline(
 ) -> tuple[dict, int]:
     """Run end-to-end user-uploaded cohort TTE pipeline (`source_mode = 'user_cohort'`)."""
     check_destination(out_dir)
+    if is_synthetic_instance_only():
+        try:
+            raw_probe = Path(cohort_path).read_bytes()
+        except OSError as exc:
+            raise ContractError("COHORT_IO_ERROR", str(exc)) from exc
+        assert_synthetic_builtin_cohort_bytes(raw_probe)
+        df_probe, _, _ = read_tabular_cohort_bytes(raw_probe, filename=Path(cohort_path).name)
+        assert_synthetic_builtin_cohort_bytes(raw_probe, df_probe)
     chosen_weight = str(weight_method or mapping.get("weight_method") or "overlap")
     if chosen_weight not in ALLOWED_WEIGHT_METHODS:
         raise ContractError("INVALID_WEIGHT_METHOD", f"Unsupported weight_method '{chosen_weight}'")

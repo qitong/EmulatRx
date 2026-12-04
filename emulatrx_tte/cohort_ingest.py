@@ -20,6 +20,7 @@ from ._common import (
     atomic_publish,
     code_provenance,
     dependency_versions,
+    is_synthetic_instance_only,
     json_bytes,
     sha256_bytes,
     sha256_file,
@@ -703,6 +704,43 @@ def _evaluate_raw_criterion(series: pd.Series, operator: str, raw_val: object) -
     raise ContractError("INVALID_ELIGIBILITY", f"不支持的筛选比较符：{operator}")
 
 
+def assert_synthetic_builtin_cohort_bytes(raw_bytes: bytes, df: pd.DataFrame | None = None) -> str:
+    """Verify ``raw_bytes`` is one of the 4 deterministic ``SYN-*`` built-in sample cohorts."""
+    from .sample_cohorts import builtin_syn_sample_digests
+
+    digest = sha256_bytes(raw_bytes)
+    matched_sample: str | None = None
+    for canon_id, (_fname, expected_sha) in builtin_syn_sample_digests().items():
+        if digest == expected_sha:
+            matched_sample = canon_id
+            break
+    if matched_sample is None:
+        raise ContractError(
+            "SYNTHETIC_INSTANCE_ONLY",
+            "纯合成隔离实例已硬锁关闭外部队列表格摄入；仅允许内置确定性 SYN-* 合成样表。",
+        )
+    if df is not None:
+        id_col = None
+        for cand_col in ("deid_patient_id", "case_no", "subject_id"):
+            if cand_col in df.columns:
+                id_col = cand_col
+                break
+        if id_col is None and len(df.columns) > 0:
+            id_col = str(df.columns[0])
+        if not id_col or id_col not in df.columns or len(df) == 0:
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例要求所有受试者标识以 SYN- 开头。",
+            )
+        id_vals = df[id_col].dropna().astype(str).str.strip()
+        if len(id_vals) != len(df) or not bool(id_vals.str.startswith("SYN-").all()):
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例检测到非 SYN-* 受试者主键，已拒绝摄入。",
+            )
+    return matched_sample
+
+
 def ingest_user_cohort(
     source_path: Path,
     mapping: dict,
@@ -716,8 +754,13 @@ def ingest_user_cohort(
     except OSError as exc:
         raise ContractError("COHORT_IO_ERROR", str(exc)) from exc
 
+    if is_synthetic_instance_only():
+        assert_synthetic_builtin_cohort_bytes(raw_bytes)
+
     input_sha = sha256_bytes(raw_bytes)
     df_raw, delimiter, encoding = read_tabular_cohort_bytes(raw_bytes, filename=Path(source_path).name)
+    if is_synthetic_instance_only():
+        assert_synthetic_builtin_cohort_bytes(raw_bytes, df_raw)
 
     trt_col = str(mapping.get("treatment_column", "")).strip()
     comp_val = str(mapping.get("comparator_value", "")).strip()
