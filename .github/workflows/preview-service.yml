@@ -21,6 +21,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v
       - name: Test credential-bound multi-user MCP concurrency
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v
+      - name: Test protocol document export, MCP render tool, Stage-6 resources, and guided skill
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v
   arm64-image:
     runs-on: ubuntu-24.04-arm
     steps:
@@ -90,16 +92,18 @@ jobs:
           for tool_name in (
               "parse_research_idea", "ingest_cohort_session", "delete_cohort_session",
               "search_target_rcts", "audit_target_rct_alignment", "draft_tte_protocol",
-              "validate_tte_protocol", "validate_ccw_protocol", "diagnose_tte_feasibility",
-              "run_static_or_landmark_tte", "run_grace_period_ccw", "get_tte_run_status",
-              "get_tte_result_summary", "export_tte_artifact",
+              "render_tte_protocol_document", "validate_tte_protocol", "validate_ccw_protocol",
+              "diagnose_tte_feasibility", "run_static_or_landmark_tte", "run_grace_period_ccw",
+              "get_tte_run_status", "get_tte_result_summary", "export_tte_artifact",
+              "benchmark_rct_and_negative_control",
           ):
               assert tool_name in mcp_body, tool_name
           res_code, res_body = status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":2,"method":"resources/list"}', headers=mcp_hdr, method="POST"))
           assert res_code == 200, res_body
           for uri in (
               "emulatrx://schemas/tte-protocol-v1", "emulatrx://schemas/tte-ccw-v1",
-              "emulatrx://samples/catalog", "emulatrx://guide/error-and-gate-codes",
+              "emulatrx://schemas/tte-benchmark-v1", "emulatrx://samples/catalog",
+              "emulatrx://guide/error-and-gate-codes", "emulatrx://guides/multiuser-upload-and-stages",
           ):
               assert uri in res_body, uri
           read_code, read_body = status_of(urllib.request.Request(

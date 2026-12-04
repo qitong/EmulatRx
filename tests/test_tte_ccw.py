@@ -316,6 +316,8 @@ class TTEGracePeriodCCWTests(unittest.TestCase):
             "dgp_truth.json",
             "normalized_protocol.json",
             "protocol_check_report.md",
+            "protocol_document.html",
+            "protocol_document.md",
         }
         self.assertEqual(set(man_a["output_paths"]), expected_files)
         for rel in expected_files:

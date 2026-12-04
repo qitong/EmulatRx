@@ -1,6 +1,6 @@
 # `qitong/EmulatRx` 功能与核心 API 概览（Feature & API Overview）
 
-- **GitHub `main` 基线与当前分支（2026-11-30）**：本 PR 从 `origin/main` [`004508de`](https://github.com/qitong/EmulatRx/commit/004508de46d0408468edb915dc7ef4a14a24ea51) 切出 `qitong/emulatrx-e1-wizard-ccw`，关联 [Issue #27](https://github.com/qitong/EmulatRx/issues/27)。`main` 已含 [PR #18](https://github.com/qitong/EmulatRx/pull/18) 的双侧宽限期 CCW 与 [PR #23](https://github.com/qitong/EmulatRx/pull/23) 的五步单焦点向导；本 PR 仅接入 `EmulatRx-E1` 合成总体实验台，`EmulatRx-E2` 单主体视图仍待独立批准。
+- **GitHub `main` 基线与当前分支（2026-12-03）**：本 Draft PR 从 `origin/main` [`fa14e613`](https://github.com/qitong/EmulatRx/commit/fa14e613890be30b559a423931a2850f8bb40782) 切出 `qitong/emulatrx-m3-protocol-guided-skill`，关联并补齐 [Issue #30](https://github.com/qitong/EmulatRx/issues/30)（`EmulatRx-M3` 第 6 阶段对标只读资源与引导生态）及 Item `#180`（确定性中文《TTE 临床研究设计方案》双协议导出、MCP `render_tte_protocol_document` 方案生成接口与临床研究者 6 步一体式引导技能 `skills/emulatrx-tte-guided/SKILL.md`）。`main` 已合入双侧宽限期 CCW（PR #18）、五步双入口向导（PR #23）、`EmulatRx-E1/E2` 合成 CCW 实验台与单主体克隆视图（Issue #27）及公开结果对标基座。
 - **离线自包含 HTML 版本**：同目录同步维护零外链中文离线概览页 [`docs/FEATURE_API_OVERVIEW.html`](FEATURE_API_OVERVIEW.html)。
 - **定位说明**：大模型（DeepSeek / 阿里云百炼 DashScope / 标准 OpenAI 兼容接口，未挂载密钥时 100% 自动降级为本地确定性规则引擎）仅用于解析临床想法 PICO、解读严格脱敏的表级汇总画像（**铁律：绝不向外部模型发送任何一行患者记录、个体 ID 或非白名单原始分类值**）与候选目标 RCT 排序说明；底层五维 PICO-T 对齐硬上限、倾向加权门禁、竞争风险生存估计与 P1 双侧宽限期分臂 IPCW-CCW（`emulatrx_tte.ccw`，已于 `a9f98790` 合入 `main`）100% 由确定性 `emulatrx_tte` 引擎计算。
 
@@ -15,6 +15,7 @@
 | **`main` 已合入（`a9f98790`）** | `emulatrx_tte.ccw` P1 双侧宽限期 CCW（#17 → PR #18） | `tte-ccw-v1` 协议校验（`validate-ccw`）、延迟启动合成队列与反事实真值（`synth-ccw`）、对称双侧克隆 + 分臂独立 IPCW（基线依从或 `X_tv` 逐期启动风险率乘积）+ 分位数感知截尾/截尾前极值门禁 + 患者主键聚类重拟合 Bootstrap + 中文 SVG 报告（`run-ccw-synthetic`），并将遗留缺陷函数 `emulation_utils.adjust_immortal_time_bias` 收口为 `RuntimeError` |
 | **`main` 已合入（`a9f98790`）** | 私网合成预览容器基座（PR #13） | ARM64 确定性容器构建（`Dockerfile.preview`）、HTTP Basic 与 MCP Bearer 凭证隔离、非文本域合成表单与分页/打印报告基座 |
 | **`main@004508de` 已合入** | 双入口五步单焦点工作台 + 五维 PICO-T 对齐门禁 + 双轨 TTE | 「自有脱敏队列 / 临床研究想法」双入口（含 4 套内置样表：心肾心衰、KEYNOTE-189 免疫肺癌、CAROLINA 糖尿病心血管、FLAURA EGFR 肺癌）、实时 `ClinicalTrials.gov` 检索 + 五维 PICO-T 对齐硬上限与 `422` 确认门禁、25 MB 流式上传保护、三层脱敏 LLM 辅助、会话一键物理擦除，以及 `user_cohort` 真项目 / `simulated_cohort` 无数据模拟预演全链路 Web + REST + CLI + MCP 支持 |
+| **本 Draft PR 在途（Issue #30 / Item #180）** | 确定性中文《研究设计方案》导出 + MCP `render_tte_protocol_document` + 6 步引导 Skill | 双协议（`tte-protocol-v1` / `tte-ccw-v1`）零幻觉纯 Python 渲染 `protocol_document.md/.html`（含 CLI `render-protocol`、全运行管道及 `exit 3` 阻断包自动内置、`EMULATRX_ENABLE_PROTOCOL_DOC` 回滚开关、`ROW_LEVEL_DATA_PROHIBITED` 逐行记录硬拦截）、`#30` 第 6 阶段只读资源（`emulatrx://schemas/tte-benchmark-v1`、`emulatrx://guides/multiuser-upload-and-stages`）及 `skills/emulatrx-tte-guided/SKILL.md` |
 
 ---
 
@@ -45,8 +46,8 @@
 | **REST · 会话上传与清除** | `POST /api/sessions/upload`、`POST /api/sessions/{id}/note`、`GET\|DELETE /api/cohorts/{id}`（同义路由 `/api/sessions/{id}`） | HTTP Basic | `multipart/form-data` CSV/TSV（≤25 MB，`64 KiB` 分块流式读取）或 JSON `sample_id` | `session_id`、脱敏 `CohortProfile`、领域线索 `interpretation`、`default_mapping`；`DELETE` 返回物理擦除文件与运行清单 |
 | **REST · 想法与四维检索** | `POST /api/idea/parse`、`POST /api/rcts/search`、`POST /api/rcts/draft` | HTTP Basic | 中文临床想法或检索词、`condition` / `intervention` / `comparator` / `outcome`（自动持久化至会话并在 Step 2→3→4 传递）、`session_id`、可选确认标记 | 结构化 PICO、带 `dimension_audit` 四维胶囊与硬上限评分的候选 RCT 列表、对齐后的映射/七要素方案草稿 |
 | **REST · 双轨异步运行** | `POST /api/dual-runs`、`POST /api/v1/projects/user-cohort/runs`、`POST /api/v1/projects/simulated/runs`、`GET /api/dual-runs/{run_id}` | HTTP Basic | `session_id` + `mapping`（或 `pico` + `sim_config`）+ `target_rct` + 可选 `condition`/`intervention`/`comparator`/`outcome` 覆写 + 偏离确认标记 | `202 Accepted`（`run_id`、`status_url`、`report_url`），完成后返回诊断、双 CIF、五量并列表、恢复对比表与渲染 HTML |
-| **MCP 工具集** | `POST /mcp` 与 `python -m emulatrx_tte mcp-serve`（stdio）共用 14 个规范工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`get_tte_run_status`、`get_tte_result_summary`、`export_tte_artifact`，以及 `benchmark_rct_and_negative_control`。兼容别名：`profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。只读资源：`emulatrx://schemas/tte-protocol-v1`、`emulatrx://schemas/tte-ccw-v1`、`emulatrx://samples/catalog`、`emulatrx://guide/error-and-gate-codes` | `Bearer <MCP_TOKEN>`（HTTP）；stdio 为本地进程 | JSON-RPC `tools/list` / `tools/call` / `resources/list` / `resources/read` | `get_tte_result_summary` 在门禁通过时返回 `clinical_comparison_ladder`；对标工具只返回研究层面汇总。`gate_status != passed` 时省略点估计 |
-| **确定性 CLI & SDK** | `python -m emulatrx_tte validate-protocol \| synth \| diagnose \| estimate \| run-synthetic \| run-simulated \| run-user-cohort \| validate-ccw \| synth-ccw \| run-ccw-synthetic \| mcp-serve \| benchmark-rct`；`python -m emulatrx_demo validate \| demo \| metadata` | 本地进程（零网络/零密钥，`metadata` 与显式 `allow_live` 除外） | 协议 JSON / 脱敏队列 CSV + 映射 JSON / `--seed` / `--out <new_dir>`；`benchmark-rct` 接受 `--synthetic-demo` 或 TTE/对齐 JSON 与 `NCT` | 原子发布的规范化协议、纳排瀑布、平衡诊断、CIF 曲线、`estimates.json`、`benchmark_report.json`、`benchmark_report.html` 与 SHA-256 `run_manifest.json` |
+| **MCP 工具集** | `POST /mcp` 与 `python -m emulatrx_tte mcp-serve`（stdio）共用 16 个规范工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`get_tte_run_status`、`get_tte_result_summary`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。兼容别名：`profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。只读资源（6 项）：`emulatrx://schemas/tte-protocol-v1`、`emulatrx://schemas/tte-ccw-v1`、`emulatrx://schemas/tte-benchmark-v1`、`emulatrx://samples/catalog`、`emulatrx://guide/error-and-gate-codes`、`emulatrx://guides/multiuser-upload-and-stages` | `Bearer <MCP_TOKEN>`（HTTP）；stdio 为本地进程 | JSON-RPC `tools/list` / `tools/call` / `resources/list` / `resources/read` | `render_tte_protocol_document` 输出确定性中文五章方案 `.md`/`.html`；`get_tte_result_summary` 在门禁通过时返回 `clinical_comparison_ladder`；`gate_status != passed` 时省略点估计但保留方案书 |
+| **确定性 CLI & SDK** | `python -m emulatrx_tte validate-protocol \| render-protocol \| synth \| diagnose \| estimate \| run-synthetic \| run-simulated \| run-user-cohort \| validate-ccw \| synth-ccw \| run-ccw-synthetic \| mcp-serve \| benchmark-rct`；`python -m emulatrx_demo validate \| demo \| metadata` | 本地进程（零网络/零密钥，`metadata` 与显式 `allow_live` 除外） | 协议 JSON / 脱敏队列 CSV + 映射 JSON / `--seed` / `--out <new_dir>`；`benchmark-rct` 接受 `--synthetic-demo` 或 TTE/对齐 JSON 与 `NCT` | 原子发布的规范化协议、`protocol_document.md`、`protocol_document.html`、纳排瀑布、平衡诊断、CIF 曲线、`estimates.json`、`benchmark_report.json`、`benchmark_report.html` 与 SHA-256 `run_manifest.json` |
 | **REST · 公开结果对标** | `POST /api/v1/tte/benchmark` | HTTP Basic；`EMULATRX_ENABLE_BENCHMARKING=0` 时 `503` | `run_id` 或 `tte_result` + `alignment_audit` + `nct_id`，可选 `negative_control_outcome_col` 与带引用的 `curated_published_summary`；拒绝个体行记录 | 研究层面对标报告。`ipd_used=false`。数值接近不是因果或疗效证据 |
 
 ---
@@ -57,7 +58,8 @@
 | --- | --- | --- | --- |
 | **CLI / 统计引擎** | 退出码 `0` | — | 协议契约与全部统计门禁通过，同级临时目录写齐全部产物与 `run_manifest.json` 后原子重命名发布 |
 | **CLI / 统计引擎** | 退出码 `2` | `INVALID_JSON`、`MISSING_TIME_ZERO`、`POST_TIME_ZERO_ELIGIBILITY`、`POST_LANDMARK_COVARIATE_LEAK`、`NON_SYNTHETIC_COHORT_REJECTED`、`UNSUPPORTED_EVALUE_MEASURE`、`MISSING_USER_COHORT_INGEST_MANIFEST`、`OUTPUT_EXISTS` 等 | 协议结构/时间零点穿越/非 `SYN-*` 合成主键/目标目录已存在等契约违例：**立即终止且不发布任何目标目录** |
-| **CLI / 统计引擎** | 退出码 `3` | `POSITIVITY_VIOLATION`、`ESS_RATIO_BELOW_MIN`、`SMD_EXCEEDS_MAX`、`ZERO_RISK_SET`、CCW `UNCENSORED_BELOW_MIN` / `PRE_TRUNCATION_WEIGHT_EXCEEDED` / `EXCESSIVE_WEIGHT_TRUNCATION` / `MAX_WEIGHT_EXCEEDED` / `POST_GRACE_SMD_EXCEEDS_MAX`、`UPSTREAM_GATE_NOT_PASSED` | 统计正值性、有效样本量、残余失衡或截尾前极值违背方案门禁：**仅发布诊断与流失证据包，100% 拒绝产出加权生存点估计（`estimates.json` / `ccw_estimates.json`）** |
+| **CLI / 统计引擎** | 退出码 `3` | `POSITIVITY_VIOLATION`、`ESS_RATIO_BELOW_MIN`、`SMD_EXCEEDS_MAX`、`ZERO_RISK_SET`、CCW `UNCENSORED_BELOW_MIN` / `PRE_TRUNCATION_WEIGHT_EXCEEDED` / `EXCESSIVE_WEIGHT_TRUNCATION` / `MAX_WEIGHT_EXCEEDED` / `POST_GRACE_SMD_EXCEEDS_MAX`、`UPSTREAM_GATE_NOT_PASSED` | 统计正值性、有效样本量、残余失衡或截尾前极值违背方案门禁：**仅发布中文设计方案书（`protocol_document.md/.html`）与诊断流失证据包，100% 拒绝产出加权生存点估计（`estimates.json` / `ccw_estimates.json`）** |
+| **方案渲染守卫** | CLI `2` / MCP Error | `ROW_LEVEL_DATA_PROHIBITED`、`PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`、`CONFLICTING_TARGET_RCT_IDS`、`UNVERIFIABLE_TARGET_RCT`、`PROTOCOL_DOC_FEATURE_DISABLED` | 方案渲染全量扫描嵌套字段，检出逐行记录、超出复杂度上限、多处 `nct_id` 冲突、目标 RCT 无法经权威目录核验，或通过 `EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭接口时立即失败关闭 |
 | **HTTP / MCP 服务** | `401`（及 `403` 主机保护） | `authentication required` | 未携带凭证、密码/Token 错误，或用 Web Basic 访问 `/mcp`、用 MCP Bearer 访问未开放 Bearer 的页面路由时立即拦截 |
 | **HTTP / MCP 服务** | `403` | `USER_NAMESPACE_MISMATCH` | 令牌或 Web Basic 绑定的命名空间与 `X-EmulatRx-User` 不一致。共享 `MCP_TOKEN` 与共享 Web Basic 只能进入 `default`；lisi 的令牌不能读取 zhangsan 的目录 |
 | **HTTP / MCP 服务** | `404` | `SESSION_NOT_FOUND` / `RUN_NOT_FOUND` / `ARTIFACT_NOT_FOUND` | 访问未知、过期或已通过一键物理清除擦除的会话、派生运行及产物路径时返回 `404` |
@@ -92,15 +94,14 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 
 ---
 
-## 6. 主要 Branch 与关键 PR 状态（本 PR 基线：`2026-11-30`）
+## 6. 主要 Branch 与关键 PR 状态（本 PR 基线：`2026-12-03`）
 
 | Git 分支 | 基线 / 范围 | 状态 |
 | --- | --- | --- |
-| `main` | `004508de46d0408468edb915dc7ef4a14a24ea51`；包含 PR #18 的双侧宽限期 CCW 与 PR #23 的五步单焦点向导 | 已合入基线 |
-| `qitong/emulatrx-e1-wizard-ccw` | Issue #27；`EmulatRx-E1` 合成 CCW 总体实验台（`8–12 h`） | 已合入 `main` @ `0e7c249`（PR #38） |
-| `qitong/emulatrx-e2-single-subject-ccw` | Issue #27 剩余范围：`SYN-*` 单主体双克隆路径（`+6–9 h`） | 本 Draft PR；待审阅合并后关闭 #27 |
+| `main` | `fa14e613890be30b559a423931a2850f8bb40782`；已合入 PR #18 双侧宽限期 CCW、PR #23 五步向导、Issue #27 `EmulatRx-E1/E2` 与公开结果对标基座 | 已合入基线 |
+| `qitong/emulatrx-m3-protocol-guided-skill` | 关联 Issue #30（`EmulatRx-M3`）与 Item #180：确定性中文《研究设计方案》双协议导出、MCP `render_tte_protocol_document` 接口、第 6 阶段只读资源与 6 步一体式引导技能 `skills/emulatrx-tte-guided/SKILL.md` | 本 Draft PR；待启曈审阅合并后关闭 #30 |
 
-`v1-codebase.ipynb`、`environment.yml` 与 `emulatrx_tte/ccw.py` 数学公式保持冻结；不泛化到 `W2/M1a/M2/M3/M1b/S1/S2/L1/L2/L3`。
+`v1-codebase.ipynb`、`environment.yml` 与 `emulatrx_tte/ccw.py` 数学公式保持冻结；不触碰冻结保全中的 `ymadmin` 私网预览实例。
 ---
 
 ## 7. 五步可视化向导与秒级预检（Issue #19）
@@ -161,3 +162,14 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | 权重门禁失败 | 例如 `PRE_TRUNCATION_WEIGHT_EXCEEDED`（`gate_status=blocked`）。 | 只返回原始观测与删失事实。响应不含 `stabilized_ipcw`、`ccw_estimates`、`curves` 或任何效应点估计。 |
 
 第 4 步与第 5 步只在合成 CCW 模式展示四类命运筛选、`SYN-*` 点选和双泳道 SVG（原始观测、策略 1、策略 0），并提供「返回总体诊断与对比曲线」。切回 `user_cohort` 时面板保持隐藏，脚本在非合成模式下直接返回。动态文本经 `escHtml` 转义。回归：`tests/test_wizard_ccw_single_subject.py`。
+
+## EmulatRx-M3 & Item #180：确定性中文研究方案导出、MCP 方案生成接口与六步引导技能（Issue #30，本 Draft PR 范围）
+
+围绕单研究问题 / 单脱敏队列闭环，把机器契约协议（`tte-protocol-v1` 静态/地标与 `tte-ccw-v1` 双侧宽限期 CCW）1:1 确定性转译为临床可读五章中文《TTE 临床研究设计方案》（零大模型调用、零幻觉、离线自包含零外链 HTML），并配套研究者 6 站必停硬检查点引导技能：
+
+| 入口 / 开关 / 技能 | 输入与行为 | 返回 / 安全边界 |
+| --- | --- | --- |
+| `emulatrx_tte/protocol_doc.py` & CLI `render-protocol` | 接收协议 JSON、可选 `ingest_manifest.json`（表级汇总元数据）与 `target_rct.json`，输出五章中文方案（目标 RCT 溯源与按真实确认标志区分的偏离声明/未确认警示、七要素对照表、协变量与防时间穿越锁、Fail-Closed 门禁、方法学免责与 `protocol_sha256`）。 | 原子写出 `protocol_document.md`、`protocol_document.html`、`normalized_protocol.json`、`run_manifest.json`；全量迭代扫描所有嵌套字段，任何逐行患者记录键触发 `ROW_LEVEL_DATA_PROHIBITED`、复杂度超限触发 `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`（`exit 2`）；HTML 全量 `html.escape(..., quote=True)` 转义。 |
+| 运行导出包内置方案书与统一清单 | `run-synthetic`、`run-simulated`、`run-user-cohort`、`run-ccw-synthetic` 及 Web/MCP 运行器自动写出方案书、离线 `report.html`（门禁通过时）与统一根级 `run_manifest.json`，并注册入 `available_artifacts`、`export_tte_artifact` 与 Web 下载路由。 | 门禁通过时第 6 站全套产物均可拉回且 SHA-256 与统一 `run_manifest.json["output_sha256"]` 逐字节一致；`exit 3`（`gate_status="blocked"`）阻断时保留 `protocol_document.md/.html` 与统一 `run_manifest.json`，但严格不生成 `estimates.json` / `ccw_estimates.json`；跨租户读取返回 `404 RUN_NOT_FOUND`。 |
+| MCP `render_tte_protocol_document` & `EMULATRX_ENABLE_PROTOCOL_DOC` | 支持跑前模式（显式 `protocol` 路径与 `design_mode` 起草路径只要存在目标 RCT，均强制从规范化协议派生双臂与四维 PICO-T 输入并执行 `verify_and_enrich_target_rct` 确认门禁）与跑后归档模式（传同命名空间 `run_id`）。 | 返回 `markdown`、`html`、双 SHA-256 与 `normalized_protocol`。`EMULATRX_ENABLE_PROTOCOL_DOC=0` 时以 `PROTOCOL_DOC_FEATURE_DISABLED` 失败关闭。 |
+| `#30` 只读 MCP 资源 & 6 步引导 Skill | 新增 `emulatrx://schemas/tte-benchmark-v1` 与 `emulatrx://guides/multiuser-upload-and-stages`；新建 [`skills/emulatrx-tte-guided/SKILL.md`](../skills/emulatrx-tte-guided/SKILL.md) 并互链 [`skills/emulatrx-tte/SKILL.md`](../skills/emulatrx-tte/SKILL.md)。 | 规定第 1–6 站状态机、严禁聊天框贴 IPD、第 3 站中文方案必停确认硬检查点、第 5 站三阶去偏梯队及第 6 站本地全量 SHA-256 归档。回归：`tests/test_protocol_doc_and_guided_mcp.py`。 |
