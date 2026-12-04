@@ -231,7 +231,28 @@ def _extract_safe_ingest_meta(ingest_manifest: dict | None) -> dict[str, Any]:
     }
 
 
-def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict[str, Any] | None:
+_MISLEADING_CONFIRMATION_CLAIM_RE = re.compile(
+    r"(?i)(?:研究者已显式确认(?:偏离)?|已由研究者显式确认|已显式确认(?:偏离)?|confirm_arm_mismatch\s*=\s*true|confirm_protocol_mismatch\s*=\s*true)"
+)
+
+
+def _sanitize_unconfirmed_warning_text(text: str, *, is_confirmed: bool) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned or is_confirmed:
+        return cleaned
+    if _MISLEADING_CONFIRMATION_CLAIM_RE.search(cleaned):
+        scrubbed = _MISLEADING_CONFIRMATION_CLAIM_RE.sub("[未核验确认字样已剥离]", cleaned)
+        return f"{scrubbed} 【系统核验：本次调用未提供布尔确认标志，上述文本不构成显式对标确认】"
+    return cleaned
+
+
+def _merge_target_rct(
+    protocol_rct: dict | None,
+    extra_rct: dict | None,
+    *,
+    confirm_arm_mismatch: bool = False,
+    confirm_protocol_mismatch: bool = False,
+) -> dict[str, Any] | None:
     merged: dict[str, Any] = {}
     if isinstance(protocol_rct, dict):
         merged.update(protocol_rct)
@@ -272,18 +293,17 @@ def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict
     )
     has_any_divergence = has_arm_divergence or has_proto_divergence
 
-    arm_confirmed = (merged.get("confirm_arm_mismatch") is True) or ("confirm_arm_mismatch=true" in arm_warn)
-    proto_confirmed = (
-        (merged.get("confirm_protocol_mismatch") is True)
-        or arm_confirmed
-        or ("confirm_protocol_mismatch=true" in proto_warn)
-        or ("confirm_arm_mismatch=true" in proto_warn)
+    arm_confirmed = type(confirm_arm_mismatch) is bool and confirm_arm_mismatch is True
+    proto_confirmed = (type(confirm_protocol_mismatch) is bool and confirm_protocol_mismatch is True) or (
+        has_arm_divergence and arm_confirmed and overall_status in ("", "arm_mismatch_reference")
     )
     divergence_confirmed = bool(
         has_any_divergence
         and (not has_arm_divergence or arm_confirmed)
         and (not has_proto_divergence or proto_confirmed)
     )
+    safe_arm_warn = _sanitize_unconfirmed_warning_text(arm_warn, is_confirmed=arm_confirmed)
+    safe_proto_warn = _sanitize_unconfirmed_warning_text(proto_warn, is_confirmed=proto_confirmed)
 
     return {
         "nct_id": nct_id,
@@ -296,9 +316,9 @@ def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict
         "primary_outcome_measure": str(merged.get("primary_outcome_measure") or po0.get("measure") or "").strip(),
         "primary_outcome_timeframe": str(merged.get("primary_outcome_timeframe") or po0.get("timeFrame") or "").strip(),
         "arm_alignment_status": arm_status,
-        "arm_alignment_warning": arm_warn,
+        "arm_alignment_warning": safe_arm_warn,
         "overall_alignment_status": overall_status,
-        "protocol_alignment_warning": proto_warn,
+        "protocol_alignment_warning": safe_proto_warn,
         "has_any_divergence": has_any_divergence,
         "divergence_confirmed": divergence_confirmed,
     }
@@ -793,10 +813,10 @@ def _render_markdown(sec: dict[str, Any]) -> str:
             if rct["divergence_confirmed"]:
                 lines.append("> **⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）**")
             else:
-                lines.append("> **⚠️ 目标 RCT 对标偏离警示（存在未显式确认的对标偏离警告）**")
+                lines.append("> **⚠️ 目标 RCT 对标偏离警示：未显式确认（仅供方法学核查，不可视作已确认对标）**")
                 lines.append(
-                    "> - **确认状态核验**：当前协议携带目标 RCT 对标偏离信息，但未附带显式确认标志"
-                    "（`confirm_arm_mismatch=true` / `confirm_protocol_mismatch=true`），不得视为已完成对标确认。"
+                    "> - **确认状态核验**：当前协议携带目标 RCT 对标偏离信息（存在未显式确认的对标偏离警告），"
+                    "本次调用未提供对应布尔确认标志，不得视为已完成对标确认。"
                 )
             if rct["arm_alignment_warning"]:
                 lines.append(f"> - **双臂对齐偏离说明（`arm_alignment_warning`）**：{rct['arm_alignment_warning']}")
@@ -942,10 +962,10 @@ def _render_html(sec: dict[str, Any]) -> str:
             if rct["divergence_confirmed"]:
                 warn_heading = "⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）"
             else:
-                warn_heading = "⚠️ 目标 RCT 对标偏离警示（存在未显式确认的对标偏离警告）"
+                warn_heading = "⚠️ 目标 RCT 对标偏离警示：未显式确认（仅供方法学核查，不可视作已确认对标）"
                 warn_items.append(
-                    "<li><strong>确认状态核验</strong>：当前协议携带目标 RCT 对标偏离信息，但未附带显式确认标志"
-                    "（<code>confirm_arm_mismatch=true</code> / <code>confirm_protocol_mismatch=true</code>），不得视为已完成对标确认。</li>"
+                    "<li><strong>确认状态核验</strong>：当前协议携带目标 RCT 对标偏离信息（存在未显式确认的对标偏离警告），"
+                    "本次调用未提供对应布尔确认标志，不得视为已完成对标确认。</li>"
                 )
             if rct["arm_alignment_warning"]:
                 warn_items.append(
@@ -1219,6 +1239,8 @@ def render_protocol_documents(
     *,
     ingest_manifest: dict | None = None,
     target_rct: dict | None = None,
+    confirm_arm_mismatch: bool = False,
+    confirm_protocol_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Validate/normalize a TTE v1 or CCW v1 protocol dict and render deterministic Markdown + HTML documents."""
     assert_no_row_level_data(protocol, context="protocol")
@@ -1237,7 +1259,12 @@ def render_protocol_documents(
     if schema == "tte-protocol-v1" and "project_mode" not in normalized and ingest_meta.get("source_mode") in ALLOWED_SOURCE_MODES:
         source_mode = ingest_meta["source_mode"]
 
-    rct_info = _merge_target_rct(normalized.get("target_rct"), target_rct)
+    rct_info = _merge_target_rct(
+        normalized.get("target_rct"),
+        target_rct,
+        confirm_arm_mismatch=confirm_arm_mismatch,
+        confirm_protocol_mismatch=confirm_protocol_mismatch,
+    )
     norm_bytes = json_bytes(normalized)
     protocol_sha256 = sha256_bytes(norm_bytes)
 
@@ -1274,12 +1301,16 @@ def write_protocol_documents_to_dir(
     *,
     ingest_manifest: dict | None = None,
     target_rct: dict | None = None,
+    confirm_arm_mismatch: bool = False,
+    confirm_protocol_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Render and write ``protocol_document.md`` and ``protocol_document.html`` into ``target_dir``."""
     bundle = render_protocol_documents(
         protocol,
         ingest_manifest=ingest_manifest,
         target_rct=target_rct,
+        confirm_arm_mismatch=confirm_arm_mismatch,
+        confirm_protocol_mismatch=confirm_protocol_mismatch,
     )
     target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / "protocol_document.md").write_bytes(bundle["markdown"].encode("utf-8"))

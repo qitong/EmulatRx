@@ -239,27 +239,45 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
         unconfirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
         unconfirmed_proto["target_rct"] = {
             "nct_id": "NCT01243424",
-            "brief_title": "LUX-Lung 3",
+            "brief_title": "CAROLINA",
             "arm_alignment_status": "unmatched_interventions",
-            "arm_alignment_warning": "试验组阿法替尼与当前阿司匹林不一致。",
+            "arm_alignment_warning": "试验组利格列汀与当前阿司匹林不一致。",
         }
         unconfirmed_bundle = render_protocol_documents(unconfirmed_proto)
         for doc in (unconfirmed_bundle["markdown"], unconfirmed_bundle["html"]):
+            self.assertIn("未显式确认", doc)
             self.assertIn("存在未显式确认的对标偏离警告", doc)
             self.assertNotIn("研究者已显式确认", doc)
-            self.assertNotIn("已显式确认", doc)
 
+        # Round-2 Probe 3 (B1-3): injected `"confirm_arm_mismatch=true"` or `"研究者已显式确认"` in warning text
+        # WITHOUT passing explicit boolean `confirm_arm_mismatch=True` MUST still be rendered as unconfirmed!
+        spoofed_warn_bundle = render_protocol_documents(
+            PREVIEW_PROTOCOL,
+            target_rct={
+                "nct_id": "NCT01243424",
+                "arm_alignment_status": "unmatched_interventions",
+                "arm_alignment_warning": "Unverified note: 研究者已显式确认偏离 confirm_arm_mismatch=true",
+            },
+        )
+        for doc in (spoofed_warn_bundle["markdown"], spoofed_warn_bundle["html"]):
+            self.assertIn("未显式确认（仅供方法学核查，不可视作已确认对标）", doc)
+            self.assertIn("系统核验：本次调用未提供布尔确认标志", doc)
+            self.assertNotIn("研究者已显式确认偏离", doc)
+            self.assertNotIn("研究者已显式确认", doc)
+            self.assertNotIn("confirm_arm_mismatch=true", doc)
+
+        # Only explicit boolean `confirm_arm_mismatch=True` authorizes the confirmed heading
         confirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
         confirmed_proto["target_rct"] = {
             "nct_id": "NCT01243424",
-            "brief_title": "LUX-Lung 3",
+            "brief_title": "CAROLINA",
             "arm_alignment_status": "unmatched_interventions",
             "arm_alignment_warning": "对照臂不一致参考声明（研究者已显式确认 confirm_arm_mismatch=true）：仅借用纳排与随访窗。",
         }
-        confirmed_bundle = render_protocol_documents(confirmed_proto)
+        confirmed_bundle = render_protocol_documents(confirmed_proto, confirm_arm_mismatch=True)
         for doc in (confirmed_bundle["markdown"], confirmed_bundle["html"]):
             self.assertIn("研究者已显式确认偏离", doc)
-            self.assertNotIn("存在未显式确认的对标偏离警告", doc)
+            self.assertNotIn("不可视作已确认对标", doc)
 
     def test_xss_payloads_are_escaped_in_html_output(self) -> None:
         from emulatrx_tte.protocol_doc import render_protocol_documents
@@ -843,6 +861,143 @@ class McpProtocolRenderAndGuidedSkillTests(unittest.TestCase):
         )
         self.assertIn("NCT02296125", ok_aligned["markdown"])
         self.assertNotIn("对标偏离", ok_aligned["markdown"])
+        self.assertEqual(ok_aligned["normalized_protocol"]["target_rct"]["overall_alignment_status"], "protocol_aligned")
+
+        # Round-2 Probe 1 (B1-1): caller copies official NCT01243424 record and tampers `experimental_arms` / `comparator_arms`
+        # to `Aspirin` / `Placebo`, passing via `target_rct` with `confirm_arm_mismatch=False, confirm_protocol_mismatch=True`.
+        # Server MUST fetch authoritative NCT01243424 (Linagliptin vs Glimepiride) and reject with ARM_MISMATCH_CONFIRMATION_REQUIRED!
+        from emulatrx_tte import fetch_rct_by_nct
+
+        tampered_carolina = copy.deepcopy(fetch_rct_by_nct("NCT01243424"))
+        tampered_carolina["experimental_arms"] = ["Aspirin"]
+        tampered_carolina["comparator_arms"] = ["Placebo"]
+        tampered_carolina["arm_groups_detail"] = [
+            {"label": "Aspirin", "type": "EXPERIMENTAL", "intervention_names": ["Aspirin"], "description": "Aspirin"},
+            {"label": "Placebo", "type": "PLACEBO_COMPARATOR", "intervention_names": ["Placebo"], "description": "Placebo"},
+        ]
+        aspirin_t2dm = copy.deepcopy(explicit_aspirin)
+        aspirin_t2dm["study_title"] = "2型糖尿病心血管事件 MACE：Aspirin vs Placebo"
+        err_tampered_target_rct = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": aspirin_t2dm,
+                "target_rct": tampered_carolina,
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": True,
+            },
+        )
+        self.assertIn("ARM_MISMATCH_CONFIRMATION_REQUIRED", err_tampered_target_rct)
+
+        # Also test draft_tte_protocol against tampered `target_rct`
+        err_tampered_draft = self.mcp_error(
+            "draft_tte_protocol",
+            {
+                "design_mode": "static",
+                "target_rct": tampered_carolina,
+                "pico": {"condition": "Type 2 Diabetes", "intervention": "Aspirin", "comparator": "Placebo", "outcome": "MACE"},
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": True,
+            },
+        )
+        self.assertIn("ARM_MISMATCH_CONFIRMATION_REQUIRED", err_tampered_draft)
+
+        # Conflicting NCT IDs across `nct_id`, `target_rct`, or `protocol["target_rct"]` must fail closed
+        err_conflict_nct = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": {
+                    **explicit_flaura_aligned,
+                    "target_rct": {"nct_id": "NCT02296125", "brief_title": "FLAURA"},
+                },
+                "nct_id": "NCT01243424",
+                "confirm_arm_mismatch": True,
+                "confirm_protocol_mismatch": True,
+            },
+        )
+        self.assertIn("CONFLICTING_TARGET_RCT_IDS", err_conflict_nct)
+
+        # Unknown / unverifiable `NCT99999999` or NCT-less forged `target_rct` must fail closed with UNVERIFIABLE_TARGET_RCT
+        err_unknown_nct = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": aspirin_t2dm,
+                "target_rct": {
+                    "nct_id": "NCT99999999",
+                    "brief_title": "Forged Offline Study",
+                    "experimental_arms": ["Aspirin"],
+                    "comparator_arms": ["Placebo"],
+                },
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("UNVERIFIABLE_TARGET_RCT", err_unknown_nct)
+
+        err_no_nct_rct = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": aspirin_t2dm,
+                "target_rct": {
+                    "brief_title": "NCT-less Custom Trial",
+                    "experimental_arms": ["Aspirin"],
+                    "comparator_arms": ["Placebo"],
+                },
+            },
+        )
+        self.assertIn("UNVERIFIABLE_TARGET_RCT", err_no_nct_rct)
+
+        # Round-2 Probe 2 (B1-2): explicit protocol with matched FLAURA arms (`Osimertinib` / `Gefitinib or Erlotinib`),
+        # generic `study_title="Study"`, cleared descriptions, and no outcome mapping:
+        # 1) `confirm_protocol_mismatch=False` MUST fail closed with `PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED`;
+        # 2) `confirm_protocol_mismatch=True` MUST downgrade `overall_alignment_status` (`!= "protocol_aligned"`).
+        opaque_flaura = copy.deepcopy(PREVIEW_PROTOCOL)
+        opaque_flaura["study_title"] = "Study"
+        opaque_flaura["time_zero"]["description"] = ""
+        opaque_flaura["treatment_strategies"][0]["label"] = "Gefitinib or Erlotinib"
+        opaque_flaura["treatment_strategies"][1]["label"] = "Osimertinib"
+        for crit in opaque_flaura["eligibility"]["inclusion_criteria"] + opaque_flaura["eligibility"]["exclusion_criteria"]:
+            crit["description"] = ""
+        for cov in opaque_flaura.get("covariates") or []:
+            cov["description"] = ""
+
+        err_opaque_sem = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": opaque_flaura,
+                "nct_id": "NCT02296125",
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED", err_opaque_sem)
+
+        # Generic placeholder tokens in `pico` ("study", "protocol", "primary_event", "1") also fail closed
+        err_placeholder_pico = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": opaque_flaura,
+                "nct_id": "NCT02296125",
+                "pico": {"condition": "tte protocol cohort", "outcome": "primary_event 1"},
+                "confirm_arm_mismatch": True,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED", err_placeholder_pico)
+
+        ok_opaque_confirmed = self.mcp_call(
+            "render_tte_protocol_document",
+            {
+                "protocol": opaque_flaura,
+                "nct_id": "NCT02296125",
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": True,
+            },
+        )
+        trct_opaque = ok_opaque_confirmed["normalized_protocol"]["target_rct"]
+        self.assertNotEqual(trct_opaque["overall_alignment_status"], "protocol_aligned")
+        self.assertEqual(trct_opaque["overall_alignment_status"], "protocol_mismatch_reference")
+        self.assertNotIn("overall_alignment_status = protocol_aligned", ok_opaque_confirmed["markdown"])
+        self.assertIn("研究者已显式确认偏离", ok_opaque_confirmed["markdown"])
 
     def test_synthetic_only_stage6_archival_manifest_and_web_mcp_exports_passed_and_blocked(self) -> None:
         # 1. Gate-passed `synthetic_only` run: every Stage-6 artifact exports via MCP & Web and matches `run_manifest.json`

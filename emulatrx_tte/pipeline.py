@@ -485,6 +485,8 @@ def run_simulated_cohort_pipeline(
     horizons_days: str | list[float] | tuple[float, ...] | None = None,
     censoring_ipcw: str = "none",
     ci_level: float = 0.95,
+    confirm_arm_mismatch: bool = False,
+    confirm_protocol_mismatch: bool = False,
 ) -> tuple[dict, int]:
     """Run no-data target-RCT simulated rehearsal pipeline (`source_mode = 'simulated_cohort'`)."""
     check_destination(out_dir)
@@ -508,7 +510,12 @@ def run_simulated_cohort_pipeline(
         est_dir = work / "04_estimate"
 
         validate_protocol_command(protocol_path, val_dir)
-        write_protocol_documents_to_dir(val_dir, protocol)
+        write_protocol_documents_to_dir(
+            val_dir,
+            protocol,
+            confirm_arm_mismatch=confirm_arm_mismatch,
+            confirm_protocol_mismatch=confirm_protocol_mismatch,
+        )
         generate_synthetic_cohort(
             protocol_path,
             seed=seed,
@@ -706,6 +713,8 @@ def run_user_cohort_pipeline(
     weight_method: str | None = None,
     censoring_ipcw: str = "none",
     ci_level: float = 0.95,
+    confirm_arm_mismatch: bool = False,
+    confirm_protocol_mismatch: bool = False,
 ) -> tuple[dict, int]:
     """Run end-to-end user-uploaded cohort TTE pipeline (`source_mode = 'user_cohort'`)."""
     check_destination(out_dir)
@@ -736,6 +745,8 @@ def run_user_cohort_pipeline(
             _json_u.loads(proto_path.read_text(encoding="utf-8")),
             ingest_manifest=_json_u.loads(ingest_manifest_path.read_text(encoding="utf-8")),
             target_rct=target_rct,
+            confirm_arm_mismatch=confirm_arm_mismatch,
+            confirm_protocol_mismatch=confirm_protocol_mismatch,
         )
         diag_res, diag_code = diagnose_cohort(
             proto_path,

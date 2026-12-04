@@ -1309,6 +1309,8 @@ class TTERunner:
                     "bootstrap_iterations": bootstrap_iterations,
                     "weight_method": weight_method,
                     "sim_config": cfg,
+                    "confirm_arm_mismatch": bool(confirm_arm_mismatch),
+                    "confirm_protocol_mismatch": bool(confirm_protocol_mismatch),
                     "gate_status": None,
                     "stage": "queued",
                     "started_utc": started_utc,
@@ -1410,6 +1412,8 @@ class TTERunner:
                     "seed": seed_i,
                     "bootstrap_iterations": boot_i,
                     "weight_method": chosen_weight,
+                    "confirm_arm_mismatch": bool(confirm_arm_mismatch),
+                    "confirm_protocol_mismatch": bool(confirm_protocol_mismatch),
                     "gate_status": None,
                     "stage": "queued",
                     "started_utc": started_utc,
@@ -1601,6 +1605,8 @@ class TTERunner:
                 bootstrap_iterations=status["bootstrap_iterations"],
                 out_dir=bundle_dir,
                 dgp_params_path=path / "dgp_params.json",
+                confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
+                confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
             )
             diag = json.loads((bundle_dir / "diagnostics_summary.json").read_text(encoding="utf-8"))
             run_man = json.loads((bundle_dir / "run_manifest.json").read_text(encoding="utf-8"))
@@ -1701,6 +1707,8 @@ class TTERunner:
                 seed=status["seed"],
                 bootstrap_iterations=status["bootstrap_iterations"],
                 weight_method=status["weight_method"],
+                confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
+                confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
             )
             diag = json.loads((bundle_dir / "diagnostics_summary.json").read_text(encoding="utf-8"))
             run_man = json.loads((bundle_dir / "run_manifest.json").read_text(encoding="utf-8"))
