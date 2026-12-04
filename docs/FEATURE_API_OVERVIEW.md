@@ -161,3 +161,11 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | 权重门禁失败 | 例如 `PRE_TRUNCATION_WEIGHT_EXCEEDED`（`gate_status=blocked`）。 | 只返回原始观测与删失事实。响应不含 `stabilized_ipcw`、`ccw_estimates`、`curves` 或任何效应点估计。 |
 
 第 4 步与第 5 步只在合成 CCW 模式展示四类命运筛选、`SYN-*` 点选和双泳道 SVG（原始观测、策略 1、策略 0），并提供「返回总体诊断与对比曲线」。切回 `user_cohort` 时面板保持隐藏，脚本在非合成模式下直接返回。动态文本经 `escHtml` 转义。回归：`tests/test_wizard_ccw_single_subject.py`。
+
+## MCP 完整回传范围 A（2026-12-04）
+
+Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / `GET /api/runs/{run_id}/manifest` 列出全部获准工件的字节数、SHA-256、媒体类型及 16 KiB 分块提示；有效 run 的聚合对标与阴性对照结果落盘为 `benchmark_result.json` 并加入清单。`user_cohort` 的原始上传表、`standardized_cohort.csv`、`weighted_cohort.csv` 始终不在导出白名单。
+
+`export_tte_artifact(mode="text")` 超过 200000 字符时返回 `truncated=true`、原文总字符数、实际返回字符及字节数、警告和 `recommended_mode="base64_chunk"`；分块模式支持 `offset` 续传、`eof` 与完整文件 SHA-256。Agent 重组并保存后调用 `acknowledge_tte_handback` / `POST /api/runs/{run_id}/handback-ack`，传当前 `manifest_sha256`、`client_saved_confirmed=true`，可附逐件 `verified_artifacts`。ACK 是 Agent 声明；字节数与 SHA-256 是可核验证据。服务端不会把读取行为当成收妥。
+
+状态接口同时返回计算 `state`（`queued/running/completed/blocked/failed/interrupted`）和 `handback_state`（`not_ready/pending_ack/acked/not_applicable`），以及清单摘要、工件数量、总字节数和 ACK 收据。清单变化会使旧 ACK 失效；同摘要重试幂等。仅合入范围 A 不等同于 20–30 分钟会话可靠，也不代表恢复 `ymadmin` 预览；4h 留存规则仍待启曈亲审。

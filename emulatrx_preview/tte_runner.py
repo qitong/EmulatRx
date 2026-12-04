@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -152,6 +153,19 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def _atomic_write_private_json(target: Path, value: dict) -> None:
+    """Publish an owner-only JSON receipt without exposing a permissive temp file."""
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_bytes(value))
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _collect_cohort_forbidden_values(df, profile: dict, user_note: str = "") -> list[str]:
@@ -1787,6 +1801,7 @@ class TTERunner:
                 "curves/ccw_cif_curves.csv",
                 "curves/naive_cif_curves.csv",
             ]
+            names.append("benchmark_result.json")
             return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
         if kind == "synthetic_tte":
             names = [
@@ -1817,10 +1832,12 @@ class TTERunner:
                     for p in sorted(curve_dir.glob("*.csv"))
                     if p.is_file() and not p.is_symlink()
                 )
+            names.append("benchmark_result.json")
             return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
+            "benchmark_result.json",
             "dualmode_report.html",
             "preview_manifest.json",
             "target_rct.json",
@@ -1846,6 +1863,126 @@ class TTERunner:
                 if p.is_file() and not p.is_symlink()
             )
         return [name for name in candidates if (path / name).is_file() and not (path / name).is_symlink()]
+
+    def record_benchmark_artifact(self, run_id: str, benchmark_result: dict) -> None:
+        """Keep the aggregate benchmark response with its namespace-bound run."""
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            if self._status(path).get("state") not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "run has no completed benchmark artifacts")
+            if not isinstance(benchmark_result, dict) or benchmark_result.get("ipd_used") is not False:
+                raise ContractError("INVALID_BENCHMARK_RESULT", "only aggregate, IPD-free benchmark results may be saved")
+            target = self._assert_contained(path / "benchmark_result.json")
+            _atomic_write_private_json(target, benchmark_result)
+
+    def artifact_manifest(self, run_id: str) -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            status = self._status(path)
+            state = status.get("state")
+            if state in ("queued", "running"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "run is not ready for handback")
+            if state not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_FAILED", "failed or interrupted run has no handback")
+            entries = []
+            for name in sorted(self.artifacts(run_id)):
+                artifact = self.artifact_path(run_id, name)
+                size = artifact.stat().st_size
+                entries.append({
+                    "name": name,
+                    "size_bytes": size,
+                    "sha256": _sha256(artifact),
+                    "media_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                    "chunk_limit_bytes": MCP_CHUNK_BYTES,
+                    "required_chunks": max(1, (size + MCP_CHUNK_BYTES - 1) // MCP_CHUNK_BYTES),
+                })
+            identity = {
+                "run_id": run_id,
+                "user_namespace": ns,
+                "state": state,
+                "gate_status": status.get("gate_status"),
+                "artifacts": [{key: item[key] for key in ("name", "size_bytes", "sha256")} for item in entries],
+            }
+            digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            return {
+                **{key: identity[key] for key in ("run_id", "user_namespace", "state", "gate_status")},
+                "artifacts": entries,
+                "artifact_count": len(entries),
+                "total_bytes": sum(item["size_bytes"] for item in entries),
+                "manifest_sha256": digest,
+                "evidence_note": "Bytes and SHA-256 are verifiable evidence; ACK is the Agent's declaration of saved artifacts.",
+            }
+
+    def get_handback_status(self, run_id: str) -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            state = self._status(path).get("state")
+            if state in ("queued", "running"):
+                return {"handback_state": "not_ready", "manifest_sha256": None, "artifact_count": 0, "total_artifact_bytes": 0, "handback_ack": None}
+            if state not in ("completed", "blocked"):
+                return {"handback_state": "not_applicable", "manifest_sha256": None, "artifact_count": 0, "total_artifact_bytes": 0, "handback_ack": None}
+            manifest = self.artifact_manifest(run_id)
+            ack_path = path / "handback_ack.json"
+            ack = None
+            if ack_path.is_file() and not ack_path.is_symlink():
+                try:
+                    loaded = json.loads(ack_path.read_text(encoding="utf-8"))
+                    receipt_hash = loaded.get("ack_receipt_sha256") if isinstance(loaded, dict) else None
+                    receipt_body = {key: value for key, value in loaded.items() if key != "ack_receipt_sha256"} if isinstance(loaded, dict) else {}
+                    expected_hash = hashlib.sha256(json.dumps(receipt_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                    if isinstance(loaded, dict) and loaded.get("run_id") == run_id and loaded.get("user_namespace") == ns and loaded.get("client_saved_confirmed") is True and receipt_hash == expected_hash:
+                        ack = loaded
+                except (OSError, ValueError):
+                    pass
+            current = ack is not None and ack.get("manifest_sha256") == manifest["manifest_sha256"]
+            result = {
+                "handback_state": "acked" if current else "pending_ack",
+                "manifest_sha256": manifest["manifest_sha256"],
+                "artifact_count": manifest["artifact_count"],
+                "total_artifact_bytes": manifest["total_bytes"],
+                "handback_ack": ack if current else None,
+            }
+            if ack and not current:
+                result["previous_acked_manifest_sha256"] = ack["manifest_sha256"]
+            return result
+
+    def acknowledge_handback(self, run_id: str, *, manifest_sha256: str, client_saved_confirmed: bool, verified_artifacts=None, client_note: str = "") -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)  # existence and namespace are checked before any ACK state
+            if client_saved_confirmed is not True:
+                raise ContractError("HANDBACK_CLIENT_SAVE_NOT_CONFIRMED", "Agent must confirm durable local save")
+            manifest = self.artifact_manifest(run_id)
+            if manifest_sha256 != manifest["manifest_sha256"]:
+                raise ContractError("HANDBACK_MANIFEST_MISMATCH", "manifest changed; verify and acknowledge the current version")
+            expected = [{key: item[key] for key in ("name", "size_bytes", "sha256")} for item in manifest["artifacts"]]
+            if verified_artifacts is not None:
+                if not isinstance(verified_artifacts, list) or len(verified_artifacts) != len(expected) or any(not isinstance(item, dict) or set(item) != {"name", "size_bytes", "sha256"} for item in verified_artifacts):
+                    raise ContractError("HANDBACK_ARTIFACT_VERIFICATION_FAILED", "verified artifacts differ from manifest")
+                supplied = sorted(verified_artifacts, key=lambda item: str(item["name"]))
+                if any(type(item["size_bytes"]) is not int for item in supplied) or supplied != expected:
+                    raise ContractError("HANDBACK_ARTIFACT_VERIFICATION_FAILED", "verified artifacts differ from manifest")
+            if not isinstance(client_note, str) or len(client_note) > 1000:
+                raise ContractError("INVALID_CLIENT_NOTE", "client note must be at most 1000 characters")
+            ack_path = path / "handback_ack.json"
+            current = self.get_handback_status(run_id)
+            if current["handback_state"] == "acked":
+                return {**current["handback_ack"], "handback_state": "acked", "idempotent_replay": True}
+            receipt = {
+                "run_id": run_id,
+                "user_namespace": ns,
+                "manifest_sha256": manifest_sha256,
+                "client_saved_confirmed": True,
+                "verified_artifact_count": len(expected) if verified_artifacts is not None else None,
+                "client_note": client_note,
+                "acked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            receipt["ack_receipt_sha256"] = hashlib.sha256(json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            _atomic_write_private_json(self._assert_contained(ack_path), receipt)
+            return {**receipt, "handback_state": "acked", "idempotent_replay": False}
 
     def artifact_path(self, run_id, name):
         if name not in self.artifacts(run_id):

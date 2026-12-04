@@ -21,6 +21,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v
       - name: Test credential-bound multi-user MCP concurrency
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v
+      - name: Test MCP complete handback scope A
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v
   arm64-image:
     runs-on: ubuntu-24.04-arm
     steps:

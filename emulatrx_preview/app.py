@@ -81,6 +81,12 @@ def _contract_error_json(exc: ContractError) -> JSONResponse:
         status_http = 429
     elif exc.code == "SESSION_NOT_FOUND":
         status_http = 404
+    elif exc.code in ("RUN_NOT_FOUND", "INVALID_RUN_ID"):
+        status_http = 404
+    elif exc.code in ("HANDBACK_RUN_NOT_READY", "HANDBACK_RUN_FAILED", "HANDBACK_MANIFEST_MISMATCH"):
+        status_http = 409
+    elif exc.code.startswith("HANDBACK_"):
+        status_http = 422
     else:
         status_http = 400
     return JSONResponse(
@@ -839,6 +845,7 @@ async def api_get_dual_run(request):
     except (ContractError, OSError, ValueError):
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
     out = dict(result)
+    out.update(runner.get_handback_status(request.path_params["run_id"]))
     if result.get("state") not in ("queued", "running") and result.get("kind") != "synthetic_tte":
         kind = result.get("run_kind") or result.get("kind")
         if kind == "grace_period_ccw" or "normalized_protocol" not in result:
@@ -851,6 +858,30 @@ async def api_get_dual_run(request):
         else:
             out["rendered_html"] = render_dualmode_run_view(result, runner.root)
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
+async def api_get_artifact_manifest(request):
+    try:
+        return JSONResponse(runner.artifact_manifest(request.path_params["run_id"]), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_acknowledge_handback(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=128 * 1024)
+        return JSONResponse(
+            runner.acknowledge_handback(
+                request.path_params["run_id"],
+                manifest_sha256=payload.get("manifest_sha256"),
+                client_saved_confirmed=payload.get("client_saved_confirmed"),
+                verified_artifacts=payload.get("verified_artifacts"),
+                client_note=payload.get("client_note", ""),
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+    except ContractError as exc:
+        return _contract_error_json(exc)
 
 
 # ----------------------------------------------------------------------
@@ -1129,6 +1160,8 @@ inner = Starlette(
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),
+        Route("/api/runs/{run_id}/manifest", api_get_artifact_manifest, methods=["GET"]),
+        Route("/api/runs/{run_id}/handback-ack", api_acknowledge_handback, methods=["POST"]),
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),

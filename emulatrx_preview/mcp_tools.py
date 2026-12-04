@@ -46,6 +46,8 @@ CANONICAL_TOOLS = (
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
     "get_tte_run_status",
+    "get_tte_artifact_manifest",
+    "acknowledge_tte_handback",
     "get_tte_result_summary",
     "export_tte_artifact",
 )
@@ -705,11 +707,20 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "kind": status.get("kind"),
             "artifacts": status.get("available_artifacts", runner.artifacts(run_id) if state in ("completed", "blocked") else []),
             "error": status.get("error"),
+            **runner.get_handback_status(run_id),
         }
 
     @mcp.tool(description="Read run lifecycle, gate status, and artifact names.")
     def get_tte_run_status(run_id: str) -> dict:
         return _status_payload(run_id)
+
+    @mcp.tool(description="List every allowed run artifact with its full byte count and SHA-256 for Agent verification.")
+    def get_tte_artifact_manifest(run_id: str) -> dict:
+        return runner.artifact_manifest(run_id)
+
+    @mcp.tool(description="Declare that the Agent saved and verified a complete manifest; retries are idempotent.")
+    def acknowledge_tte_handback(run_id: str, manifest_sha256: str, client_saved_confirmed: bool, verified_artifacts: list[dict] | None = None, client_note: str = "") -> dict:
+        return runner.acknowledge_handback(run_id, manifest_sha256=manifest_sha256, client_saved_confirmed=client_saved_confirmed, verified_artifacts=verified_artifacts, client_note=client_note)
 
     @mcp.tool(description="Legacy alias of get_tte_run_status that also returns the bounded run payload.")
     def get_tte_run(run_id: str) -> dict:
@@ -830,13 +841,18 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         raw = path.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         if mode == "json":
-            return {"artifact_name": artifact_name, "sha256": digest, "json": json.loads(raw.decode("utf-8"))}
+            return {"artifact_name": artifact_name, "sha256": digest, "size_bytes": len(raw), "mode": "json", "truncated": False, "json": json.loads(raw.decode("utf-8"))}
         if mode == "base64_chunk":
             chunk = runner.read_artifact(run_id, str(path.relative_to(runner._path(run_id))), offset=offset, limit=limit)
-            chunk["sha256"] = digest
-            return chunk
+            return {"artifact_name": artifact_name, **chunk, "size_bytes": len(raw), "eof": chunk["next_offset"] >= len(raw), "sha256": digest}
+        if mode != "text":
+            raise ContractError("INVALID_EXPORT_MODE", "mode must be text, json, or base64_chunk")
         text = raw.decode("utf-8")
-        return {"artifact_name": artifact_name, "sha256": digest, "mode": "text", "text": text[:200000]}
+        returned = text[:200000]
+        response = {"artifact_name": artifact_name, "sha256": digest, "size_bytes": len(raw), "mode": "text", "total_chars": len(text), "returned_chars": len(returned), "returned_bytes": len(returned.encode("utf-8")), "truncated": len(text) > 200000, "text": returned}
+        if response["truncated"]:
+            response.update(truncation_warning="Text is truncated at 200000 characters; use base64_chunk to verify the complete artifact.", recommended_mode="base64_chunk")
+        return response
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
@@ -921,7 +937,10 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
         }
         if payload.get("negative_control_outcome_col"):
             cohort, weights = load_run_weights(runner, run_id)
-    return execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    result = execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    if run_id:
+        runner.record_benchmark_artifact(run_id, result)
+    return result
 
 
 def register_benchmark_tools(mcp, runner) -> None:

@@ -395,6 +395,12 @@
   </tbody></table>
   <p>第 4 步与第 5 步只在合成 CCW 模式展示四类命运筛选、<code>SYN-*</code> 点选和双泳道 SVG，并提供「返回总体诊断与对比曲线」。切回 <code>user_cohort</code> 时面板保持隐藏。动态文本经 <code>escHtml</code> 转义。回归：<code>tests/test_wizard_ccw_single_subject.py</code>。</p>
 </section>
+<section id="mcp-handback-scope-a">
+  <h2>MCP 完整回传范围 A（2026-12-04）</h2>
+  <p>Agent 在上传前自行保留原输入。<code>get_tte_artifact_manifest(run_id)</code> / <code>GET /api/runs/{run_id}/manifest</code> 返回全部获准工件的字节数、SHA-256、媒体类型和 16 KiB 分块提示；有效 run 的聚合对标与阴性对照结果存为 <code>benchmark_result.json</code> 并列入清单。<code>user_cohort</code> 的原始上传表、<code>standardized_cohort.csv</code>、<code>weighted_cohort.csv</code> 不在导出白名单。</p>
+  <p><code>export_tte_artifact(mode="text")</code> 超过 200000 字符时显式返回 <code>truncated=true</code>、长度、警告与 <code>recommended_mode="base64_chunk"</code>；分块可按 <code>offset</code> 续传并校验完整 SHA-256。Agent 保存并核对后调用 <code>acknowledge_tte_handback</code> / <code>POST /api/runs/{run_id}/handback-ack</code>。ACK 是 Agent 声明；字节数与 SHA-256 是可核验证据，服务端绝不猜测已保存。</p>
+  <p>计算 <code>state</code> 与回传 <code>handback_state</code> 独立，后者为 <code>not_ready/pending_ack/acked/not_applicable</code>；清单更新后旧 ACK 失效，同摘要合法重试幂等。范围 A 不等同于 20–30 分钟会话可靠，也不代表恢复 <code>ymadmin</code> 预览；4h 留存规则待启曈亲审。</p>
+</section>
 </main>
 </body>
 </html>
