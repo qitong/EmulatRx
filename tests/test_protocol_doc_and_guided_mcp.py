@@ -137,7 +137,7 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
                 "NCT05740566",
                 "fde315a452f6a91893702393b31a2139fa4ff93ecaecc0c9289608255cbfae2b",
                 "Tarlatamab",
-                "Overall Survival (OS)",
+                "Overall Survival",
                 "双臂文本存在缩写截断",
                 "随访窗以 365 天为核心评估截点",
                 "sclc_cohort.csv",
@@ -155,6 +155,8 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
                 bundle_a["protocol_sha256"],
             ):
                 self.assertIn(expected, doc)
+        self.assertIn("Overall Survival (OS)", bundle_a["html"])
+        self.assertIn(r"Overall Survival \(OS\)", bundle_a["markdown"])
 
         self.assertNotRegex(bundle_a["html"].lower(), r"<script[^>]+src=")
         self.assertNotRegex(bundle_a["html"].lower(), r"<link[^>]+href=")
@@ -345,6 +347,74 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
         self.assertNotIn("<script>alert", html_out)
         self.assertNotIn("javascript:alert", html_out)
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html_out)
+
+    def test_markdown_blocks_external_tracking_images_and_url_parenthesis_escape(self) -> None:
+        import re
+        from emulatrx_tte.protocol_doc import render_protocol_documents
+
+        probe_proto = copy.deepcopy(PREVIEW_PROTOCOL)
+        probe_proto["study_title"] = (
+            r"Trial ![tracker](https://example.invalid/pixel) \![esc](https://example.invalid/esc) "
+            r"[phish](https://evil.invalid/link) <https://evil.invalid/autolink>"
+        )
+        probe_proto["covariates"][0]["description"] = "Cov ![cov_img](https://example.invalid/cov)"
+        probe_proto["target_rct"] = {
+            "nct_id": "NCT01243424",
+            "brief_title": "CAROLINA ![b_img](https://example.invalid/brief)",
+            "record_url": "https://clinicaltrials.gov/study/NCT01243424)![tracker](https://example.invalid/t",
+            "arm_alignment_status": "unmatched_interventions",
+            "arm_alignment_warning": "已确认参考说明 ![w_img](https://example.invalid/warn) [bad](https://evil.invalid/w)",
+        }
+
+        bundle = render_protocol_documents(probe_proto, confirm_arm_mismatch=True)
+        md_text = bundle["markdown"]
+        html_text = bundle["html"]
+
+        # Malicious record_url suffix is discarded completely; only canonical ClinicalTrials.gov URL remains
+        self.assertNotIn("https://example.invalid/t", md_text)
+        self.assertNotIn("https://example.invalid/t", html_text)
+        self.assertIn("[NCT01243424](https://clinicaltrials.gov/study/NCT01243424)", md_text)
+        self.assertIn("研究者已显式确认偏离", md_text)
+
+        # Backslash-parity scanner (always runs, zero third-party deps): verify zero unescaped `!`, `<`,
+        # and verify the ONLY unescaped `[` in the entire document is `[NCT01243424](https://clinicaltrials.gov/study/NCT01243424)`.
+        stripped_code = re.sub(r"`[^`\n]*`", "", md_text)
+        unescaped_bangs: list[int] = []
+        unescaped_lt: list[int] = []
+        unescaped_open_brackets: list[str] = []
+        idx = 0
+        while idx < len(stripped_code):
+            ch = stripped_code[idx]
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == "!":
+                unescaped_bangs.append(idx)
+            elif ch == "<":
+                unescaped_lt.append(idx)
+            elif ch == "[":
+                unescaped_open_brackets.append(stripped_code[idx : idx + 62])
+            idx += 1
+
+        self.assertEqual(unescaped_bangs, [])
+        self.assertEqual(unescaped_lt, [])
+        self.assertEqual(
+            unescaped_open_brackets,
+            ["[NCT01243424](https://clinicaltrials.gov/study/NCT01243424)（数据"],
+        )
+
+        # If `markdown_it` (CommonMark reference parser) is present in this Python environment, also verify the AST token tree!
+        try:
+            from markdown_it import MarkdownIt  # type: ignore[import-not-found]
+        except ImportError:
+            MarkdownIt = None  # type: ignore[assignment]
+        if MarkdownIt is not None:
+            tokens = MarkdownIt("commonmark").parse(md_text)
+            inline_children = [child for tok in tokens for child in (tok.children or [])]
+            img_tokens = [c for c in inline_children if c.type == "image"]
+            link_hrefs = [dict(c.attrs or {}).get("href") for c in inline_children if c.type == "link_open"]
+            self.assertEqual(img_tokens, [])
+            self.assertEqual(link_hrefs, ["https://clinicaltrials.gov/study/NCT01243424"])
 
     def test_cli_render_protocol_atomic_publish_and_non_overwrite(self) -> None:
         out_dir = self.base / "cli_proto_doc"

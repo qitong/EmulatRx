@@ -182,7 +182,7 @@ def assert_no_row_level_data(obj: Any, *, context: str = "payload") -> None:
 
 
 _LINE_BREAK_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\u2028\u2029]+")
-_RAW_HTML_OPEN_RE = re.compile(r"<(?=[A-Za-z!/?])")
+_SAFE_CTGOV_HTTPS_URL_RE = re.compile(r"^https://clinicaltrials\.gov/study/NCT[0-9]{8}\Z")
 
 _KNOWN_ARM_STATUS_CODES = frozenset(
     {
@@ -217,16 +217,18 @@ def _esc(value: object) -> str:
 
 
 def _md_inline(value: object) -> str:
-    """Collapse all line/control breaks and neutralize Markdown block/table/HTML tokens for single-line inline insertion."""
+    """Collapse all line/control breaks and escape Markdown backslash/link/image/block/table/HTML tokens."""
     text = _LINE_BREAK_CTRL_RE.sub(" ", "" if value is None else str(value)).strip()
-    text = _RAW_HTML_OPEN_RE.sub("&lt;", text)
-    return text.replace("|", "\\|").replace("#", "\\#").replace("`", "\\`")
+    for ch in ("\\", "|", "#", "`", "<", ">", "!", "[", "]", "(", ")"):
+        text = text.replace(ch, f"\\{ch}")
+    return text
 
 
 def _md_code(value: object) -> str:
     """Sanitize dynamic text placed inside single-backtick Markdown code spans."""
     text = _LINE_BREAK_CTRL_RE.sub(" ", "" if value is None else str(value)).strip()
-    return text.replace("`", "'").replace("|", "\\|")
+    cleaned = text.replace("`", "'").replace("|", "\\|")
+    return cleaned or "—"
 
 
 def _md_cell(value: object) -> str:
@@ -241,11 +243,13 @@ def _fmt_num(value: int | float) -> str:
 
 
 def _safe_https_url(raw_url: object, fallback_nct: str = "") -> str:
+    """Return strictly canonical ClinicalTrials.gov study URLs; reject all arbitrary or syntax-Injection URLs."""
+    norm_nct = str(fallback_nct or "").strip().upper()
+    if norm_nct and re.fullmatch(r"NCT[0-9]{8}", norm_nct):
+        return f"https://clinicaltrials.gov/study/{norm_nct}"
     text = str(raw_url or "").strip()
-    if text.startswith("https://") and not any(ch.isspace() or ord(ch) < 32 for ch in text):
+    if _SAFE_CTGOV_HTTPS_URL_RE.fullmatch(text):
         return text
-    if fallback_nct and re.fullmatch(r"NCT[0-9]{8}", fallback_nct):
-        return f"https://clinicaltrials.gov/study/{fallback_nct}"
     return ""
 
 
@@ -864,8 +868,8 @@ def _render_markdown(sec: dict[str, Any]) -> str:
 
     rct = sec["rct_info"]
     if rct:
-        safe_nct_md = _md_code(rct["nct_id"])
-        link_md = f"[{safe_nct_md}]({rct['record_url']})" if rct["record_url"] else f"`{safe_nct_md}`"
+        safe_nct_md = _md_inline(rct["nct_id"])
+        link_md = f"[{safe_nct_md}]({rct['record_url']})" if rct["record_url"] else f"`{_md_code(rct['nct_id'])}`"
         sha_txt = f"`{_md_code(rct['receipt_sha256'])}`" if rct["receipt_sha256"] else "未附带外部收据哈希"
         lines.extend(
             [
@@ -971,7 +975,7 @@ def _render_markdown(sec: dict[str, Any]) -> str:
         ]
     )
     for idx, (g_name, g_val, g_desc) in enumerate(sec["gate_items"], start=1):
-        lines.append(f"{idx}. **{g_name}**：阈值 `{g_val}` — {g_desc}")
+        lines.append(f"{idx}. **{_md_inline(g_name)}**：阈值 `{_md_code(g_val)}` — {_md_inline(g_desc)}")
 
     lines.extend(
         [
@@ -984,13 +988,13 @@ def _render_markdown(sec: dict[str, Any]) -> str:
             f"- 自动化协议与时间戳校验仅能拦截所提供字段与元数据中的**结构性违例或基线后时间穿越泄漏**，无法从观测数据内部检测未测混杂（Unmeasured Confounding）、测量误差或信息性删失，亦不能证明因果有效性（原文：`{_md_code(sec['methodological_disclaimer'])}`）。",
             "",
             "### 5.2 数据与证据红线声明锁",
-            *[f"- {c}" for c in sec["claims"]],
+            *[f"- {_md_inline(c)}" for c in sec["claims"]],
             "",
             "### 5.3 因果识别四大核心假设前提",
-            *[f"- {a}" for a in sec["assumptions"]],
+            *[f"- {_md_inline(a)}" for a in sec["assumptions"]],
             "",
             "### 5.4 规范化协议 SHA-256 指纹",
-            f"- `protocol_sha256`: `{sec['protocol_sha256']}`",
+            f"- `protocol_sha256`: `{_md_code(sec['protocol_sha256'])}`",
             "",
         ]
     )
