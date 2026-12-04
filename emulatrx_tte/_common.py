@@ -82,6 +82,8 @@ class ContractError(Exception):
     exit_code = 2
 
     def __init__(self, code: str, detail: str):
+        if code == "SYNTHETIC_INSTANCE_ONLY" and not str(detail).startswith("SYNTHETIC_INSTANCE_ONLY:"):
+            detail = f"SYNTHETIC_INSTANCE_ONLY: {detail}"
         super().__init__(detail)
         self.code = code
 
@@ -240,3 +242,119 @@ def atomic_publish(out: Path, populate_stage_fn) -> None:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_STRICT_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_STRICT_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+_FORBIDDEN_SYNTH_HOST_SUFFIXES = (":8600", ":8602")
+
+
+def parse_strict_bool_env(
+    name: str,
+    *,
+    default: bool,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Parse a boolean environment variable strictly (fail-closed on unrecognized values)."""
+    src = env if env is not None else os.environ
+    raw = src.get(name)
+    if raw is None:
+        return bool(default)
+    normalized = str(raw).strip().lower()
+    if normalized == "":
+        return bool(default)
+    if normalized in _STRICT_BOOL_TRUE:
+        return True
+    if normalized in _STRICT_BOOL_FALSE:
+        return False
+    raise RuntimeError(
+        f"SYNTHETIC_ISOLATION_VIOLATION: invalid boolean value {raw!r} for {name} "
+        "(expected one of 1/true/yes/on or 0/false/no/off)"
+    )
+
+
+def is_synthetic_instance_only(env: dict[str, str] | None = None) -> bool:
+    """Return True when the server-side pure synthetic instance hard-lock is active."""
+    return parse_strict_bool_env("EMULATRX_SYNTHETIC_INSTANCE_ONLY", default=False, env=env)
+
+
+def is_startup_purge_disabled(env: dict[str, str] | None = None) -> bool:
+    """Return True (default) when startup/import destructive disk deletion is disabled."""
+    return parse_strict_bool_env("EMULATRX_DISABLE_STARTUP_PURGE", default=True, env=env)
+
+
+def is_blank_or_synthetic_volume_required(env: dict[str, str] | None = None) -> bool:
+    """Return True when startup must verify the runs root is blank or pure-synthetic."""
+    synth_only = is_synthetic_instance_only(env=env)
+    return parse_strict_bool_env(
+        "EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME",
+        default=synth_only,
+        env=env,
+    )
+
+
+def validate_synthetic_instance_env(
+    env: dict[str, str] | None = None,
+    *,
+    allowed_hosts: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Validate boolean flags and fail-closed on any synthetic isolation violation."""
+    src = env if env is not None else os.environ
+    synth_only = is_synthetic_instance_only(env=src)
+    purge_disabled = is_startup_purge_disabled(env=src)
+    blank_required = is_blank_or_synthetic_volume_required(env=src)
+
+    raw_dev_trust = src.get("EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER")
+    dev_trust_enabled = (
+        parse_strict_bool_env("EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER", default=False, env=src)
+        if raw_dev_trust is not None
+        else False
+    )
+
+    if not synth_only:
+        return
+
+    if not purge_disabled:
+        raise RuntimeError(
+            "SYNTHETIC_ISOLATION_VIOLATION: EMULATRX_DISABLE_STARTUP_PURGE must remain enabled "
+            "when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+        )
+    if not blank_required:
+        raise RuntimeError(
+            "SYNTHETIC_ISOLATION_VIOLATION: EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME must remain enabled "
+            "when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+        )
+    if src.get("EMULATRX_MCP_USER_TOKENS_FILE", "").strip():
+        raise RuntimeError(
+            "SYNTHETIC_ISOLATION_VIOLATION: EMULATRX_MCP_USER_TOKENS_FILE is forbidden "
+            "when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+        )
+    if src.get("EMULATRX_MCP_ALLOWED_INGEST_DIR", "").strip():
+        raise RuntimeError(
+            "SYNTHETIC_ISOLATION_VIOLATION: EMULATRX_MCP_ALLOWED_INGEST_DIR is forbidden "
+            "when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+        )
+    if dev_trust_enabled:
+        raise RuntimeError(
+            "SYNTHETIC_ISOLATION_VIOLATION: EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER is forbidden "
+            "when EMULATRX_SYNTHETIC_INSTANCE_ONLY=1"
+        )
+
+    host_entries: list[str] = []
+    raw_hosts = src.get("EMULATRX_ALLOWED_HOSTS", "")
+    if raw_hosts:
+        host_entries.extend(item.strip() for item in raw_hosts.split(",") if item.strip())
+    if allowed_hosts is not None:
+        host_entries.extend(str(item).strip() for item in allowed_hosts if str(item).strip())
+
+    for host in host_entries:
+        lower_host = host.lower()
+        if (
+            "tte.medinc.cn" in lower_host
+            or lower_host.endswith(_FORBIDDEN_SYNTH_HOST_SUFFIXES)
+            or lower_host in {"8600", "8602"}
+        ):
+            raise RuntimeError(
+                f"SYNTHETIC_ISOLATION_VIOLATION: forbidden host or port {host!r} in EMULATRX_ALLOWED_HOSTS"
+            )
+

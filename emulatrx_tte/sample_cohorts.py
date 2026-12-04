@@ -149,33 +149,62 @@ CLINICAL_IDEA_PRESETS = (
 )
 
 
-def generate_sample_cohort_csv_bytes(sample_id: str) -> tuple[str, bytes]:
-    """Generate deterministic realistic-header CSV bytes for the requested demo sample."""
+def generate_sample_cohort_csv_bytes(
+    sample_id: str,
+    *,
+    force_syn_ids: bool | None = None,
+) -> tuple[str, bytes]:
+    """Generate deterministic sample cohort CSV bytes.
+
+    When ``force_syn_ids`` is ``None``, defaults to ``is_synthetic_instance_only()``.
+    When ``False``, emits the legacy ``Hosp-*`` / ``ONC-*`` subject IDs byte-for-byte.
+    When ``True``, emits ``SYN-*`` subject IDs on every row.
+    """
+    from ._common import is_synthetic_instance_only
+
+    use_syn_ids = is_synthetic_instance_only() if force_syn_ids is None else bool(force_syn_ids)
     canonical = SAMPLE_ID_ALIASES.get(sample_id, sample_id)
     if canonical == "cardiorenal_sglt2i":
         return (
             SAMPLE_COHORT_SPECS["cardiorenal_sglt2i"]["filename"],
-            _build_cardiorenal_csv(),
+            _build_cardiorenal_csv(syn_ids=use_syn_ids),
         )
     if canonical == "oncology_io_nsclc":
         return (
             SAMPLE_COHORT_SPECS["oncology_io_nsclc"]["filename"],
-            _build_oncology_csv(),
+            _build_oncology_csv(syn_ids=use_syn_ids),
         )
     if canonical == "t2dm_cv_carolina":
         return (
             SAMPLE_COHORT_SPECS["t2dm_cv_carolina"]["filename"],
-            _build_carolina_csv(),
+            _build_carolina_csv(syn_ids=use_syn_ids),
         )
     if canonical == "nsclc_egfr_flaura":
         return (
             SAMPLE_COHORT_SPECS["nsclc_egfr_flaura"]["filename"],
-            _build_flaura_csv(),
+            _build_flaura_csv(syn_ids=use_syn_ids),
         )
     raise ValueError(f"Unknown sample_id: {sample_id}")
 
 
-def _build_cardiorenal_csv() -> bytes:
+_SYN_SAMPLE_DIGEST_CACHE: dict[str, tuple[str, str]] | None = None
+
+
+def builtin_syn_sample_digests() -> dict[str, tuple[str, str]]:
+    """Return ``{canonical_sample_id: (expected_filename, sha256_hex)}`` for ``force_syn_ids=True``."""
+    global _SYN_SAMPLE_DIGEST_CACHE
+    if _SYN_SAMPLE_DIGEST_CACHE is None:
+        from ._common import sha256_bytes
+
+        built: dict[str, tuple[str, str]] = {}
+        for canon_id in SAMPLE_COHORT_SPECS:
+            fname, raw = generate_sample_cohort_csv_bytes(canon_id, force_syn_ids=True)
+            built[canon_id] = (fname, sha256_bytes(raw))
+        _SYN_SAMPLE_DIGEST_CACHE = built
+    return dict(_SYN_SAMPLE_DIGEST_CACHE)
+
+
+def _build_cardiorenal_csv(*, syn_ids: bool = False) -> bytes:
     rng = np.random.default_rng(20261501)
     n = 1500
     age = np.clip(rng.normal(63.5, 11.8, size=n), 33.0, 88.0)
@@ -268,7 +297,7 @@ def _build_cardiorenal_csv() -> bytes:
     for i in range(n):
         writer.writerow(
             [
-                f"Hosp-2023-{i + 1:04d}",
+                f"SYN-HOSP-2023-{i + 1:04d}" if syn_ids else f"Hosp-2023-{i + 1:04d}",
                 f"{age[i]:.1f}",
                 int(female[i]),
                 f"{egfr[i]:.1f}",
@@ -284,7 +313,7 @@ def _build_cardiorenal_csv() -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _build_oncology_csv() -> bytes:
+def _build_oncology_csv(*, syn_ids: bool = False) -> bytes:
     rng = np.random.default_rng(20261202)
     n = 1200
     age = np.clip(rng.normal(64.8, 9.6, size=n), 36.0, 85.0)
@@ -355,7 +384,7 @@ def _build_oncology_csv() -> bytes:
     for i in range(n):
         writer.writerow(
             [
-                f"ONC-{880001 + i}",
+                f"SYN-ONC-{880001 + i}" if syn_ids else f"ONC-{880001 + i}",
                 f"{math.floor(age[i]):d}",
                 int(ecog[i]),
                 "" if i in missing_pdl1 else f"{pdl1[i]:.1f}",
@@ -369,7 +398,7 @@ def _build_oncology_csv() -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _build_carolina_csv() -> bytes:
+def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
     rng = np.random.default_rng(20261403)
     n = 1400
     age = np.clip(rng.normal(64.0, 9.5, size=n), 40.0, 86.0)
@@ -412,7 +441,7 @@ def _build_carolina_csv() -> bytes:
             ev = "Alive_Censored"
         writer.writerow(
             [
-                f"Hosp-2024-{i + 1:04d}",
+                f"SYN-HOSP-2024-{i + 1:04d}" if syn_ids else f"Hosp-2024-{i + 1:04d}",
                 f"{age[i]:.1f}",
                 int(female[i]),
                 f"{egfr[i]:.1f}",
@@ -426,7 +455,7 @@ def _build_carolina_csv() -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _build_flaura_csv() -> bytes:
+def _build_flaura_csv(*, syn_ids: bool = False) -> bytes:
     rng = np.random.default_rng(20261204)
     n = 1200
     age = np.clip(rng.normal(63.2, 10.2, size=n), 32.0, 84.0)
@@ -467,7 +496,7 @@ def _build_flaura_csv() -> bytes:
             ev = "Censored"
         writer.writerow(
             [
-                f"ONC-{890001 + i}",
+                f"SYN-ONC-{890001 + i}" if syn_ids else f"ONC-{890001 + i}",
                 f"{math.floor(age[i]):d}",
                 int(ecog[i]),
                 int(cns_met[i]),

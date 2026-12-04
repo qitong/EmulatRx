@@ -432,7 +432,12 @@ def render_dualmode_run_view(result: dict, root: Path, *, standalone_report: boo
     return "".join(parts)
 
 
-def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
+def workbench_home_view(
+    *,
+    wizard_ccw_enabled: bool = True,
+    synthetic_instance_only: bool = False,
+    startup_purge_disabled: bool = True,
+) -> str:
     """Render the single-focus 5-step visual Target Trial Emulation wizard."""
     llm_info = get_llm_status()
     samples_list = list(SAMPLE_COHORT_SPECS.values())
@@ -444,6 +449,8 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
             "samples": samples_list,
             "ideas": ideas_list,
             "wizard_ccw_enabled": bool(wizard_ccw_enabled),
+            "synthetic_instance_only": bool(synthetic_instance_only),
+            "startup_purge_disabled": bool(startup_purge_disabled),
         },
         ensure_ascii=False,
     )
@@ -589,6 +596,17 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
 """
 
     llm_badge_cls = "pill-ai" if llm_info["enabled"] else "pill-local"
+    synth_lock_banner = (
+        '<div class="notice" id="synth-hardlock-banner" data-synthetic-instance-only="true" '
+        'style="background:#ecfdf5;border-left:5px solid #0f766e;color:#115e59">'
+        "<strong>🔒 纯合成隔离实例已启用（SYNTHETIC_INSTANCE_ONLY=1）：</strong>"
+        "服务端已硬锁关闭一切外部文件上传、单次上传票据与自由文本会话备注（任何尝试返回 HTTP 403 <code>SYNTHETIC_INSTANCE_ONLY</code>，零字节落盘）；"
+        "仅开放内置确定性 <code>SYN-*</code> 合成样表、无数据模拟预演（<code>simulated_cohort</code>）与合成宽限期 CCW 实验台。"
+        "</div>"
+        if synthetic_instance_only
+        else ""
+    )
+    upload_disabled_attr = " disabled aria-disabled=\"true\"" if synthetic_instance_only else ""
     return f"""
 <style>
 .wb-topbar{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;background:#f1f6f4;border:1px solid var(--line);border-radius:6px;margin:12px 0 20px}}
@@ -701,6 +719,7 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
 <div id="wizard-summary-chips" class="chip-strip" data-summary-chips="1"></div>
 
 <div id="wb-alert" class="error hidden" role="alert"></div>
+{synth_lock_banner}
 
 <!-- ==================== STEP 1 ==================== -->
 <section id="panel-step-1" data-wizard-step="1" class="wizard-panel is-active">
@@ -724,7 +743,7 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
       <div id="dropzone" class="dropzone">
         <p style="margin:0 auto 10px;font-weight:700">拖拽 <code>.csv</code> / <code>.tsv</code> 队列文件至此处，或点击选择本地文件</p>
         <p style="margin:0 auto 12px;font-size:.85rem;color:var(--muted)">支持 UTF-8 / UTF-8-BOM / GB18030 编码，自动识别逗号或制表符分隔（上限 50,000 行 / 25 MB；无需任何 SYN- 前缀）</p>
-        <input type="file" id="cohort-file-input" accept=".csv,.tsv,.txt,.xlsx" style="max-width:340px">
+        <input type="file" id="cohort-file-input" accept=".csv,.tsv,.txt,.xlsx" style="max-width:340px"{upload_disabled_attr}>
       </div>
 
       <div class="preset-chips">
@@ -736,7 +755,7 @@ def workbench_home_view(*, wizard_ccw_enabled: bool = True) -> str:
 
       <label class="control" style="margin-top:14px">
         <span>可选临床背景补充说明（当表头为缩写或匿名编码如 x1, x2 时辅助精准检索目标 RCT）</span>
-        <input type="text" id="user-domain-note" placeholder="例如：2型糖尿病合并心衰高危门诊队列，比较达格列净与西格列汀..." maxlength="260">
+        <input type="text" id="user-domain-note" placeholder="例如：2型糖尿病合并心衰高危门诊队列，比较达格列净与西格列汀..." maxlength="260"{upload_disabled_attr}>
       </label>
     </fieldset>
 
@@ -1371,7 +1390,7 @@ async function wipeCurrentSession() {{
 
 async function loadSampleCohort(sampleId) {{
   showError('');
-  const note = document.getElementById('user-domain-note').value;
+  const note = BOOT.synthetic_instance_only ? '' : document.getElementById('user-domain-note').value;
   const resp = await fetch('/api/sessions/upload', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},

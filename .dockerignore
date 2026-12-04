@@ -8,4 +8,6 @@
 !examples/tte_grace_period_ccw_v1.json
 !schemas/
 !schemas/**
+!scripts/
+!scripts/preflight_synthetic_isolated_preview.py
 !requirements-preview.txt

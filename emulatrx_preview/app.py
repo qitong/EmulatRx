@@ -38,6 +38,12 @@ from emulatrx_tte.benchmarking import benchmarking_disabled_payload, interpretiv
 from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from .dualmode_views import render_dualmode_run_view, workbench_home_view
+from .isolation_guard import (
+    is_startup_purge_disabled,
+    is_synthetic_instance_only,
+    validate_synthetic_instance_env,
+    verify_synthetic_run_dir,
+)
 from .mcp_tools import benchmark_from_payload, detect_missing_clinical_semantics_from_profile, register_tools
 from .tte_runner import TTERunner
 from .user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, USER_NAMESPACE_RE, presented_user_namespace
@@ -73,7 +79,9 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError) -> JSONResponse:
-    if exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+        status_http = 403
+    elif exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
         status_http = 422
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
@@ -83,8 +91,10 @@ def _contract_error_json(exc: ContractError) -> JSONResponse:
         status_http = 404
     else:
         status_http = 400
+    msg = str(exc)
+    err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
     return JSONResponse(
-        {"error": f"{exc.code}: {exc}", "code": exc.code, "error_code": exc.code},
+        {"error": err_text, "code": exc.code, "error_code": exc.code},
         status_code=status_http,
         headers={"Cache-Control": "no-store"},
     )
@@ -98,6 +108,7 @@ DEFAULT_PROTOCOL = json.loads(
     (Path(__file__).resolve().parents[1] / "examples" / "tte_preview_v1.json").read_text(encoding="utf-8")
 )
 DEPENDENCY_COMMIT = os.environ.get("EMULATRX_TTE_DEPENDENCY_COMMIT", "development checkout")
+validate_synthetic_instance_env()
 runner = TTERunner(os.environ.get("EMULATRX_RUNS_DIR", "/tmp/emulatrx-tte-preview-runs"))
 
 
@@ -179,6 +190,9 @@ allowed_hosts = [
 ]
 if not allowed_hosts:
     raise RuntimeError("EMULATRX_ALLOWED_HOSTS must not be empty")
+validate_synthetic_instance_env(allowed_hosts=allowed_hosts)
+ALLOWED_HOSTS = tuple(allowed_hosts)
+_ALLOWED_HOSTS_LOWER = frozenset(item.lower() for item in ALLOWED_HOSTS)
 
 mcp = FastMCP(
     "EmulatRx Dual-Mode TTE Workbench",
@@ -297,6 +311,8 @@ async def api_workbench_bootstrap(request):
             "samples": list(SAMPLE_COHORT_SPECS.values()),
             "ideas": list(CLINICAL_IDEA_PRESETS),
             "wizard_ccw_enabled": is_wizard_ccw_enabled(),
+            "synthetic_instance_only": is_synthetic_instance_only(),
+            "startup_purge_disabled": is_startup_purge_disabled(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -305,7 +321,10 @@ async def api_workbench_bootstrap(request):
 async def api_download_sample(request):
     sample_id = request.path_params["sample_id"]
     try:
-        filename, raw = generate_sample_cohort_csv_bytes(sample_id)
+        filename, raw = generate_sample_cohort_csv_bytes(
+            sample_id,
+            force_syn_ids=True if is_synthetic_instance_only() else None,
+        )
     except ValueError:
         return JSONResponse({"error": "未知的样表编号"}, status_code=404)
     return Response(
@@ -321,6 +340,11 @@ async def api_download_sample(request):
 async def api_upload_with_ticket(request):
     """Single-use ticket stream. Authentication is the unguessable ticket, not Web Basic."""
     try:
+        if is_synthetic_instance_only():
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例已硬锁关闭外部文件与上传票据入口；请仅使用内置 SYN-* 合成样表或无数据模拟预演。",
+            )
         content_length = request.headers.get("content-length")
         if content_length is not None and int(content_length) > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
             raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
@@ -366,6 +390,16 @@ async def api_upload_with_ticket(request):
 async def api_upload_or_load_session(request):
     try:
         _check_same_origin(request)
+        synth_only = is_synthetic_instance_only()
+        ctype = request.headers.get("content-type", "").lower()
+        media_type = ctype.split(";", 1)[0].strip()
+
+        if synth_only and media_type != "application/json":
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例已硬锁关闭外部文件上传入口；请仅通过内置 SYN-* 合成样表或无数据模拟预演开展实验。",
+            )
+
         cl_header = request.headers.get("content-length")
         if cl_header is not None:
             try:
@@ -375,21 +409,30 @@ async def api_upload_or_load_session(request):
             if cl_int > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
                 raise _UploadTooLargeError("上传请求超过 25 MB 上限（Content-Length 超限），已拒绝接收。")
 
-        ctype = request.headers.get("content-type", "").lower()
         if ctype.startswith("application/json"):
             from emulatrx_tte.sample_cohorts import SAMPLE_ID_ALIASES
 
-            payload = await _read_json_body(request)
+            payload = await _read_json_body(request, max_bytes=16 * 1024 if synth_only else 256 * 1024)
+            if synth_only:
+                extra_keys = sorted(set(payload.keys()) - {"sample_id", "session_id", "user_note"})
+                if extra_keys or str(payload.get("user_note") or "").strip():
+                    raise ContractError(
+                        "SYNTHETIC_INSTANCE_ONLY",
+                        "纯合成隔离实例仅接受内置样表编号 sample_id（可选 session_id），禁止提交自由文本备注或额外字段。",
+                    )
             raw_sample_id = str(payload.get("sample_id", "")).strip()
             sample_id = SAMPLE_ID_ALIASES.get(raw_sample_id, raw_sample_id)
             if sample_id not in SAMPLE_COHORT_SPECS:
                 raise ContractError("INVALID_SAMPLE_ID", f"未知的内置样表编号：{raw_sample_id}")
-            filename, raw = generate_sample_cohort_csv_bytes(sample_id)
+            filename, raw = generate_sample_cohort_csv_bytes(
+                sample_id,
+                force_syn_ids=True if synth_only else None,
+            )
             saved = runner.save_session_cohort(
                 raw,
                 filename,
                 session_id=payload.get("session_id"),
-                user_note=str(payload.get("user_note", "")),
+                user_note="" if synth_only else str(payload.get("user_note", "")),
                 sample_id=sample_id,
             )
         elif ctype.startswith("multipart/form-data"):
@@ -451,30 +494,30 @@ async def api_upload_or_load_session(request):
             headers={"Cache-Control": "no-store"},
         )
     except ContractError as exc:
-        status_http = 413 if exc.code == "COHORT_FILE_TOO_LARGE" else 400
-        return JSONResponse(
-            {"error": f"{exc.code}: {exc}", "code": exc.code},
-            status_code=status_http,
-            headers={"Cache-Control": "no-store"},
-        )
+        return _contract_error_json(exc)
 
 
 async def api_update_session_note(request):
     try:
+        if is_synthetic_instance_only():
+            _check_same_origin(request)
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例禁止写入自由文本会话备注。",
+            )
         payload = await _read_json_body(request, max_bytes=16 * 1024)
         res = runner.update_session_note(request.path_params["session_id"], str(payload.get("user_note", "")))
         res["interpretation"] = _public_interpretation(res["interpretation"])
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        return JSONResponse({"error": f"{exc.code}: {exc}", "code": exc.code}, status_code=400)
+        return _contract_error_json(exc)
 
 
 async def api_get_session(request):
     try:
         sess = runner.get_session(request.path_params["session_id"])
     except ContractError as exc:
-        status_http = 404 if exc.code == "SESSION_NOT_FOUND" else 400
-        return JSONResponse({"error": f"{exc.code}: {exc}", "code": exc.code}, status_code=status_http, headers={"Cache-Control": "no-store"})
+        return _contract_error_json(exc)
     return JSONResponse(
         {
             "session_id": sess["session_id"],
@@ -492,9 +535,14 @@ async def api_delete_session(request):
         res = runner.delete_session(request.path_params["session_id"])
         return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        status_http = 404 if exc.code == "SESSION_NOT_FOUND" else 400
+        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+            status_http = 403
+        elif exc.code == "SESSION_NOT_FOUND":
+            status_http = 404
+        else:
+            status_http = 400
         return JSONResponse(
-            {"error": f"{exc.code}: {exc}", "code": exc.code, "session_deleted": False},
+            {"error": f"{exc.code}: {exc}", "code": exc.code, "error_code": exc.code, "session_deleted": False},
             status_code=status_http,
             headers={"Cache-Control": "no-store"},
         )
@@ -515,7 +563,7 @@ async def api_parse_idea(request):
         )
         return JSONResponse({"pico": pico, "llm_status": get_llm_status()}, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        return JSONResponse({"error": f"{exc.code}: {exc}", "code": exc.code}, status_code=400)
+        return _contract_error_json(exc)
 
 
 async def api_search_rcts(request):
@@ -552,7 +600,9 @@ async def api_search_rcts(request):
                     merged_ctx = dict(sess_for_search["interpretation"])
                     merged_ctx.update({k: v for k, v in ctx_summary.items() if v not in (None, "")})
                     ctx_summary = merged_ctx
-            except ContractError:
+            except ContractError as exc:
+                if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+                    raise
                 sess_for_search = None
         if session_id or project_mode == SOURCE_MODE_USER_COHORT:
             raw_probe = " ".join(
@@ -836,7 +886,11 @@ def _render_dualmode_or_ccw(result: dict, *, standalone_report: bool = False) ->
 async def api_get_dual_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
-    except (ContractError, OSError, ValueError):
+    except ContractError as exc:
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+            return _contract_error_json(exc)
+        return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
+    except (OSError, ValueError):
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
     out = dict(result)
     if result.get("state") not in ("queued", "running") and result.get("kind") != "synthetic_tte":
@@ -859,7 +913,13 @@ async def api_get_dual_run(request):
 
 
 async def home(request):
-    return page(workbench_home_view(wizard_ccw_enabled=is_wizard_ccw_enabled()))
+    return page(
+        workbench_home_view(
+            wizard_ccw_enabled=is_wizard_ccw_enabled(),
+            synthetic_instance_only=is_synthetic_instance_only(),
+            startup_purge_disabled=is_startup_purge_disabled(),
+        )
+    )
 
 
 _SUBJECT_ERROR_STATUS = {
@@ -868,6 +928,7 @@ _SUBJECT_ERROR_STATUS = {
     "SUBJECT_TRAJECTORY_NOT_FOUND": 404,
     "PROTOCOL_SHA256_MISMATCH": 422,
     "SYNTHETIC_ONLY_VIOLATION": 422,
+    "SYNTHETIC_INSTANCE_ONLY": 403,
     "PATH_TRAVERSAL_BLOCKED": 422,
     "CCW_TRAJECTORY_SOURCE_MISSING": 404,
     "CCW_TRAJECTORY_DRIFT": 422,
@@ -895,6 +956,8 @@ def _ccw_run_dir_for_subject_view(run_id: str) -> Path:
         run_dir = runner._path(run_id)  # noqa: SLF001 - namespace-scoped containment
     except ContractError:
         raise
+    if is_synthetic_instance_only():
+        verify_synthetic_run_dir(run_dir)
     status_path = run_dir / "status.json"
     if status_path.is_symlink() or not status_path.is_file():
         raise ContractError("RUN_NOT_FOUND", "运行不存在或已清除。")
@@ -984,11 +1047,17 @@ async def api_v1_tte_benchmark(request):
         report = benchmark_from_payload(payload, runner)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        status_code = 404 if exc.code in {"RUN_NOT_FOUND", "INVALID_RUN_ID"} else 400
+        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+            status_code = 403
+        elif exc.code in {"RUN_NOT_FOUND", "INVALID_RUN_ID"}:
+            status_code = 404
+        else:
+            status_code = 400
         return JSONResponse(
             {
                 "error": f"{exc.code}: {exc}",
                 "code": exc.code,
+                "error_code": exc.code,
                 "interpretive_guardrail": interpretive_guardrail(),
             },
             status_code=status_code,
@@ -1036,7 +1105,11 @@ async def create_run(request):
 async def show_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
-    except (ContractError, OSError, ValueError):
+    except ContractError as exc:
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+            return _contract_error_json(exc)
+        return page("运行不存在或已过期。", status=404)
+    except (OSError, ValueError):
         return page("运行不存在或已过期。", status=404)
     is_running = result["state"] in ("queued", "running")
     if result.get("kind", "synthetic_tte") != "synthetic_tte":
@@ -1046,15 +1119,21 @@ async def show_run(request):
 
 async def show_cohort(request):
     try:
-        result = runner.get(request.path_params["run_id"])
+        run_id = request.path_params["run_id"]
+        result = runner.get(run_id)
         if result["state"] not in ("completed", "blocked"):
             return page("队列尚未生成。", status=409)
+        runner.artifact_path(run_id, "cohort/cohort.csv")
         raw_page = request.query_params.get("page", "1")
         if not raw_page.isascii() or not raw_page.isdecimal():
             raise ValueError("invalid page")
         page_number = int(raw_page)
         return page(cohort_view(result, runner.root, page_number))
-    except (ContractError, OSError, ValueError):
+    except ContractError as exc:
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+            return _contract_error_json(exc)
+        return page("队列页不存在。", status=404)
+    except (OSError, ValueError):
         return page("队列页不存在。", status=404)
 
 
@@ -1083,20 +1162,35 @@ async def show_report(request):
         if request.query_params.get("download") == "1":
             response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
         return response
-    except (ContractError, OSError, ValueError):
+    except ContractError as exc:
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+            return _contract_error_json(exc)
+        return page("报告不存在或已过期。", status=404)
+    except (OSError, ValueError):
         return page("报告不存在或已过期。", status=404)
 
 
 async def download_artifact(request):
     try:
         path = runner.artifact_path(request.path_params["run_id"], request.path_params["name"])
-    except (ContractError, OSError, ValueError):
+    except ContractError as exc:
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+            return _contract_error_json(exc)
+        return page("产物不存在或不可访问。", status=404)
+    except (OSError, ValueError):
         return page("产物不存在或不可访问。", status=404)
     return FileResponse(path, filename=path.name, headers={"Cache-Control": "no-store"})
 
 
 async def health(request):
-    return JSONResponse({"status": "ok", "service": "emulatrx-dualmode-tte-workbench"})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "emulatrx-dualmode-tte-workbench",
+            "synthetic_instance_only": is_synthetic_instance_only(),
+            "startup_purge_disabled": is_startup_purge_disabled(),
+        }
+    )
 
 
 mcp_app = mcp.streamable_http_app()
@@ -1246,15 +1340,57 @@ def _unauthorized(challenge: bytes) -> JSONResponse:
     )
 
 
+def _invalid_host_response(detail: str, *, status_code: int = 403) -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": f"INVALID_HOST_HEADER: {detail}",
+            "code": "INVALID_HOST_HEADER",
+            "error_code": "INVALID_HOST_HEADER",
+        },
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class AuthenticationGate:
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path") or ""
-        if scope["type"] != "http" or path == "/healthz" or _UPLOAD_TICKET_PATH.fullmatch(path):
+        if scope["type"] != "http" or path == "/healthz":
+            return await self.app(scope, receive, send)
+        synth_only = is_synthetic_instance_only()
+        if not synth_only and _UPLOAD_TICKET_PATH.fullmatch(path):
             return await self.app(scope, receive, send)
         raw_headers = list(scope.get("headers") or [])
+        if synth_only:
+            host_values = [value for key, value in raw_headers if key.lower() == b"host"]
+            if len(host_values) != 1:
+                return await _invalid_host_response("missing or duplicate Host header", status_code=400)(
+                    scope, receive, send
+                )
+            try:
+                host_str = host_values[0].decode("latin-1").strip().lower()
+            except UnicodeError:
+                return await _invalid_host_response("malformed Host header", status_code=400)(
+                    scope, receive, send
+                )
+            env_allowed = {
+                item.strip().lower()
+                for item in os.environ.get("EMULATRX_ALLOWED_HOSTS", "").split(",")
+                if item.strip()
+            } or _ALLOWED_HOSTS_LOWER
+            if (
+                not host_str
+                or "tte.medinc.cn" in host_str
+                or host_str.endswith((":8600", ":8602"))
+                or host_str not in env_allowed
+            ):
+                return await _invalid_host_response(
+                    f"host {host_str!r} is not permitted on this synthetic-only instance",
+                    status_code=403,
+                )(scope, receive, send)
         authorization = b""
         for key, value in raw_headers:
             if key.lower() == b"authorization":

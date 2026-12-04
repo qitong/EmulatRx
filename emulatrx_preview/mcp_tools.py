@@ -45,7 +45,9 @@ from emulatrx_tte.rct_matcher import (
     extract_condition_domains,
     normalize_intervention_spec,
 )
+from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES, builtin_syn_sample_digests
 from emulatrx_tte.synthetic import generate_synthetic_cohort
+from .isolation_guard import is_synthetic_instance_only, verify_synthetic_run_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_TEXT_LIMIT = 512 * 1024
@@ -172,6 +174,39 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         session_id: str = "",
         issue_upload_ticket: bool = False,
     ) -> dict:
+        if is_synthetic_instance_only():
+            if (
+                issue_upload_ticket
+                or file_path.strip()
+                or csv_text.strip()
+                or csv_base64.strip()
+                or user_note.strip()
+            ):
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例已硬锁关闭外部文件路径、CSV 文本/Base64、单次上传票据与自由文本备注入口；请仅使用内置 SYN-* 样表或已验证合成会话。",
+                )
+            if session_id.strip() and not sample_id.strip():
+                saved = runner.get_session(session_id.strip())
+                return _session_view(saved)
+            if sample_id.strip():
+                raw_sid = sample_id.strip()
+                canon_sid = SAMPLE_ID_ALIASES.get(raw_sid, raw_sid)
+                if canon_sid not in SAMPLE_COHORT_SPECS:
+                    raise ContractError("INVALID_SAMPLE_ID", f"Unknown sample_id: {raw_sid}")
+                fname, raw = generate_sample_cohort_csv_bytes(canon_sid, force_syn_ids=True)
+                saved = runner.save_session_cohort(
+                    raw,
+                    fname,
+                    session_id=session_id.strip() or None,
+                    user_note="",
+                    sample_id=canon_sid,
+                )
+                return _session_view(saved)
+            raise ContractError(
+                "SYNTHETIC_INSTANCE_ONLY",
+                "纯合成隔离实例要求提供内置样表 sample_id 或已核验 SYN-* 会话编号 session_id。",
+            )
         if issue_upload_ticket:
             if transport == "stdio":
                 raise ContractError("UPLOAD_TICKET_HTTP_ONLY", "issue_upload_ticket is only available on the HTTP MCP server")
@@ -604,7 +639,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 intervention = intr_in or str(meta.get("override_intervention") or interp.get("intervention_query_en", ""))
                 comparator = comp_in or str(meta.get("override_comparator") or interp.get("comparator_query_en", ""))
                 outcome = out_in or str(meta.get("override_outcome") or interp.get("outcome_query_en", ""))
-            except ContractError:
+            except ContractError as exc:
+                if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+                    raise
                 pass
         forbidden_list = list(runner.get_session_forbidden_values(sid)) if sid else []
         if sid:
@@ -851,6 +888,13 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 assert_no_row_level_data(arg_val, context=arg_name)
 
         rid = run_id.strip()
+        if is_synthetic_instance_only() and ingest_manifest is not None and not rid:
+            allowed_shas = {sha for _f, sha in builtin_syn_sample_digests().values()}
+            if not isinstance(ingest_manifest, dict) or str(ingest_manifest.get("input_sha256") or "") not in allowed_shas:
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    "纯合成隔离实例拒绝渲染未经内置 SYN-* 样表校验的外部 ingest_manifest。",
+                )
         if rid:
             run_view = runner.get(rid)
             run_dir = runner._path(rid)
@@ -863,13 +907,17 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             proto_dict = run_view.get("normalized_protocol")
             if not isinstance(proto_dict, dict):
                 for p_cand in proto_candidates:
-                    if p_cand.is_file() and not p_cand.is_symlink():
-                        proto_dict = json.loads(p_cand.read_text(encoding="utf-8"))
-                        break
+                    if os.path.lexists(p_cand):
+                        runner._assert_run_artifact_contained(run_dir, p_cand)
+                        if p_cand.is_file():
+                            proto_dict = json.loads(p_cand.read_text(encoding="utf-8"))
+                            break
             if not isinstance(proto_dict, dict):
                 raise ContractError("PROTOCOL_NOT_READY", "Run has not materialized normalized_protocol.json yet")
 
             ing_path = run_dir / "bundle" / "ingest_manifest.json"
+            if os.path.lexists(ing_path):
+                runner._assert_run_artifact_contained(run_dir, ing_path)
             eff_ingest = (
                 json.loads(ing_path.read_text(encoding="utf-8"))
                 if ing_path.is_file() and not ing_path.is_symlink()
@@ -877,6 +925,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             )
             status_disk = runner._status(run_dir)
             rct_path = run_dir / "target_rct.json"
+            if os.path.lexists(rct_path):
+                runner._assert_run_artifact_contained(run_dir, rct_path)
             eff_rct = (
                 json.loads(rct_path.read_text(encoding="utf-8"))
                 if rct_path.is_file() and not rct_path.is_symlink()
@@ -891,14 +941,18 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             )
             md_disk = run_dir / "protocol_document.md"
             html_disk = run_dir / "protocol_document.html"
-            if md_disk.is_file() and not md_disk.is_symlink():
-                md_raw = md_disk.read_bytes()
-                bundle["markdown"] = md_raw.decode("utf-8")
-                bundle["markdown_sha256"] = hashlib.sha256(md_raw).hexdigest()
-            if html_disk.is_file() and not html_disk.is_symlink():
-                html_raw = html_disk.read_bytes()
-                bundle["html"] = html_raw.decode("utf-8")
-                bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
+            if os.path.lexists(md_disk):
+                runner._assert_run_artifact_contained(run_dir, md_disk)
+                if md_disk.is_file():
+                    md_raw = md_disk.read_bytes()
+                    bundle["markdown"] = md_raw.decode("utf-8")
+                    bundle["markdown_sha256"] = hashlib.sha256(md_raw).hexdigest()
+            if os.path.lexists(html_disk):
+                runner._assert_run_artifact_contained(run_dir, html_disk)
+                if html_disk.is_file():
+                    html_raw = html_disk.read_bytes()
+                    bundle["html"] = html_raw.decode("utf-8")
+                    bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
         elif protocol is not None:
             schema, _design_norm, _src_norm, norm_proto = _normalize_any_protocol(protocol)
             proto_rct = (
@@ -1161,7 +1215,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                     cases=int(cfg.get("cases", 400)),
                     out_dir=work / "synth",
                     dgp_params_path=(work / "dgp.json") if dgp is not None else None,
-                    id_prefix="SIM" if project_mode == SOURCE_MODE_SIMULATED_COHORT or normalized.get("project_mode") == SOURCE_MODE_SIMULATED_COHORT else "SYN",
+                    id_prefix="SYN" if is_synthetic_instance_only() else ("SIM" if project_mode == SOURCE_MODE_SIMULATED_COHORT or normalized.get("project_mode") == SOURCE_MODE_SIMULATED_COHORT else "SYN"),
                 )
                 cohort_path = work / "synth" / "cohort.csv"
             summary, code = diagnose_cohort(
@@ -1418,7 +1472,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     def _estimates_path(run_id: str) -> tuple[Path, str]:
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
         if kind == "grace_period_ccw":
             return root / "ccw_estimates.json", "grace_period_ccw"
@@ -1429,7 +1483,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.tool(description="Return the clinician-facing 3-tier summary. Blocked runs omit point estimates.")
     def get_tte_result_summary(run_id: str) -> dict:
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
         project_mode = status.get("project_mode") or SOURCE_MODE_SYNTHETIC_ONLY
         run_type = "grace_period_ccw" if kind == "grace_period_ccw" else "static_or_landmark"
@@ -1487,7 +1541,17 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "cif_curves.csv": "curves/ccw_cif_curves.csv",
         }
         root = runner._path(run_id)
-        status = runner._status(root)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if (
+            not isinstance(artifact_name, str)
+            or not artifact_name
+            or artifact_name.startswith("/")
+            or any(p in ("", ".", "..") for p in Path(artifact_name).parts)
+        ):
+            raise ContractError(err_code, "invalid artifact path")
+        if status.get("state") not in ("completed", "blocked"):
+            raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
         name = artifact_name
         if status.get("kind") == "grace_period_ccw" and name in aliases and not (root / name).is_file():
             name = aliases[name]
@@ -1504,16 +1568,29 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             bundle = root / "bundle"
             estimates = root / "estimates"
             for folder in (root, bundle, estimates):
+                if os.path.lexists(folder):
+                    if folder != root:
+                        runner._assert_run_artifact_contained(root, folder)
                 candidate = folder / name
-                if candidate.is_file() and not candidate.is_symlink():
-                    return candidate
-            if name == "report.html" and (root / "dualmode_report.html").is_file() and not (root / "dualmode_report.html").is_symlink():
-                return root / "dualmode_report.html"
+                if os.path.lexists(candidate):
+                    resolved_cand = runner._assert_run_artifact_contained(root, candidate)
+                    if resolved_cand.is_file():
+                        return resolved_cand
+            if name == "report.html" and os.path.lexists(root / "dualmode_report.html"):
+                resolved_dm = runner._assert_run_artifact_contained(root, root / "dualmode_report.html")
+                if resolved_dm.is_file():
+                    return resolved_dm
             if name == "cif_curves.csv":
-                curves = sorted((bundle / "curves").glob("*.csv")) if (bundle / "curves").is_dir() else sorted((estimates / "curves").glob("*.csv"))
+                curves: list[Path] = []
+                for cdir in (bundle / "curves", estimates / "curves"):
+                    if os.path.lexists(cdir):
+                        runner._assert_run_artifact_contained(root, cdir)
+                        if cdir.is_dir():
+                            curves = sorted(cdir.glob("*.csv"))
+                            break
                 if not curves:
                     raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: cif curves are unavailable")
-                return curves[0]
+                return runner._assert_run_artifact_contained(root, curves[0])
         return runner.artifact_path(run_id, name)
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
@@ -1567,6 +1644,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         return (
             "EmulatRx gate and error codes\n"
             "HTTP 401: Web Basic and MCP Bearer are different credentials.\n"
+            "HTTP 403 SYNTHETIC_INSTANCE_ONLY: isolated pure-synthetic instance (EMULATRX_SYNTHETIC_INSTANCE_ONLY=1) rejects external cohort uploads, upload tickets, file_path/csv_text/csv_base64 ingest, free-text session notes, and non-SYN-* sessions/runs fail-closed with zero bytes written to disk.\n"
             "HTTP 403 USER_NAMESPACE_MISMATCH: personal Bearer token and X-EmulatRx-User do not match.\n"
             "HTTP 413 COHORT_FILE_TOO_LARGE: cohort upload exceeds 25 MB.\n"
             "HTTP 422 ARM_MISMATCH_CONFIRMATION_REQUIRED: arm mismatch needs confirm_arm_mismatch.\n"
@@ -1619,11 +1697,16 @@ def load_run_weights(runner, run_id: str):
     import pandas as pd
 
     path = runner._path(run_id)
+    if is_synthetic_instance_only():
+        verify_synthetic_run_dir(path)
     for relative in ("diagnostics/weighted_cohort.csv", "bundle/weighted_cohort.csv"):
         candidate = path / relative
-        if not candidate.is_file():
+        if not os.path.lexists(candidate):
             continue
-        frame = pd.read_csv(candidate)
+        resolved = runner._assert_run_artifact_contained(path, candidate)
+        if not resolved.is_file():
+            continue
+        frame = pd.read_csv(resolved)
         for column in ("analysis_weight", "normalized_weight", "raw_weight"):
             if column in frame.columns:
                 return frame, frame[column].to_numpy(dtype=float)
