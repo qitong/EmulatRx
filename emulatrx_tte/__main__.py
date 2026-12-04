@@ -1,4 +1,4 @@
-"""Command-line entry point for emulatrx_tte (validate-protocol, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
+"""Command-line entry point for emulatrx_tte (validate-protocol, render-protocol, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from .pipeline import (
     run_user_cohort_pipeline,
 )
 from .protocol import validate_protocol_command
+from .protocol_doc import attach_protocol_documents_to_bundle_dir, render_protocol_command
 from .synthetic import generate_synthetic_cohort
 from .weighting import ALLOWED_WEIGHT_METHODS
 
@@ -43,6 +44,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     vp.add_argument("--protocol", type=Path, required=True)
     vp.add_argument("--out", type=Path, required=True)
+
+    rp = subparsers.add_parser(
+        "render-protocol",
+        help="Deterministically render a Chinese clinical TTE study design protocol (Markdown + offline HTML)",
+    )
+    rp.add_argument("--protocol", type=Path, required=True)
+    rp.add_argument("--ingest-manifest", type=Path, default=None)
+    rp.add_argument("--target-rct", type=Path, default=None)
+    rp.add_argument("--out", type=Path, required=True)
 
     sy = subparsers.add_parser(
         "synth",
@@ -232,6 +242,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate-protocol":
             result = validate_protocol_command(args.protocol, args.out)
             exit_code = 0
+        elif args.command == "render-protocol":
+            result = render_protocol_command(
+                args.protocol,
+                args.out,
+                ingest_manifest_path=args.ingest_manifest,
+                target_rct_path=args.target_rct,
+            )
+            exit_code = 0
         elif args.command == "synth":
             result = generate_synthetic_cohort(
                 args.protocol,
@@ -375,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
                 ci_level=args.ci_level,
                 out_dir=args.out,
             )
+            if exit_code in (0, 3):
+                attach_protocol_documents_to_bundle_dir(args.out)
         else:
             result, exit_code = run_synthetic_pipeline(
                 args.protocol,

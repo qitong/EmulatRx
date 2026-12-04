@@ -4,18 +4,18 @@
 
 ## 1. 现行基线与精确源码锚点
 
-以下是本 PR 修复版 `emulatrx_preview/tte_runner.py` 的行号；提交前必须再次核对。引用的留存源码在本 PR 字节级不变。
+以下是合并 `origin/main@8e3f7470c1759f90afc3219d0581dae2660a63ba` 后 `emulatrx_preview/tte_runner.py` 的精确行号；本次 merge commit 提交前已逐项核对。引用的留存源码在本 PR 字节级不变。
 
 | 现行事实 | 精确源码锚点 | 风险 |
 | --- | --- | --- |
-| `RETENTION_SECONDS = 24 * 60 * 60`、`MAX_RUNS_PER_USER = 100`、`MAX_SESSIONS_PER_USER = 60` | `tte_runner.py:109-111` | 当前是 24h/100/60，不是 4h。 |
-| `cleanup()` 遍历 default 和命名租户，调用 `_cleanup_namespace()` | `tte_runner.py:401-414` | 有租户路径隔离基础，但新规则仍须证明零跨租户波及。 |
-| 六处清理触发点：启动 `__init__`；五处写路径 `save_session_cohort`、`adopt_ccw_directory`、`start`、`start_simulated_cohort`、`start_user_cohort` | `tte_runner.py:281,501,662,895,1290,1392` | 无独立定时调度；写入可能即刻触发配额淘汰。 |
-| `_path`、`_session_path` 与清理均以目录 `st_mtime` 判龄 | `tte_runner.py:380,390,429,459` | 文件系统修改时间并非确定性业务终态时间。 |
-| `[:-MAX_RUNS_PER_USER]` / `[:-MAX_SESSIONS_PER_USER]` 按 `st_mtime` 静默截断 | `tte_runner.py:448,463` | 不检查 `queued/running`、`pending_ack`，也不保护仍被 run 引用的 session。 |
-| 五处留存删除用 `shutil.rmtree(..., ignore_errors=True)` | `tte_runner.py:433,442,449,460,464` | 删除或权限错误可被吞掉，无零 PII 审计。`tte_runner.py:718` 另有临时 staging 失败清理，不属于这五处留存删除。 |
+| `RETENTION_SECONDS = 24 * 60 * 60`、`MAX_RUNS_PER_USER = 100`、`MAX_SESSIONS_PER_USER = 60` | `tte_runner.py:111-113` | 当前是 24h/100/60，不是 4h。 |
+| `cleanup()` 遍历 default 和命名租户，调用 `_cleanup_namespace()` | `tte_runner.py:403-416` | 有租户路径隔离基础，但新规则仍须证明零跨租户波及。 |
+| 六处清理触发点：启动 `__init__`；五处写路径 `save_session_cohort`、`adopt_ccw_directory`、`start`、`start_simulated_cohort`、`start_user_cohort` | `tte_runner.py:283,503,664,916,1311,1415` | 无独立定时调度；写入可能即刻触发配额淘汰。 |
+| `_path`、`_session_path` 与清理均以目录 `st_mtime` 判龄 | `tte_runner.py:382,392,431,461` | 文件系统修改时间并非确定性业务终态时间。 |
+| `[:-MAX_RUNS_PER_USER]` / `[:-MAX_SESSIONS_PER_USER]` 按 `st_mtime` 静默截断 | `tte_runner.py:450,465` | 不检查 `queued/running`、`pending_ack`，也不保护仍被 run 引用的 session。 |
+| 五处留存删除用 `shutil.rmtree(..., ignore_errors=True)` | `tte_runner.py:435,444,451,462,466` | 删除或权限错误可被吞掉，无零 PII 审计。`tte_runner.py:739` 另有临时 staging 失败清理，不属于这五处留存删除。 |
 
-**N6 时间戳副作用。** 范围 A 将聚合结果写入 `benchmark_result.json`（`tte_runner.py:1867-1880`），将 ACK 写入 `handback_ack.json`（`tte_runner.py:1975-1989`）；私有原子写入在 `tte_runner.py:158-165` 使用 `os.replace`。在 Unix 上，目录项创建/替换刷新 run 目录 `st_mtime`，使现有 24h 窗口滑动。未来 4h run 留存起算必须基于 `status.json` 的**确定性完成/终态时间戳**（现有 `finished_utc` 或获批的新终态字段），不得继续以目录 `st_mtime` 为时钟；缺失、无效或倒退的终态时间必须失败关闭并进入显式迁移/修复队列，不能猜测。
+**N6 时间戳副作用。** 范围 A 将聚合结果写入 `benchmark_result.json`（`tte_runner.py:2088-2101`），将 ACK 写入 `handback_ack.json`（`tte_runner.py:2196-2210`）；私有原子写入在 `tte_runner.py:160-170` 使用 `os.replace`。在 Unix 上，目录项创建/替换刷新 run 目录 `st_mtime`，使现有 24h 窗口滑动。未来 4h run 留存起算必须基于 `status.json` 的**确定性完成/终态时间戳**（现有 `finished_utc` 或获批的新终态字段），不得继续以目录 `st_mtime` 为时钟；缺失、无效或倒退的终态时间必须失败关闭并进入显式迁移/修复队列，不能猜测。
 
 **红灯基线。** 现有完全合成测试已复现：100/60 配额能删最老的在途 run 与被引用 session；`t0+4h+60s` 的未 ACK run 在当前 24h 策略下仍留盘。该行为并非 4h 保护已实施。
 

@@ -138,8 +138,8 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: 004508de（含 PR #18 CCW 与 PR #23 五步向导）</span>
-      <span class="badge badge-pr">本 PR: EmulatRx-E1 合成宽限期 CCW 总体实验台（Issue #27）</span>
+      <span class="badge badge-main">main 基线: 8e3f7470（含 PR #40 中文方案导出、MCP 方案接口与六步引导）</span>
+      <span class="badge badge-pr">本 Draft PR #41: MCP 完整回传范围 A；4h 留存规则仅交亲审 PRD</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
     <h1>qitong/EmulatRx · 功能、核心 API 与自动化测试矩阵概览</h1>
@@ -242,15 +242,15 @@
         </tr>
         <tr>
           <td><strong>MCP 工具（<code>POST /mcp</code>）</strong></td>
-          <td><code>parse_research_idea</code> · <code>ingest_cohort_session</code> · <code>delete_cohort_session</code> · <code>search_target_rcts</code> · <code>audit_target_rct_alignment</code> · <code>draft_tte_protocol</code> · <code>validate_tte_protocol</code> · <code>validate_ccw_protocol</code> · <code>diagnose_tte_feasibility</code> · <code>run_static_or_landmark_tte</code> · <code>run_grace_period_ccw</code> · <code>get_tte_run_status</code> · <code>get_tte_result_summary</code> · <code>export_tte_artifact</code>；别名 <code>profile_cohort_session</code> · <code>start_user_cohort_tte</code> · <code>start_simulated_rct_tte</code> · <code>start_synthetic_tte</code> · <code>get_tte_run</code> · <code>read_tte_artifact</code>；stdio <code>python -m emulatrx_tte mcp-serve</code>；资源 <code>emulatrx://schemas/tte-protocol-v1</code> · <code>emulatrx://schemas/tte-ccw-v1</code> · <code>emulatrx://samples/catalog</code> · <code>emulatrx://guide/error-and-gate-codes</code>。通过门禁的 <code>get_tte_result_summary</code> 含 <code>clinical_comparison_ladder</code>（<code>tier_1_unadjusted_crude</code> → <code>tier_2_conventional_ps</code> 的 <code>psm_1to1</code>/<code>simple_iptw</code> → <code>tier_3_target_trial_emulation</code>）与 <code>what_tte_controlled_beyond_psm</code></td>
-          <td>JSON-RPC <code>tools/list</code> 与 <code>tools/call</code> 参数（支持 <code>confirm_arm_mismatch</code> 与 <code>confirm_protocol_mismatch</code>）</td>
-          <td>结构化 JSON 结果与单块上限 <code>16 KiB</code> 的 Base64 审计产物分片读取</td>
+          <td>17 项常规工具：<code>parse_research_idea</code> · <code>ingest_cohort_session</code> · <code>delete_cohort_session</code> · <code>search_target_rcts</code> · <code>audit_target_rct_alignment</code> · <code>draft_tte_protocol</code> · <code>render_tte_protocol_document</code> · <code>validate_tte_protocol</code> · <code>validate_ccw_protocol</code> · <code>diagnose_tte_feasibility</code> · <code>run_static_or_landmark_tte</code> · <code>run_grace_period_ccw</code> · <code>get_tte_run_status</code> · <code>get_tte_artifact_manifest</code> · <code>acknowledge_tte_handback</code> · <code>get_tte_result_summary</code> · <code>export_tte_artifact</code>；受 <code>EMULATRX_ENABLE_BENCHMARKING</code> 控制执行的第 18 个工具 <code>benchmark_rct_and_negative_control</code>；别名 <code>profile_cohort_session</code> · <code>start_user_cohort_tte</code> · <code>start_simulated_rct_tte</code> · <code>start_synthetic_tte</code> · <code>get_tte_run</code> · <code>read_tte_artifact</code>；stdio <code>python -m emulatrx_tte mcp-serve</code>；6 项只读资源 <code>emulatrx://schemas/tte-protocol-v1</code> · <code>emulatrx://schemas/tte-ccw-v1</code> · <code>emulatrx://schemas/tte-benchmark-v1</code> · <code>emulatrx://samples/catalog</code> · <code>emulatrx://guide/error-and-gate-codes</code> · <code>emulatrx://guides/multiuser-upload-and-stages</code>。通过门禁的 <code>get_tte_result_summary</code> 含 <code>clinical_comparison_ladder</code> 与 <code>what_tte_controlled_beyond_psm</code></td>
+          <td>JSON-RPC <code>tools/list</code> 与 <code>tools/call</code> 参数（支持 <code>confirm_arm_mismatch</code>、<code>confirm_protocol_mismatch</code> 及 <code>EMULATRX_ENABLE_PROTOCOL_DOC</code> 回滚开关）</td>
+          <td>确定性中文方案 <code>protocol_document.md/.html</code>、结构化 JSON 结果与单块上限 <code>16 KiB</code> 的 Base64 审计产物分片读取</td>
         </tr>
         <tr>
           <td><strong>CLI 与 Python SDK</strong></td>
-          <td><code>python -m emulatrx_tte validate-protocol | synth | diagnose | estimate | run-synthetic | run-simulated | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic</code><br><code>from emulatrx_tte import audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
+          <td><code>python -m emulatrx_tte validate-protocol | render-protocol | synth | diagnose | estimate | run-synthetic | run-simulated | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic | benchmark-rct | mcp-serve</code><br><code>from emulatrx_tte import render_protocol_documents, audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
           <td>七要素协议 JSON / <code>tte-ccw-v1</code> 宽限期协议 JSON / 脱敏队列路径与映射 JSON / 显式 <code>--seed</code> / 新目录 <code>--out</code></td>
-          <td>原子目录发布规范化协议、诊断表、<code>estimates.json</code> / <code>ccw_estimates.json</code>、<code>audit_report.md</code>、<code>ccw_preview_report.html</code> 与全文件 SHA-256 <code>run_manifest.json</code></td>
+          <td>原子目录发布规范化协议、<code>protocol_document.md</code>、<code>protocol_document.html</code>、诊断表、<code>estimates.json</code> / <code>ccw_estimates.json</code>、<code>audit_report.md</code>、<code>ccw_preview_report.html</code> 与全文件 SHA-256 <code>run_manifest.json</code></td>
         </tr>
       </tbody>
     </table>
@@ -346,7 +346,7 @@
         <tr>
           <td><strong><code>service</code></strong><br><small><code>preview-service.yml</code></small></td>
           <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_preview_service.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_dualmode_workbench.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v</code></td>
-          <td><strong>公开入口黑盒契约层</strong>：本地 <code>127.0.0.1</code> 回环和合成 <code>NCT*</code> 夹具验证双入口、鉴权、上传、物理清除、16 个规范 MCP 工具，以及 <code>test_mcp_handback_scope_a.py</code> 的清单、分块续传和显式 ACK。测试项数以运行器输出为准。</td>
+          <td><strong>公开入口黑盒契约层</strong>：本地 <code>127.0.0.1</code> 回环和合成 <code>NCT*</code> 夹具验证双入口、鉴权、上传、物理清除、17 个常规 MCP 工具，以及 <code>test_mcp_handback_scope_a.py</code> 的清单、分块续传和显式 ACK。测试项数以运行器输出为准。</td>
         </tr>
         <tr>
           <td><strong><code>arm64-image</code></strong><br><small><code>preview-service.yml</code></small></td>
@@ -372,7 +372,7 @@
   <p>队列文件支持 UTF-8/GB18030 CSV、TSV 以及 <code>.xlsx</code>（<code>openpyxl==3.1.5</code>）。上传票据记录签发时的 <code>user_namespace</code>，<code>POST /api/sessions/upload-ticket/{ticket_id}</code> 本身不需要用户头。<code>stdio</code> 用 <code>python -m emulatrx_tte mcp-serve --user-namespace &lt;slug&gt;</code> 或 <code>EMULATRX_DEFAULT_USER_NAMESPACE</code>。通过门禁的运行会在运行目录写入 <code>dualmode_report.html</code>，<code>get_tte_result_summary</code> 仍返回三阶梯队与 <code>user_namespace</code>。</p>
 
 <section id="emulatrx-e1-wizard-ccw" aria-labelledby="e1-title">
-  <h2 id="e1-title">EmulatRx-E1 · 五步向导合成宽限期 CCW 总体实验台（Issue #27，本 PR 范围）</h2>
+  <h2 id="e1-title">EmulatRx-E1 · 五步向导合成宽限期 CCW 总体实验台（Issue #27，已合入 main）</h2>
   <p>基于 <code>origin/main@004508de</code>，只在 <code>simulated_cohort</code> 中提供 <code>synthetic_only</code> 入口。第 3 步配置宽限期 <code>[0,g]</code>、步长、随访、零效应/保护效应场景与固定种子；第 4 步显示双克隆删失、分臂 IPCW 权重与门禁；第 5 步在门禁通过时显示朴素 vs 双侧 CCW CIF SVG，以及粗分析 → 1:1 PSM → CCW 三阶对比。所有数据均为 <code>SYN-*</code> 纯合成教学数据，非真实患者数据、非临床疗效证据。单主体双克隆路径见下一节 <code>EmulatRx-E2</code>。</p>
   <table><thead><tr><th>入口 / 开关</th><th>输入与行为</th><th>返回 / 拦截</th></tr></thead><tbody>
     <tr><td><code>POST /api/v1/tte/ccw/run-synthetic</code></td><td>Web Basic 或命名空间绑定 Bearer；JSON 支持 <code>source_mode=synthetic_only</code>、<code>scenario=null_effect|protective_effect</code>、<code>grace_period_days</code>（默认 60）、<code>period_length_days</code>（默认 10）、<code>max_followup_days</code>（默认 180）、评估时点、<code>cases</code>（300–3000，默认 1800）、<code>bootstrap_iterations</code>（10–200，默认 40）、<code>seed</code>（默认 20261130）与诊断门禁；复用已审计 <code>run_ccw_synthetic_pipeline()</code>，不改动 CCW 数学公式。</td><td>HTTP 200：运行 ID、门禁、删失与诊断摘要；通过时另含效应估计、三阶对比、曲线和报告链接。</td></tr>
@@ -397,10 +397,20 @@
 </section>
 <section id="mcp-handback-scope-a">
   <h2>MCP 完整回传范围 A（2026-12-04）</h2>
-  <p>HTTP 与 stdio 共用 16 个规范工具：<code>parse_research_idea</code>、<code>ingest_cohort_session</code>、<code>delete_cohort_session</code>、<code>search_target_rcts</code>、<code>audit_target_rct_alignment</code>、<code>draft_tte_protocol</code>、<code>validate_tte_protocol</code>、<code>validate_ccw_protocol</code>、<code>diagnose_tte_feasibility</code>、<code>run_static_or_landmark_tte</code>、<code>run_grace_period_ccw</code>、<code>get_tte_run_status</code>、<code>get_tte_artifact_manifest</code>、<code>acknowledge_tte_handback</code>、<code>get_tte_result_summary</code>、<code>export_tte_artifact</code>。第 17 个 <code>benchmark_rct_and_negative_control</code> 的执行受 <code>EMULATRX_ENABLE_BENCHMARKING</code> 控制；ARM64 冒烟断言包含两个回传工具。</p>
+  <p>HTTP 与 stdio 共用 17 个常规工具：<code>parse_research_idea</code>、<code>ingest_cohort_session</code>、<code>delete_cohort_session</code>、<code>search_target_rcts</code>、<code>audit_target_rct_alignment</code>、<code>draft_tte_protocol</code>、<code>render_tte_protocol_document</code>、<code>validate_tte_protocol</code>、<code>validate_ccw_protocol</code>、<code>diagnose_tte_feasibility</code>、<code>run_static_or_landmark_tte</code>、<code>run_grace_period_ccw</code>、<code>get_tte_run_status</code>、<code>get_tte_artifact_manifest</code>、<code>acknowledge_tte_handback</code>、<code>get_tte_result_summary</code>、<code>export_tte_artifact</code>。第 18 个 <code>benchmark_rct_and_negative_control</code> 的执行受 <code>EMULATRX_ENABLE_BENCHMARKING</code> 控制；ARM64 冒烟断言包含两个回传工具。</p>
   <p>Agent 在上传前自行保留原输入。<code>get_tte_artifact_manifest(run_id)</code> / <code>GET /api/runs/{run_id}/manifest</code> 返回全部获准工件的字节数、SHA-256、媒体类型和 16 KiB 分块提示；有效 run 的聚合对标与阴性对照结果存为 <code>benchmark_result.json</code> 并列入清单。<code>user_cohort</code> 的原始上传表、<code>standardized_cohort.csv</code>、<code>weighted_cohort.csv</code> 不在导出白名单。</p>
   <p><code>export_tte_artifact(mode="text")</code> 超过 200000 字符时显式返回 <code>truncated=true</code>、长度、警告与 <code>recommended_mode="base64_chunk"</code>；同租户锁内单次快照保证分块、字节数与 SHA-256 来自同一版本。非 UTF-8 文本返回 <code>ARTIFACT_NOT_TEXT</code>，非法 JSON 返回 <code>ARTIFACT_NOT_JSON</code>，均提示分块模式。Agent 保存并核对后调用 <code>acknowledge_tte_handback</code> / <code>POST /api/runs/{run_id}/handback-ack</code>。ACK 是 Agent 声明；字节数与 SHA-256 是可核验证据，服务端绝不猜测已保存。</p>
   <p><code>get_tte_run_status</code>、遗留 <code>get_tte_run</code> 完整/压缩分支及 REST 状态接口均区分计算 <code>state</code> 与回传 <code>handback_state</code>（<code>not_ready/pending_ack/acked/not_applicable</code>）；HTML 运行页只显示安全转义状态。清单更新后旧 ACK 失效，同摘要合法重试幂等；字段类型错误 400、未保存 422、未就绪/失败运行或摘要冲突 409。范围 A 不等同于 20–30 分钟会话可靠，也不代表恢复 <code>ymadmin</code> 预览；4h 留存规则待启曈亲审。</p>
+</section>
+<section id="emulatrx-m3-protocol-guided-skill" aria-labelledby="m3-title">
+  <h2 id="m3-title">EmulatRx-M3 &amp; Item #180 · 确定性中文方案导出、MCP 方案接口与六步引导技能（Issue #30，已合入 PR #40）</h2>
+  <p>已合入 <code>origin/main@8e3f7470</code>；将机器契约 <code>tte-protocol-v1</code> 与 <code>tte-ccw-v1</code> 逐字段 1:1 确定性转译为临床可读五章中文《TTE 临床研究设计方案》（零大模型调用、零幻觉、离线零外链 HTML），并配套 6 站必停检查点交互引导技能 <code>skills/emulatrx-tte-guided/SKILL.md</code>。</p>
+  <table><thead><tr><th>模块 / 接口 / 开关</th><th>输入与行为</th><th>返回 / 安全边界</th></tr></thead><tbody>
+    <tr><td><code>emulatrx_tte/protocol_doc.py</code> &amp; CLI <code>render-protocol</code></td><td>接收规范化或原始协议 JSON、可选表级元数据 <code>ingest_manifest.json</code> 与 <code>target_rct.json</code>，输出目标 RCT 溯源（仅凭明确确认标志输出“已显式确认”，未确认偏离如实标注警示）、七要素对照表、混杂变量防时间穿越锁、失败关闭门禁及方法学边界。</td><td>原子发布 <code>protocol_document.md</code>、<code>protocol_document.html</code>、<code>normalized_protocol.json</code> 与 <code>run_manifest.json</code>；全量迭代扫描所有嵌套字段，逐行患者记录键触发 <code>ROW_LEVEL_DATA_PROHIBITED</code>、复杂度超限触发 <code>PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED</code>（退出码 <code>2</code>）；HTML 全量转义无外链。</td></tr>
+    <tr><td>运行导出包内置方案书与统一清单</td><td>静态/地标（含 <code>synthetic_only</code>）、模拟预演、自有队列与宽限期 CCW 运行自动写出中文方案书、离线自包含 <code>report.html</code>（门禁通过时）与统一根级 <code>run_manifest.json</code>，纳入 <code>available_artifacts</code>、<code>export_tte_artifact</code> 与 Web 下载白名单。</td><td>门禁通过时第 6 站全套产物 SHA-256 与统一 <code>run_manifest.json["output_sha256"]</code> 逐字节一致；<code>exit 3</code>（<code>gate_status="blocked"</code>）诊断阻断时保留 <code>protocol_document.md/.html</code> 与统一 <code>run_manifest.json</code>，但严格不产出 <code>estimates.json</code> / <code>ccw_estimates.json</code>；跨租户读取返回 <code>404 RUN_NOT_FOUND</code>。</td></tr>
+    <tr><td>MCP <code>render_tte_protocol_document</code> &amp; <code>EMULATRX_ENABLE_PROTOCOL_DOC</code></td><td>支持跑前立项审阅（绑定 <code>NCT########</code> 时无条件经权威注册库/目录核验，拒绝伪造双臂或冲突/不可核验 NCT，并对疾病人群、终点、随访实质语义执行四维门禁）与跑后归档（传同命名空间 <code>run_id</code>）。</td><td>返回双格式文本、SHA-256 指纹与规范化协议；冲突或不可核验 NCT 报 <code>CONFLICTING_TARGET_RCT_IDS</code> / <code>UNVERIFIABLE_TARGET_RCT</code>；<code>EMULATRX_ENABLE_PROTOCOL_DOC=0</code> 报 <code>PROTOCOL_DOC_FEATURE_DISABLED</code>。</td></tr>
+    <tr><td>只读资源与 6 步引导 Skill</td><td>新增 <code>emulatrx://schemas/tte-benchmark-v1</code> 与 <code>emulatrx://guides/multiuser-upload-and-stages</code>；新增 <code>skills/emulatrx-tte-guided/SKILL.md</code> 互链 <code>skills/emulatrx-tte/SKILL.md</code>。</td><td>执行第 1–6 站状态机、严禁聊天框粘贴 IPD、第 3 站锁定中文方案必停硬检查点、第 5 站三阶去偏梯队及第 6 站本地全量 SHA-256 归档。回归：<code>tests/test_protocol_doc_and_guided_mcp.py</code>。</td></tr>
+  </tbody></table>
 </section>
 </main>
 </body>

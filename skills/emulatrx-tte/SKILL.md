@@ -1,11 +1,13 @@
 ---
 name: emulatrx-tte
-description: Run deterministic Target Trial Emulation (TTE) protocol validation, ClinicalTrials.gov target RCT matching, privacy-safe user cohort ingestion (`user_cohort`), target-RCT simulated cohort rehearsal (`simulated_cohort`), synthetic competing-risks benchmarking (`synthetic_only`), overlap/IPTW diagnostic gating, weighted competing-risks survival analysis (Aalen-Johansen CIF, Fine-Gray sHR, cause-specific Cox csHR, horizon RD/RR_CIF, E-values), and bilateral grace-period Clone-Censor-Weight (CCW) immortal-time bias correction (`validate-ccw`, `synth-ccw`, `run-ccw-synthetic`) via `python -m emulatrx_tte` or the Dual-Mode Web/MCP Workbench.
+description: Run deterministic Target Trial Emulation (TTE) protocol validation, Chinese clinical study design protocol rendering (`render-protocol` / `render_tte_protocol_document`), ClinicalTrials.gov target RCT matching, privacy-safe user cohort ingestion (`user_cohort`), target-RCT simulated cohort rehearsal (`simulated_cohort`), synthetic competing-risks benchmarking (`synthetic_only`), overlap/IPTW diagnostic gating, weighted competing-risks survival analysis (Aalen-Johansen CIF, Fine-Gray sHR, cause-specific Cox csHR, horizon RD/RR_CIF, E-values), bilateral grace-period Clone-Censor-Weight (CCW) immortal-time bias correction (`validate-ccw`, `synth-ccw`, `run-ccw-synthetic`), and study-level public RCT benchmarking (`benchmark-rct` / `benchmark_rct_and_negative_control`) via `python -m emulatrx_tte` or the Dual-Mode Web/MCP Workbench.
 ---
 
 # `emulatrx-tte` External Agent Execution Contract
 
-Deterministic Python CLI, SDK (`emulatrx_tte`), and Web/MCP Dual-Mode Workbench (`emulatrx_preview`) for seven-element Target Trial Emulation (TTE) and `tte-ccw-v1` grace-period Clone–Censor–Weight (CCW) protocol checking, `ClinicalTrials.gov` target RCT matching, propensity/overlap/IPCW diagnostic gating, immortal-time bias correction, and weighted competing-risks survival analysis.
+Deterministic Python CLI, SDK (`emulatrx_tte`), and Web/MCP Dual-Mode Workbench (`emulatrx_preview`) for seven-element Target Trial Emulation (TTE) and `tte-ccw-v1` grace-period Clone–Censor–Weight (CCW) protocol checking, deterministic Chinese clinical study design protocol export (`protocol_document.md` / `protocol_document.html`), `ClinicalTrials.gov` target RCT matching, propensity/overlap/IPCW diagnostic gating, immortal-time bias correction, weighted competing-risks survival analysis, and public study-level RCT benchmarking.
+
+> **Interactive Researcher Workflow**: When guiding a clinical researcher or trainee through an interactive single-question / single-cohort MCP session with mandatory protocol sign-off checkpoints, load and follow [`skills/emulatrx-tte-guided/SKILL.md`](../emulatrx-tte-guided/SKILL.md).
 
 ## 1. Non-Negotiable Provenance, Privacy & Claim Guardrails
 
@@ -92,7 +94,19 @@ python -m emulatrx_tte estimate \
   --out /tmp/tte-step4-estimate
 ```
 
-**Completion criterion**: Process exits `0`, `run_manifest.json` exists in `--out`, and every file in `output_sha256` matches its on-disk SHA-256 digest.
+**Completion criterion**: Process exits `0`, `run_manifest.json` exists in `--out`, and every file in `output_sha256` matches its on-disk SHA-256 digest. End-to-end pipelines (`run-synthetic`, `run-simulated`, `run-user-cohort`, `run-ccw-synthetic`) automatically emit `protocol_document.md` and offline self-contained `protocol_document.html` into the bundle — **including on `exit 3` diagnostic-gate-blocked runs** (while strictly omitting `estimates.json` / `ccw_estimates.json`).
+
+### Option D2: Standalone Deterministic Chinese Study Design Protocol Export (`render-protocol`)
+
+Render a 5-chapter Chinese《TTE 临床研究设计方案》(`protocol_document.md` + offline `protocol_document.html` + `normalized_protocol.json` + `run_manifest.json`) from either `tte-protocol-v1` or `tte-ccw-v1` without running survival estimation or reading row-level IPD (`ROW_LEVEL_DATA_PROHIBITED` fails closed on any row-level patient arrays):
+
+```bash
+python -m emulatrx_tte render-protocol \
+  --protocol examples/tte_competing_risk_v1.json \
+  [--ingest-manifest /path/to/ingest_manifest.json] \
+  [--target-rct /path/to/target_rct.json] \
+  --out /tmp/tte-protocol-doc
+```
 
 ### Option E: Bilateral Grace-Period Clone–Censor–Weight (`validate-ccw` / `synth-ccw` / `run-ccw-synthetic`)
 
@@ -158,16 +172,24 @@ When reporting `estimates.json` (`co_presented_comparison_table`) or `audit_repo
 
 For full CLI flags, JSON field schemas, Web/MCP endpoints, and Python SDK signatures, read [`docs/tte-cli-and-agent-contract-v1.md`](../../docs/tte-cli-and-agent-contract-v1.md), [`docs/tte-ccw-v1.md`](../../docs/tte-ccw-v1.md), [`docs/MCP_AGENT_API_DESIGN.html`](../../docs/MCP_AGENT_API_DESIGN.html), and [`docs/FEATURE_API_OVERVIEW.md`](../../docs/FEATURE_API_OVERVIEW.md).
 
-## 5. Agent MCP Suite and the 3-Tier Evidence Ladder
+## 5. Agent MCP Suite, Multi-Tenant Upload Tickets & 3-Tier Evidence Ladder
 
-`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR]` and authenticated `POST /mcp` expose the same 16 canonical tools and 4 resources. `benchmark_rct_and_negative_control` is the 17th tool; its execution is controlled by `EMULATRX_ENABLE_BENCHMARKING`.
+`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR] [--user-namespace SLUG]` and authenticated `POST /mcp` expose the same **17 core tools**, 6 legacy aliases, and **6 read-only resources** (for interactive 6-station researcher guidance with hard checkpoints, see [`skills/emulatrx-tte-guided/SKILL.md`](../emulatrx-tte-guided/SKILL.md)). The registered 18th tool, `benchmark_rct_and_negative_control`, is execution-gated by `EMULATRX_ENABLE_BENCHMARKING`.
 
-Canonical tools: `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_artifact_manifest`, `acknowledge_tte_handback`, `get_tte_result_summary`, `export_tte_artifact`.
+Canonical core tools (17): `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `render_tte_protocol_document`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_artifact_manifest`, `acknowledge_tte_handback`, `get_tte_result_summary`, `export_tte_artifact`.
 
-Legacy aliases that still resolve: `profile_cohort_session`, `start_user_cohort_tte`, `start_simulated_rct_tte`, `start_synthetic_tte`, `get_tte_run`, `read_tte_artifact`.
+Legacy aliases that still resolve (6): `profile_cohort_session`, `start_user_cohort_tte`, `start_simulated_rct_tte`, `start_synthetic_tte`, `get_tte_run`, `read_tte_artifact`.
 
-Resources: `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schemas/tte-ccw-v1`, `emulatrx://samples/catalog`, `emulatrx://guide/error-and-gate-codes`.
+Read-only resources (6): `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schemas/tte-ccw-v1`, `emulatrx://schemas/tte-benchmark-v1`, `emulatrx://samples/catalog`, `emulatrx://guide/error-and-gate-codes`, `emulatrx://guides/multiuser-upload-and-stages`.
 
-When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason`.
+- **Pre-run & post-run Chinese protocol rendering (`render_tte_protocol_document`)**:
+  - Pre-run drafting mode: pass `protocol` (`tte-protocol-v1` or `tte-ccw-v1`) OR `design_mode` (`"static" | "landmark" | "grace_period_ccw"`) + `nct_id` / `target_rct` / `session_id` / `pico` / `confirm_*_mismatch` (reusing the exact 4D PICO-T & dual-arm mismatch confirmation gates).
+  - Post-run archival mode: pass `run_id` (strictly scoped to the caller's `X-EmulatRx-User` namespace; cross-tenant calls fail closed with `RUN_NOT_FOUND`). Controlled by rollback switch `EMULATRX_ENABLE_PROTOCOL_DOC` (default `1`; `0`/`false` raises `PROTOCOL_DOC_FEATURE_DISABLED`).
+- **WorkBuddy multi-tenant `.xlsx`/`.csv`/`.tsv` single-use ticket upload**:
+  1. Call `ingest_cohort_session(issue_upload_ticket=True, filename="cohort.xlsx")` with personal `Bearer <USER_TOKEN>` (bound via `EMULATRX_MCP_USER_TOKENS_FILE` to `users/<user_namespace>/` `0700`);
+  2. Upload out-of-band within 600s: `curl -X POST "https://<MCP_HOST>/api/sessions/upload-ticket/<ticket_id>" -F "file=@./cohort.xlsx"` (never paste row-level patient records into chat);
+  3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion pull `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact`.
+
+When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason` (while `protocol_document.md` and `protocol_document.html` remain exportable for protocol audit).
 
 Run `python -m unittest discover -s tests -v` for the full local suite; the `service` CI job also runs `test_mcp_handback_scope_a.py` for manifest, chunk, and ACK boundaries. Test counts are reported by the runner rather than frozen in this skill.

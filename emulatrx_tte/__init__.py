@@ -64,6 +64,15 @@ from .protocol import (
     validate_protocol_command,
     validate_protocol_dict,
 )
+from .protocol_doc import (
+    assert_no_row_level_data,
+    assert_protocol_doc_enabled,
+    attach_protocol_documents_to_bundle_dir,
+    is_protocol_doc_enabled,
+    render_protocol_command,
+    render_protocol_documents,
+    write_protocol_documents_to_dir,
+)
 from .rct_matcher import (
     audit_study_arm_alignment,
     audit_study_pico4d_alignment,
@@ -131,6 +140,8 @@ __all__ = [
     "profile_cohort_dataframe",
     "read_tabular_cohort_bytes",
     "recommend_column_mapping",
+    "render_protocol_command",
+    "render_protocol_documents",
     "run_ccw_synthetic_pipeline",
     "run_grace_period_ccw",
     "run_simulated_cohort_pipeline",
@@ -147,4 +158,9 @@ __all__ = [
     "validate_protocol_dict",
     "verify_and_enrich_target_rct",
     "weighted_aalen_johansen_cif",
+    "write_protocol_documents_to_dir",
+    "assert_no_row_level_data",
+    "assert_protocol_doc_enabled",
+    "attach_protocol_documents_to_bundle_dir",
+    "is_protocol_doc_enabled",
 ]
