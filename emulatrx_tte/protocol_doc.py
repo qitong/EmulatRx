@@ -181,13 +181,56 @@ def assert_no_row_level_data(obj: Any, *, context: str = "payload") -> None:
                 stack.append((seq[idx], f"{cur_ctx}[{idx}]", depth + 1, next_ancestors))
 
 
+_LINE_BREAK_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\u2028\u2029]+")
+_RAW_HTML_OPEN_RE = re.compile(r"<(?=[A-Za-z!/?])")
+
+_KNOWN_ARM_STATUS_CODES = frozenset(
+    {
+        "exact_dual_arm",
+        "single_intervention_matched",
+        "unspecified",
+        "aligned",
+        "class_dual_arm",
+        "single_arm_or_comparator_mismatch",
+        "unmatched_interventions",
+        "arm_mismatch_reference",
+        "unverified_arms",
+        "unverified_mismatch",
+    }
+)
+
+_KNOWN_OVERALL_STATUS_CODES = frozenset(
+    {
+        "protocol_aligned",
+        "partial_protocol_reference",
+        "protocol_mismatch_reference",
+        "protocol_divergent_reference",
+        "arm_mismatch_reference",
+        "non_efficacy_excluded",
+        "unverified_mismatch",
+    }
+)
+
+
 def _esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+def _md_inline(value: object) -> str:
+    """Collapse all line/control breaks and neutralize Markdown block/table/HTML tokens for single-line inline insertion."""
+    text = _LINE_BREAK_CTRL_RE.sub(" ", "" if value is None else str(value)).strip()
+    text = _RAW_HTML_OPEN_RE.sub("&lt;", text)
+    return text.replace("|", "\\|").replace("#", "\\#").replace("`", "\\`")
+
+
+def _md_code(value: object) -> str:
+    """Sanitize dynamic text placed inside single-backtick Markdown code spans."""
+    text = _LINE_BREAK_CTRL_RE.sub(" ", "" if value is None else str(value)).strip()
+    return text.replace("`", "'").replace("|", "\\|")
+
+
 def _md_cell(value: object) -> str:
-    text = "" if value is None else str(value)
-    return text.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
+    return _md_inline(value)
 
 
 def _fmt_num(value: int | float) -> str:
@@ -231,21 +274,6 @@ def _extract_safe_ingest_meta(ingest_manifest: dict | None) -> dict[str, Any]:
     }
 
 
-_MISLEADING_CONFIRMATION_CLAIM_RE = re.compile(
-    r"(?i)(?:研究者已显式确认(?:偏离)?|已由研究者显式确认|已显式确认(?:偏离)?|confirm_arm_mismatch\s*=\s*true|confirm_protocol_mismatch\s*=\s*true)"
-)
-
-
-def _sanitize_unconfirmed_warning_text(text: str, *, is_confirmed: bool) -> str:
-    cleaned = (text or "").strip()
-    if not cleaned or is_confirmed:
-        return cleaned
-    if _MISLEADING_CONFIRMATION_CLAIM_RE.search(cleaned):
-        scrubbed = _MISLEADING_CONFIRMATION_CLAIM_RE.sub("[未核验确认字样已剥离]", cleaned)
-        return f"{scrubbed} 【系统核验：本次调用未提供布尔确认标志，上述文本不构成显式对标确认】"
-    return cleaned
-
-
 def _merge_target_rct(
     protocol_rct: dict | None,
     extra_rct: dict | None,
@@ -271,7 +299,10 @@ def _merge_target_rct(
                 )
             ):
                 merged[k] = v
-    nct_id = str(merged.get("nct_id") or "").strip()
+    raw_nct = str(merged.get("nct_id") or "").strip()
+    if not raw_nct:
+        return None
+    nct_id = raw_nct.upper() if re.fullmatch(r"NCT[0-9]{8}", raw_nct.upper()) else re.sub(r"[^A-Za-z0-9_-]+", "_", raw_nct)[:32]
     if not nct_id:
         return None
     po_list = merged.get("primary_outcomes") if isinstance(merged.get("primary_outcomes"), list) else []
@@ -279,16 +310,27 @@ def _merge_target_rct(
     exp_arms = merged.get("experimental_arms") if isinstance(merged.get("experimental_arms"), list) else []
     comp_arms = merged.get("comparator_arms") if isinstance(merged.get("comparator_arms"), list) else []
 
-    arm_status = str(merged.get("arm_alignment_status") or "").strip()
-    arm_warn = str(merged.get("arm_alignment_warning") or "").strip()
-    overall_status = str(merged.get("overall_alignment_status") or "").strip()
-    proto_warn = str(merged.get("protocol_alignment_warning") or "").strip()
+    raw_arm_status = str(merged.get("arm_alignment_status") or "").strip()
+    raw_arm_warn = str(merged.get("arm_alignment_warning") or "").strip()
+    raw_overall_status = str(merged.get("overall_alignment_status") or "").strip()
+    raw_proto_warn = str(merged.get("protocol_alignment_warning") or "").strip()
 
-    has_arm_divergence = bool(arm_warn) or (
+    arm_status = (
+        raw_arm_status
+        if raw_arm_status in _KNOWN_ARM_STATUS_CODES
+        else ("unverified_mismatch" if raw_arm_status else "")
+    )
+    overall_status = (
+        raw_overall_status
+        if raw_overall_status in _KNOWN_OVERALL_STATUS_CODES
+        else ("unverified_mismatch" if raw_overall_status else "")
+    )
+
+    has_arm_divergence = bool(raw_arm_warn) or (
         bool(arm_status)
         and arm_status not in ("exact_dual_arm", "single_intervention_matched", "unspecified", "aligned")
     )
-    has_proto_divergence = bool(proto_warn) or (
+    has_proto_divergence = bool(raw_proto_warn) or (
         bool(overall_status) and overall_status != "protocol_aligned"
     )
     has_any_divergence = has_arm_divergence or has_proto_divergence
@@ -302,15 +344,51 @@ def _merge_target_rct(
         and (not has_arm_divergence or arm_confirmed)
         and (not has_proto_divergence or proto_confirmed)
     )
-    safe_arm_warn = _sanitize_unconfirmed_warning_text(arm_warn, is_confirmed=arm_confirmed)
-    safe_proto_warn = _sanitize_unconfirmed_warning_text(proto_warn, is_confirmed=proto_confirmed)
+
+    # Root-cause isolation: NEVER echo caller-supplied warning free text unless the corresponding typed boolean is True.
+    if has_arm_divergence:
+        if arm_confirmed:
+            safe_arm_warn = (
+                raw_arm_warn
+                or f"双臂对标偏离参考声明（研究者已显式确认）：目标试验 {nct_id} 对齐状态码为 {arm_status or 'arm_mismatch_reference'}。"
+            )
+        else:
+            arm_code_disp = arm_status or "unverified_mismatch"
+            safe_arm_warn = (
+                f"双臂对标偏离警示（系统核验：未显式确认；对齐状态码：{arm_code_disp}）："
+                f"目标试验 {nct_id} 与当前方案存在双臂偏离且当前渲染调用未提供研究者双臂偏离布尔确认标志，"
+                "不可视作已确认对标（调用方附带的未核验警告说明已隔离省略）。"
+            )
+    else:
+        safe_arm_warn = ""
+
+    if has_proto_divergence:
+        if proto_confirmed:
+            safe_proto_warn = (
+                raw_proto_warn
+                or f"四维 PICO-T 方案偏离参考声明（研究者已显式确认）：目标试验 {nct_id} 综合对齐状态码为 {overall_status or 'protocol_mismatch_reference'}。"
+            )
+        else:
+            proto_code_disp = overall_status or "unverified_mismatch"
+            safe_proto_warn = (
+                f"PICO-T 方案偏离警示（系统核验：未显式确认；综合对齐状态码：{proto_code_disp}）："
+                f"目标试验 {nct_id} 与当前方案存在四维偏离且当前渲染调用未提供研究者方案偏离布尔确认标志，"
+                "不可视作已确认对标（调用方附带的未核验警告说明已隔离省略）。"
+            )
+    else:
+        safe_proto_warn = ""
+
+    raw_src = str(merged.get("source") or "clinicaltrials_gov_api_v2").strip()
+    safe_src = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_src)[:64] or "clinicaltrials_gov_api_v2"
+    raw_sha = str(merged.get("receipt_sha256") or "").strip()
+    safe_sha = raw_sha.lower() if re.fullmatch(r"[0-9a-fA-F]{64}", raw_sha) else ""
 
     return {
         "nct_id": nct_id,
         "brief_title": str(merged.get("brief_title") or nct_id).strip(),
         "record_url": _safe_https_url(merged.get("record_url"), fallback_nct=nct_id),
-        "source": str(merged.get("source") or "clinicaltrials_gov_api_v2").strip(),
-        "receipt_sha256": str(merged.get("receipt_sha256") or "").strip(),
+        "source": safe_src,
+        "receipt_sha256": safe_sha,
         "experimental_arms": [str(a).strip() for a in exp_arms if str(a).strip()],
         "comparator_arms": [str(a).strip() for a in comp_arms if str(a).strip()],
         "primary_outcome_measure": str(merged.get("primary_outcome_measure") or po0.get("measure") or "").strip(),
@@ -756,57 +834,59 @@ def _render_markdown(sec: dict[str, Any]) -> str:
         "# 目标试验模拟（TTE）临床研究设计方案",
         "",
         "> **一眼摘要**",
-        f"> - **一句话**：{sec['one_liner']}",
-        f"> - **来源契约**：由 EmulatRx 确定性协议引擎基于规范化契约 `{sec['schema']}`（版本 `{sec['protocol_version']}`，`source_mode = {sec['source_mode']}`，协议 SHA-256 `{sec['protocol_sha256']}`）逐字段 1:1 确定性转译，零大模型润色、零虚构字段。",
-        f"> - **方法学与证据边界**：当前模式为「{sec['mode_badge']}」；{sec['gate_brief']}",
+        f"> - **一句话**：{_md_inline(sec['one_liner'])}",
+        f"> - **来源契约**：由 EmulatRx 确定性协议引擎基于规范化契约 `{_md_code(sec['schema'])}`（版本 `{_md_code(sec['protocol_version'])}`，`source_mode = {_md_code(sec['source_mode'])}`，协议 SHA-256 `{_md_code(sec['protocol_sha256'])}`）逐字段 1:1 确定性转译，零大模型润色、零虚构字段。",
+        f"> - **方法学与证据边界**：当前模式为「{_md_inline(sec['mode_badge'])}」；{_md_inline(sec['gate_brief'])}",
         "",
         "---",
         "",
         "## 一、项目标识与对标目标 RCT 溯源（Project Identity & Target RCT Provenance）",
         "",
-        f"- **研究题目**：{sec['study_title']}",
+        f"- **研究题目**：{_md_inline(sec['study_title'])}",
     ]
     if sec["protocol_id"]:
-        lines.append(f"- **协议标识符（`protocol_id`）**：`{sec['protocol_id']}`")
+        lines.append(f"- **协议标识符（`protocol_id`）**：`{_md_code(sec['protocol_id'])}`")
     lines.extend(
         [
-            f"- **协议 Schema 与设计模式**：`{sec['schema']}`（`{sec['protocol_version']}`）｜{sec['design_label_zh']}",
-            f"- **项目与数据模式标签（`source_mode`）**：`{sec['source_mode']}` — {sec['mode_badge']}",
-            f"- **数据与声明标识（`simulation_or_data_label`）**：{sec['sim_label']}",
+            f"- **协议 Schema 与设计模式**：`{_md_code(sec['schema'])}`（`{_md_code(sec['protocol_version'])}`）｜{_md_inline(sec['design_label_zh'])}",
+            f"- **项目与数据模式标签（`source_mode`）**：`{_md_code(sec['source_mode'])}` — {_md_inline(sec['mode_badge'])}",
+            f"- **数据与声明标识（`simulation_or_data_label`）**：{_md_inline(sec['sim_label'])}",
         ]
     )
 
     ing = sec["ingest_meta"]
     if ing.get("input_filename") or ing.get("input_sha256"):
         lines.append(
-            f"- **脱敏队列入库元数据摘要**（零逐行记录读取）：来源文件 `{ing.get('input_filename') or '—'}`，"
-            f"原始文件 SHA-256 `{ing.get('input_sha256') or '—'}`，"
-            f"原始总行数 `{ing.get('raw_row_count', '—')}` → 合格纳入 `{ing.get('eligible_row_count', '—')}` 例"
+            f"- **脱敏队列入库元数据摘要**（零逐行记录读取）：来源文件 `{_md_code(ing.get('input_filename') or '—')}`，"
+            f"原始文件 SHA-256 `{_md_code(ing.get('input_sha256') or '—')}`，"
+            f"原始总行数 `{_md_code(ing.get('raw_row_count', '—'))}` → 合格纳入 `{_md_code(ing.get('eligible_row_count', '—'))}` 例"
         )
 
     rct = sec["rct_info"]
     if rct:
-        link_md = f"[{rct['nct_id']}]({rct['record_url']})" if rct["record_url"] else f"`{rct['nct_id']}`"
-        sha_txt = f"`{rct['receipt_sha256']}`" if rct["receipt_sha256"] else "未附带外部收据哈希"
+        safe_nct_md = _md_code(rct["nct_id"])
+        link_md = f"[{safe_nct_md}]({rct['record_url']})" if rct["record_url"] else f"`{safe_nct_md}`"
+        sha_txt = f"`{_md_code(rct['receipt_sha256'])}`" if rct["receipt_sha256"] else "未附带外部收据哈希"
         lines.extend(
             [
                 "- **对标目标随机对照试验（Target RCT）**：",
-                f"  - **注册号与官方链接**：{link_md}（数据源：`{rct['source']}`，公开收据 SHA-256：{sha_txt}）",
-                f"  - **官方试验名称（`brief_title`）**：{rct['brief_title']}",
+                f"  - **注册号与官方链接**：{link_md}（数据源：`{_md_code(rct['source'])}`，公开收据 SHA-256：{sha_txt}）",
+                f"  - **官方试验名称（`brief_title`）**：{_md_inline(rct['brief_title'])}",
             ]
         )
         if rct["experimental_arms"] or rct["comparator_arms"]:
-            exp_txt = " / ".join(rct["experimental_arms"]) or "—"
-            comp_txt = " / ".join(rct["comparator_arms"]) or "—"
+            exp_txt = _md_code(" / ".join(rct["experimental_arms"]) or "—")
+            comp_txt = _md_code(" / ".join(rct["comparator_arms"]) or "—")
             lines.append(f"  - **原试验分组**：实验组 `{exp_txt}` vs 对照组 `{comp_txt}`")
         if rct["primary_outcome_measure"] or rct["primary_outcome_timeframe"]:
             lines.append(
-                f"  - **原试验主要终点与随访窗**：{rct['primary_outcome_measure'] or '—'}（随访时间窗：{rct['primary_outcome_timeframe'] or '—'}）"
+                f"  - **原试验主要终点与随访窗**：{_md_inline(rct['primary_outcome_measure'] or '—')}"
+                f"（随访时间窗：{_md_inline(rct['primary_outcome_timeframe'] or '—')}）"
             )
         if rct["overall_alignment_status"] or rct["arm_alignment_status"]:
             lines.append(
-                f"  - **对齐核验状态**：`overall_alignment_status = {rct['overall_alignment_status'] or '—'}`，"
-                f"`arm_alignment_status = {rct['arm_alignment_status'] or '—'}`"
+                f"  - **对齐核验状态**：`overall_alignment_status = {_md_code(rct['overall_alignment_status'] or '—')}`，"
+                f"`arm_alignment_status = {_md_code(rct['arm_alignment_status'] or '—')}`"
             )
         if rct["has_any_divergence"]:
             lines.append("")
@@ -819,9 +899,9 @@ def _render_markdown(sec: dict[str, Any]) -> str:
                     "本次调用未提供对应布尔确认标志，不得视为已完成对标确认。"
                 )
             if rct["arm_alignment_warning"]:
-                lines.append(f"> - **双臂对齐偏离说明（`arm_alignment_warning`）**：{rct['arm_alignment_warning']}")
+                lines.append(f"> - **双臂对齐偏离说明（`arm_alignment_warning`）**：{_md_inline(rct['arm_alignment_warning'])}")
             if rct["protocol_alignment_warning"]:
-                lines.append(f"> - **PICO-T 方案偏离说明（`protocol_alignment_warning`）**：{rct['protocol_alignment_warning']}")
+                lines.append(f"> - **PICO-T 方案偏离说明（`protocol_alignment_warning`）**：{_md_inline(rct['protocol_alignment_warning'])}")
             lines.append("> - **使用边界**：目标试验在此仅作为纳排结构与随访时间窗的公开参考锚点，不得宣称与原随机对照试验具备直接可比性。")
     else:
         lines.append("- **对标目标随机对照试验（Target RCT）**：当前协议未绑定外部 `ClinicalTrials.gov` 注册试验号（独立协议定义）。")
@@ -854,7 +934,7 @@ def _render_markdown(sec: dict[str, Any]) -> str:
         lines.append("")
         for item in sec["cov_items"]:
             lines.append(
-                f"{item['index']}. `{item['name']}`（{item['type_zh']}｜时间锁：`{item['lock']}`）：{item['label']}"
+                f"{item['index']}. `{_md_code(item['name'])}`（{_md_inline(item['type_zh'])}｜时间锁：`{_md_code(item['lock'])}`）：{_md_inline(item['label'])}"
             )
     else:
         lines.append("- 当前协议未显式声明独立协变量数组（`covariates` 为空或由外部入库阶段绑定）。")
@@ -866,18 +946,18 @@ def _render_markdown(sec: dict[str, Any]) -> str:
         if sec["tv_cov_items"]:
             for item in sec["tv_cov_items"]:
                 lines.append(
-                    f"{item['index']}. `{item['name']}`（{item['type_zh']}｜时间锁：`{item['lock']}`）：{item['label']}"
+                    f"{item['index']}. `{_md_code(item['name'])}`（{_md_inline(item['type_zh'])}｜时间锁：`{_md_code(item['lock'])}`）：{_md_inline(item['label'])}"
                 )
         else:
             lines.append("- `time_varying_covariates = []`（仅基于基线协变量拟合分臂逆删失概率权重）。")
-        lines.append(f"- **{sec['tv_feedback_note']}**")
+        lines.append(f"- **{_md_inline(sec['tv_feedback_note'])}**")
 
     if sec["dropped_cov_notes"]:
         lines.append("")
         lines.append("### 3.3 入库阶段自动剔除的常数/完全共线列")
         lines.append("")
         for note in sec["dropped_cov_notes"]:
-            lines.append(f"- {note}")
+            lines.append(f"- {_md_inline(note)}")
 
     lines.extend(
         [
@@ -901,7 +981,7 @@ def _render_markdown(sec: dict[str, Any]) -> str:
             "## 五、方法学免责与因果推断边界声明（Methodological Disclaimer & Provenance）",
             "",
             "### 5.1 显式规则检查器边界",
-            f"- 自动化协议与时间戳校验仅能拦截所提供字段与元数据中的**结构性违例或基线后时间穿越泄漏**，无法从观测数据内部检测未测混杂（Unmeasured Confounding）、测量误差或信息性删失，亦不能证明因果有效性（原文：`{sec['methodological_disclaimer']}`）。",
+            f"- 自动化协议与时间戳校验仅能拦截所提供字段与元数据中的**结构性违例或基线后时间穿越泄漏**，无法从观测数据内部检测未测混杂（Unmeasured Confounding）、测量误差或信息性删失，亦不能证明因果有效性（原文：`{_md_code(sec['methodological_disclaimer'])}`）。",
             "",
             "### 5.2 数据与证据红线声明锁",
             *[f"- {c}" for c in sec["claims"]],

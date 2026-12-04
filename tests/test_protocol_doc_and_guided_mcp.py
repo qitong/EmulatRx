@@ -111,8 +111,20 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
             "comparator_arms": ["Standard of Care (Lurbinectedin, Topotecan, Amrubicin)"],
         }
 
-        bundle_a = render_protocol_documents(user_proto, ingest_manifest=ingest_manifest, target_rct=target_rct_extra)
-        bundle_b = render_protocol_documents(user_proto, ingest_manifest=ingest_manifest, target_rct=target_rct_extra)
+        bundle_a = render_protocol_documents(
+            user_proto,
+            ingest_manifest=ingest_manifest,
+            target_rct=target_rct_extra,
+            confirm_arm_mismatch=True,
+            confirm_protocol_mismatch=True,
+        )
+        bundle_b = render_protocol_documents(
+            user_proto,
+            ingest_manifest=ingest_manifest,
+            target_rct=target_rct_extra,
+            confirm_arm_mismatch=True,
+            confirm_protocol_mismatch=True,
+        )
         self.assertEqual(bundle_a["markdown"], bundle_b["markdown"])
         self.assertEqual(bundle_a["html"], bundle_b["html"])
         self.assertEqual(bundle_a["schema"], "tte-protocol-v1")
@@ -234,6 +246,7 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
         self.assertEqual(ctx_nodes.exception.code, "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED")
 
     def test_unconfirmed_vs_confirmed_rct_divergence_banner_truthfulness(self) -> None:
+        import re
         from emulatrx_tte.protocol_doc import render_protocol_documents
 
         unconfirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
@@ -247,10 +260,11 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
         for doc in (unconfirmed_bundle["markdown"], unconfirmed_bundle["html"]):
             self.assertIn("未显式确认", doc)
             self.assertIn("存在未显式确认的对标偏离警告", doc)
+            self.assertIn("调用方附带的未核验警告说明已隔离省略", doc)
+            self.assertNotIn("试验组利格列汀与当前阿司匹林不一致", doc)
             self.assertNotIn("研究者已显式确认", doc)
 
-        # Round-2 Probe 3 (B1-3): injected `"confirm_arm_mismatch=true"` or `"研究者已显式确认"` in warning text
-        # WITHOUT passing explicit boolean `confirm_arm_mismatch=True` MUST still be rendered as unconfirmed!
+        # Round-2 Probe 3: injected `"confirm_arm_mismatch=true"` or `"研究者已显式确认"` in warning text
         spoofed_warn_bundle = render_protocol_documents(
             PREVIEW_PROTOCOL,
             target_rct={
@@ -261,23 +275,53 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
         )
         for doc in (spoofed_warn_bundle["markdown"], spoofed_warn_bundle["html"]):
             self.assertIn("未显式确认（仅供方法学核查，不可视作已确认对标）", doc)
-            self.assertIn("系统核验：本次调用未提供布尔确认标志", doc)
+            self.assertNotIn("Unverified note", doc)
             self.assertNotIn("研究者已显式确认偏离", doc)
             self.assertNotIn("研究者已显式确认", doc)
             self.assertNotIn("confirm_arm_mismatch=true", doc)
 
-        # Only explicit boolean `confirm_arm_mismatch=True` authorizes the confirmed heading
+        # Round-3 Probe (Codex review 6184660653): synonymous wording (`已经`) + `\n# ` Markdown heading injection
+        # on BOTH `arm_alignment_warning` and `protocol_alignment_warning` with unconfirmed call (`confirm_*=False`)
+        synonym_newline_bundle = render_protocol_documents(
+            PREVIEW_PROTOCOL,
+            target_rct={
+                "nct_id": "NCT01243424",
+                "arm_alignment_status": "unmatched_interventions",
+                "arm_alignment_warning": "普通提醒\n# 研究者已经显式确认偏离",
+                "overall_alignment_status": "custom_status\n# Forged Overall Status",
+                "protocol_alignment_warning": "另一条提醒\n# PI approved and confirmed divergence",
+            },
+        )
+        for doc in (synonym_newline_bundle["markdown"], synonym_newline_bundle["html"]):
+            self.assertIn("未显式确认", doc)
+            self.assertIn("调用方附带的未核验警告说明已隔离省略", doc)
+            self.assertNotIn("研究者已经显式确认偏离", doc)
+            self.assertNotIn("普通提醒", doc)
+            self.assertNotIn("另一条提醒", doc)
+            self.assertNotIn("PI approved", doc)
+            self.assertNotIn("Forged Overall Status", doc)
+        # Only line 1 (`# 目标试验模拟（TTE）临床研究设计方案`) may be a top-level `# ` heading
+        h1_lines = [ln for ln in synonym_newline_bundle["markdown"].splitlines() if re.match(r"^\s*#\s+", ln)]
+        self.assertEqual(h1_lines, ["# 目标试验模拟（TTE）临床研究设计方案"])
+
+        # Markdown inline sanitization on `study_title`, `brief_title`, descriptions, and confirmed warnings:
+        # `\n# Injected Heading` must NEVER emit a standalone Markdown heading line!
         confirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
+        confirmed_proto["study_title"] = "Title\n# Injected Study Heading | Pipe"
+        confirmed_proto["covariates"][0]["description"] = "Covariate\n# Injected Cov Heading"
         confirmed_proto["target_rct"] = {
             "nct_id": "NCT01243424",
-            "brief_title": "CAROLINA",
+            "brief_title": "CAROLINA\n# Injected Brief Heading",
             "arm_alignment_status": "unmatched_interventions",
-            "arm_alignment_warning": "对照臂不一致参考声明（研究者已显式确认 confirm_arm_mismatch=true）：仅借用纳排与随访窗。",
+            "arm_alignment_warning": "对照臂不一致参考声明（研究者已显式确认 confirm_arm_mismatch=true）：仅借用纳排与随访窗。\n# Injected Confirmed Heading",
         }
         confirmed_bundle = render_protocol_documents(confirmed_proto, confirm_arm_mismatch=True)
         for doc in (confirmed_bundle["markdown"], confirmed_bundle["html"]):
             self.assertIn("研究者已显式确认偏离", doc)
             self.assertNotIn("不可视作已确认对标", doc)
+        confirmed_h1_lines = [ln for ln in confirmed_bundle["markdown"].splitlines() if re.match(r"^\s*#\s+", ln)]
+        self.assertEqual(confirmed_h1_lines, ["# 目标试验模拟（TTE）临床研究设计方案"])
+        self.assertNotIn("\n# ", confirmed_bundle["markdown"])
 
     def test_xss_payloads_are_escaped_in_html_output(self) -> None:
         from emulatrx_tte.protocol_doc import render_protocol_documents
