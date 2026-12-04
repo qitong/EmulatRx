@@ -78,7 +78,7 @@ def _public_interpretation(interp: dict) -> dict:
     return {k: v for k, v in interp.items() if k != "sanitized_llm_payload"}
 
 
-def _contract_error_json(exc: ContractError) -> JSONResponse:
+def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
     if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
         status_http = 403
     elif exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
@@ -89,12 +89,18 @@ def _contract_error_json(exc: ContractError) -> JSONResponse:
         status_http = 429
     elif exc.code == "SESSION_NOT_FOUND":
         status_http = 404
+    elif exc.code in ("RUN_NOT_FOUND", "INVALID_RUN_ID"):
+        status_http = 404
+    elif exc.code in ("HANDBACK_RUN_NOT_READY", "HANDBACK_RUN_FAILED", "HANDBACK_MANIFEST_MISMATCH"):
+        status_http = 409
+    elif exc.code.startswith("HANDBACK_"):
+        status_http = 422
     else:
         status_http = 400
     msg = str(exc)
     err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
     return JSONResponse(
-        {"error": err_text, "code": exc.code, "error_code": exc.code},
+        {"error": err_text, "code": exc.code, "error_code": exc.code, **(extra or {})},
         status_code=status_http,
         headers={"Cache-Control": "no-store"},
     )
@@ -893,6 +899,7 @@ async def api_get_dual_run(request):
     except (OSError, ValueError):
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
     out = dict(result)
+    out.update(runner.get_handback_status(request.path_params["run_id"]))
     if result.get("state") not in ("queued", "running") and result.get("kind") != "synthetic_tte":
         kind = result.get("run_kind") or result.get("kind")
         if kind == "grace_period_ccw" or "normalized_protocol" not in result:
@@ -905,6 +912,30 @@ async def api_get_dual_run(request):
         else:
             out["rendered_html"] = render_dualmode_run_view(result, runner.root)
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
+async def api_get_artifact_manifest(request):
+    try:
+        return JSONResponse(runner.artifact_manifest(request.path_params["run_id"]), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_acknowledge_handback(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=128 * 1024)
+        return JSONResponse(
+            runner.acknowledge_handback(
+                request.path_params["run_id"],
+                manifest_sha256=payload.get("manifest_sha256"),
+                client_saved_confirmed=payload.get("client_saved_confirmed"),
+                verified_artifacts=payload.get("verified_artifacts"),
+                client_note=payload.get("client_note", ""),
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+    except ContractError as exc:
+        return _contract_error_json(exc)
 
 
 # ----------------------------------------------------------------------
@@ -1047,22 +1078,7 @@ async def api_v1_tte_benchmark(request):
         report = benchmark_from_payload(payload, runner)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
-            status_code = 403
-        elif exc.code in {"RUN_NOT_FOUND", "INVALID_RUN_ID"}:
-            status_code = 404
-        else:
-            status_code = 400
-        return JSONResponse(
-            {
-                "error": f"{exc.code}: {exc}",
-                "code": exc.code,
-                "error_code": exc.code,
-                "interpretive_guardrail": interpretive_guardrail(),
-            },
-            status_code=status_code,
-            headers={"Cache-Control": "no-store"},
-        )
+        return _contract_error_json(exc, extra={"interpretive_guardrail": interpretive_guardrail()})
 
 
 async def new_protocol(request):
@@ -1105,6 +1121,7 @@ async def create_run(request):
 async def show_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
+        handback = runner.get_handback_status(request.path_params["run_id"])
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
@@ -1112,9 +1129,10 @@ async def show_run(request):
     except (OSError, ValueError):
         return page("运行不存在或已过期。", status=404)
     is_running = result["state"] in ("queued", "running")
+    handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
     if result.get("kind", "synthetic_tte") != "synthetic_tte":
-        return page(_render_dualmode_or_ccw(result), refresh=is_running)
-    return page(result_view(result, runner.root), refresh=is_running)
+        return page(handback_banner + _render_dualmode_or_ccw(result), refresh=is_running)
+    return page(handback_banner + result_view(result, runner.root), refresh=is_running)
 
 
 async def show_cohort(request):
@@ -1223,6 +1241,8 @@ inner = Starlette(
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),
+        Route("/api/runs/{run_id}/manifest", api_get_artifact_manifest, methods=["GET"]),
+        Route("/api/runs/{run_id}/handback-ack", api_acknowledge_handback, methods=["POST"]),
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),

@@ -65,6 +65,8 @@ CANONICAL_TOOLS = (
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
     "get_tte_run_status",
+    "get_tte_artifact_manifest",
+    "acknowledge_tte_handback",
     "get_tte_result_summary",
     "export_tte_artifact",
     "benchmark_rct_and_negative_control",
@@ -152,7 +154,7 @@ def _remediation(failures: list[dict], *, is_ccw: bool = False) -> list[dict]:
 
 
 def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: list[Path] | None = None) -> None:
-    """Register the canonical 14 tools, legacy aliases, and 4 read-only resources."""
+    """Register 17 core tools, the gated benchmark tool, 6 aliases and 6 resources."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
 
     def _resolve_file(file_path: str) -> Path:
@@ -1442,15 +1444,24 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "kind": status.get("kind"),
             "artifacts": status.get("available_artifacts", runner.artifacts(run_id) if state in ("completed", "blocked") else []),
             "error": status.get("error"),
+            **runner.get_handback_status(run_id),
         }
 
     @mcp.tool(description="Read run lifecycle, gate status, and artifact names.")
     def get_tte_run_status(run_id: str) -> dict:
         return _status_payload(run_id)
 
+    @mcp.tool(description="List every allowed run artifact with its full byte count and SHA-256 for Agent verification.")
+    def get_tte_artifact_manifest(run_id: str) -> dict:
+        return runner.artifact_manifest(run_id)
+
+    @mcp.tool(description="Declare that the Agent saved and verified a complete manifest; retries are idempotent.")
+    def acknowledge_tte_handback(run_id: str, manifest_sha256: str, client_saved_confirmed: bool, verified_artifacts: list[dict] | None = None, client_note: str = "") -> dict:
+        return runner.acknowledge_handback(run_id, manifest_sha256=manifest_sha256, client_saved_confirmed=client_saved_confirmed, verified_artifacts=verified_artifacts, client_note=client_note)
+
     @mcp.tool(description="Legacy alias of get_tte_run_status that also returns the bounded run payload.")
     def get_tte_run(run_id: str) -> dict:
-        result = runner.get(run_id)
+        result = {**runner.get(run_id), **runner.get_handback_status(run_id)}
         if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 32 * 1024:
             compact = {
                 "run_id": result["run_id"],
@@ -1460,6 +1471,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 "cohort_rows": result.get("cohort_rows"),
                 "eligible_rows": result.get("eligible_rows"),
                 "available_artifacts": result.get("available_artifacts", []),
+                **{key: result[key] for key in ("handback_state", "manifest_sha256", "artifact_count", "total_artifact_bytes", "handback_ack")},
                 "truncated": True,
                 "hint": "Read specific artifacts with read_tte_artifact",
             }
@@ -1595,19 +1607,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
-        import hashlib
-
         path = _artifact_file(run_id, artifact_name)
-        raw = path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if mode == "json":
-            return {"artifact_name": artifact_name, "sha256": digest, "json": json.loads(raw.decode("utf-8"))}
-        if mode == "base64_chunk":
-            chunk = runner.read_artifact(run_id, str(path.relative_to(runner._path(run_id))), offset=offset, limit=limit)
-            chunk["sha256"] = digest
-            return chunk
-        text = raw.decode("utf-8")
-        return {"artifact_name": artifact_name, "sha256": digest, "mode": "text", "text": text[:200000]}
+        name = str(path.relative_to(runner._path(run_id)))
+        return runner.read_artifact_snapshot(run_id, name, artifact_name=artifact_name, mode=mode, offset=offset, limit=limit)
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
@@ -1724,6 +1726,10 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
     run_id = str(payload.get("run_id") or "").strip()
     if run_id:
         run_record = runner.get(run_id)
+        if run_record.get("state") in ("queued", "running"):
+            raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
+        if run_record.get("state") not in ("completed", "blocked"):
+            raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
         run_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
         # Persisted run state is authoritative. Drop caller overrides before they can
         # upgrade gate_passed, alignment, or a synthetic demo pasted next to run_id.
@@ -1734,7 +1740,10 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
         }
         if payload.get("negative_control_outcome_col"):
             cohort, weights = load_run_weights(runner, run_id)
-    return execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    result = execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    if run_id:
+        runner.record_benchmark_artifact(run_id, result)
+    return result
 
 
 def register_benchmark_tools(mcp, runner) -> None:

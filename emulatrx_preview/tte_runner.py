@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -164,6 +165,19 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def _atomic_write_private_json(target: Path, value: dict) -> None:
+    """Publish an owner-only JSON receipt without exposing a permissive temp file."""
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_bytes(value))
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _collect_cohort_forbidden_values(df, profile: dict, user_note: str = "") -> list[str]:
@@ -2232,6 +2246,7 @@ class TTERunner:
                 "curves/ccw_cif_curves.csv",
                 "curves/naive_cif_curves.csv",
             ]
+            names.append("benchmark_result.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "synthetic_tte":
             names = [
@@ -2271,10 +2286,12 @@ class TTERunner:
                     for p in sorted(curve_dir.glob("*.csv"))
                     if p.is_file() and not p.is_symlink()
                 )
+            names.append("benchmark_result.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
+            "benchmark_result.json",
             "dualmode_report.html",
             "report.html",
             "protocol_document.md",
@@ -2312,6 +2329,135 @@ class TTERunner:
             )
         return [name for name in candidates if self._is_contained_regular_artifact(path, name)]
 
+    def record_benchmark_artifact(self, run_id: str, benchmark_result: dict) -> None:
+        """Keep the aggregate benchmark response with its namespace-bound run."""
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(path)
+            state = self._status(path).get("state")
+            if state in ("queued", "running"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run has no completed benchmark artifacts")
+            if state not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run has no benchmark handback")
+            if not isinstance(benchmark_result, dict) or benchmark_result.get("ipd_used") is not False:
+                raise ContractError("INVALID_BENCHMARK_RESULT", "[INVALID_BENCHMARK_RESULT] only aggregate, IPD-free benchmark results may be saved")
+            target = self._assert_contained(path / "benchmark_result.json")
+            _atomic_write_private_json(target, benchmark_result)
+
+    def artifact_manifest(self, run_id: str) -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            status = self._status(path)
+            state = status.get("state")
+            if state in ("queued", "running"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for handback")
+            if state not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run has no handback")
+            entries = []
+            for name in sorted(self.artifacts(run_id)):
+                artifact = self.artifact_path(run_id, name)
+                size = artifact.stat().st_size
+                entries.append({
+                    "name": name,
+                    "size_bytes": size,
+                    "sha256": _sha256(artifact),
+                    "media_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                    "chunk_limit_bytes": MCP_CHUNK_BYTES,
+                    "required_chunks": max(1, (size + MCP_CHUNK_BYTES - 1) // MCP_CHUNK_BYTES),
+                })
+            identity = {
+                "run_id": run_id,
+                "user_namespace": ns,
+                "state": state,
+                "gate_status": status.get("gate_status"),
+                "artifacts": [{key: item[key] for key in ("name", "size_bytes", "sha256")} for item in entries],
+            }
+            digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            return {
+                **{key: identity[key] for key in ("run_id", "user_namespace", "state", "gate_status")},
+                "artifacts": entries,
+                "artifact_count": len(entries),
+                "total_bytes": sum(item["size_bytes"] for item in entries),
+                "manifest_sha256": digest,
+                "evidence_note": "Bytes and SHA-256 are verifiable evidence; ACK is the Agent's declaration of saved artifacts.",
+            }
+
+    def get_handback_status(self, run_id: str) -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)
+            state = self._status(path).get("state")
+            if state in ("queued", "running"):
+                return {"handback_state": "not_ready", "manifest_sha256": None, "artifact_count": 0, "total_artifact_bytes": 0, "handback_ack": None}
+            if state not in ("completed", "blocked"):
+                return {"handback_state": "not_applicable", "manifest_sha256": None, "artifact_count": 0, "total_artifact_bytes": 0, "handback_ack": None}
+            manifest = self.artifact_manifest(run_id)
+            ack_path = path / "handback_ack.json"
+            ack = None
+            if ack_path.is_file() and not ack_path.is_symlink():
+                try:
+                    loaded = json.loads(ack_path.read_text(encoding="utf-8"))
+                    receipt_hash = loaded.get("ack_receipt_sha256") if isinstance(loaded, dict) else None
+                    receipt_body = {key: value for key, value in loaded.items() if key != "ack_receipt_sha256"} if isinstance(loaded, dict) else {}
+                    expected_hash = hashlib.sha256(json.dumps(receipt_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                    if isinstance(loaded, dict) and loaded.get("run_id") == run_id and loaded.get("user_namespace") == ns and loaded.get("client_saved_confirmed") is True and receipt_hash == expected_hash:
+                        ack = loaded
+                except (OSError, ValueError):
+                    pass
+            current = ack is not None and ack.get("manifest_sha256") == manifest["manifest_sha256"]
+            result = {
+                "handback_state": "acked" if current else "pending_ack",
+                "manifest_sha256": manifest["manifest_sha256"],
+                "artifact_count": manifest["artifact_count"],
+                "total_artifact_bytes": manifest["total_bytes"],
+                "handback_ack": ack if current else None,
+            }
+            if ack and not current:
+                result["previous_acked_manifest_sha256"] = ack["manifest_sha256"]
+            return result
+
+    def acknowledge_handback(self, run_id: str, *, manifest_sha256: str, client_saved_confirmed: bool, verified_artifacts=None, client_note: str = "") -> dict:
+        ns = self._namespace()
+        with self._user_lock(ns):
+            path = self._path(run_id)  # existence and namespace are checked before any ACK state
+            if not isinstance(manifest_sha256, str) or not manifest_sha256:
+                raise ContractError("INVALID_MANIFEST_SHA256", "[INVALID_MANIFEST_SHA256] manifest_sha256 must be a non-empty string")
+            if not isinstance(client_note, str) or len(client_note) > 1000:
+                raise ContractError("INVALID_CLIENT_NOTE", "[INVALID_CLIENT_NOTE] client_note must be a string of at most 1000 characters")
+            if is_synthetic_instance_only() and client_note:
+                raise ContractError("SYNTHETIC_INSTANCE_ONLY", "[SYNTHETIC_INSTANCE_ONLY] free-text handback notes are disabled on the synthetic-only instance")
+            if client_saved_confirmed is not True:
+                raise ContractError("HANDBACK_CLIENT_SAVE_NOT_CONFIRMED", "[HANDBACK_CLIENT_SAVE_NOT_CONFIRMED] Agent must confirm durable local save")
+            manifest = self.artifact_manifest(run_id)
+            if manifest_sha256 != manifest["manifest_sha256"]:
+                raise ContractError("HANDBACK_MANIFEST_MISMATCH", "[HANDBACK_MANIFEST_MISMATCH] manifest changed; verify and acknowledge the current version")
+            expected = [{key: item[key] for key in ("name", "size_bytes", "sha256")} for item in manifest["artifacts"]]
+            if verified_artifacts is not None:
+                if not isinstance(verified_artifacts, list) or len(verified_artifacts) != len(expected) or any(not isinstance(item, dict) or set(item) != {"name", "size_bytes", "sha256"} for item in verified_artifacts):
+                    raise ContractError("HANDBACK_ARTIFACT_VERIFICATION_FAILED", "[HANDBACK_ARTIFACT_VERIFICATION_FAILED] verified artifacts differ from manifest")
+                supplied = sorted(verified_artifacts, key=lambda item: str(item["name"]))
+                if any(type(item["size_bytes"]) is not int for item in supplied) or supplied != expected:
+                    raise ContractError("HANDBACK_ARTIFACT_VERIFICATION_FAILED", "[HANDBACK_ARTIFACT_VERIFICATION_FAILED] verified artifacts differ from manifest")
+            ack_path = path / "handback_ack.json"
+            current = self.get_handback_status(run_id)
+            if current["handback_state"] == "acked":
+                return {**current["handback_ack"], "handback_state": "acked", "idempotent_replay": True}
+            receipt = {
+                "run_id": run_id,
+                "user_namespace": ns,
+                "manifest_sha256": manifest_sha256,
+                "client_saved_confirmed": True,
+                "verified_artifact_count": len(expected) if verified_artifacts is not None else None,
+                "client_note": client_note,
+                "acked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            receipt["ack_receipt_sha256"] = hashlib.sha256(json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            _atomic_write_private_json(self._assert_contained(ack_path), receipt)
+            return {**receipt, "handback_state": "acked", "idempotent_replay": False}
+
     def artifact_path(self, run_id, name):
         run_dir = self._path(run_id)
         if is_synthetic_instance_only():
@@ -2329,6 +2475,40 @@ class TTERunner:
         if os.path.islink(candidate) or not resolved.is_file():
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable")
         return resolved
+
+    def read_artifact_snapshot(self, run_id: str, name: str, *, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = MCP_CHUNK_BYTES) -> dict:
+        """Read and encode one allowed artifact version under the namespace lock."""
+        ns = self._namespace()
+        with self._user_lock(ns):
+            if mode not in ("text", "json", "base64_chunk"):
+                raise ContractError("INVALID_EXPORT_MODE", "[INVALID_EXPORT_MODE] mode must be text, json, or base64_chunk")
+            if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
+                raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
+            raw = self.artifact_path(run_id, name).read_bytes()
+            size = len(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            common = {"artifact_name": artifact_name, "sha256": digest, "size_bytes": size}
+            if mode == "base64_chunk":
+                if offset > size:
+                    raise ContractError("INVALID_RANGE", "offset exceeds artifact size")
+                chunk = raw[offset:offset + limit]
+                next_offset = offset + len(chunk)
+                return {**common, "name": name, "offset": offset, "total_bytes": size, "next_offset": next_offset, "eof": next_offset >= size, "encoding": "base64", "data": base64.b64encode(chunk).decode("ascii")}
+            if mode == "json":
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise ContractError("ARTIFACT_NOT_JSON", "[ARTIFACT_NOT_JSON] Artifact is not valid UTF-8 JSON; use mode='base64_chunk'.") from exc
+                return {**common, "mode": "json", "truncated": False, "json": parsed}
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ContractError("ARTIFACT_NOT_TEXT", "[ARTIFACT_NOT_TEXT] Artifact is not valid UTF-8 text; use mode='base64_chunk'.") from exc
+            returned = decoded[:200000]
+            response = {**common, "mode": "text", "total_chars": len(decoded), "returned_chars": len(returned), "returned_bytes": len(returned.encode("utf-8")), "truncated": len(decoded) > 200000, "text": returned}
+            if response["truncated"]:
+                response.update(truncation_warning="Text is truncated at 200000 characters; use base64_chunk to verify the complete artifact.", recommended_mode="base64_chunk")
+            return response
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:

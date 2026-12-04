@@ -21,6 +21,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v
       - name: Test credential-bound multi-user MCP concurrency
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v
+      - name: Test MCP complete handback scope A
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v
       - name: Test protocol document export, MCP render tool, Stage-6 resources, and guided skill
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v
       - name: Test pure synthetic instance hard-lock, startup zero-purge, and volume isolation preflight
@@ -97,6 +99,7 @@ jobs:
               "render_tte_protocol_document", "validate_tte_protocol", "validate_ccw_protocol",
               "diagnose_tte_feasibility", "run_static_or_landmark_tte", "run_grace_period_ccw",
               "get_tte_run_status", "get_tte_result_summary", "export_tte_artifact",
+              "get_tte_artifact_manifest", "acknowledge_tte_handback",
               "benchmark_rct_and_negative_control",
           ):
               assert tool_name in mcp_body, tool_name

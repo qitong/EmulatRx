@@ -174,9 +174,9 @@ For full CLI flags, JSON field schemas, Web/MCP endpoints, and Python SDK signat
 
 ## 5. Agent MCP Suite, Multi-Tenant Upload Tickets & 3-Tier Evidence Ladder
 
-`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR] [--user-namespace SLUG]` and authenticated `POST /mcp` expose the same **16 canonical tools**, 6 legacy aliases, and **6 read-only resources** (for interactive 6-station researcher guidance with hard checkpoints, see [`skills/emulatrx-tte-guided/SKILL.md`](../emulatrx-tte-guided/SKILL.md)).
+`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR] [--user-namespace SLUG]` and authenticated `POST /mcp` expose the same **17 core tools**, 6 legacy aliases, and **6 read-only resources** (for interactive 6-station researcher guidance with hard checkpoints, see [`skills/emulatrx-tte-guided/SKILL.md`](../emulatrx-tte-guided/SKILL.md)). The registered 18th tool, `benchmark_rct_and_negative_control`, is execution-gated by `EMULATRX_ENABLE_BENCHMARKING`.
 
-Canonical tools (16): `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `render_tte_protocol_document`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_result_summary`, `export_tte_artifact`, `benchmark_rct_and_negative_control`.
+Canonical core tools (17): `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `render_tte_protocol_document`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_artifact_manifest`, `acknowledge_tte_handback`, `get_tte_result_summary`, `export_tte_artifact`.
 
 Legacy aliases that still resolve (6): `profile_cohort_session`, `start_user_cohort_tte`, `start_simulated_rct_tte`, `start_synthetic_tte`, `get_tte_run`, `read_tte_artifact`.
 
@@ -191,3 +191,5 @@ Read-only resources (6): `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schem
   3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion pull `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact`.
 
 When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason` (while `protocol_document.md` and `protocol_document.html` remain exportable for protocol audit).
+
+Run `python -m unittest discover -s tests -v` for the full local suite; the `service` CI job also runs `test_mcp_handback_scope_a.py` for manifest, chunk, and ACK boundaries. Test counts are reported by the runner rather than frozen in this skill.

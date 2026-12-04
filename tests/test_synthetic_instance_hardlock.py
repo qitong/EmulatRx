@@ -853,6 +853,26 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
             headers=self.web_auth,
         )
         self.assertEqual(bm.status_code, 200, bm.text)
+        manifest_resp = self.client.get(f"/api/runs/{user_run_id}/manifest", headers=self.web_auth)
+        self.assertEqual(manifest_resp.status_code, 200, manifest_resp.text)
+        manifest = manifest_resp.json()
+        self.assertIn("benchmark_result.json", [entry["name"] for entry in manifest["artifacts"]])
+        self.assertFalse(any("standardized_cohort.csv" in entry["name"] or "weighted_cohort.csv" in entry["name"] for entry in manifest["artifacts"]))
+        note_ack = self.client.post(
+            f"/api/runs/{user_run_id}/handback-ack",
+            json={"manifest_sha256": manifest["manifest_sha256"], "client_saved_confirmed": True, "client_note": "unreviewed free text"},
+            headers=self.web_auth,
+        )
+        self.assertEqual(note_ack.status_code, 403, note_ack.text)
+        self.assertEqual(note_ack.json()["code"], "SYNTHETIC_INSTANCE_ONLY")
+        self.assertFalse((self.runs_dir / user_run_id / "handback_ack.json").exists())
+        ack = self.client.post(
+            f"/api/runs/{user_run_id}/handback-ack",
+            json={"manifest_sha256": manifest["manifest_sha256"], "client_saved_confirmed": True},
+            headers=self.web_auth,
+        )
+        self.assertEqual(ack.status_code, 200, ack.text)
+        self.assertEqual(self.service.runner.get_handback_status(user_run_id)["handback_state"], "acked")
 
         # 2. Simulated cohort emits SYN-* rows under EMULATRX_SYNTHETIC_INSTANCE_ONLY=1
         sim_resp = self.client.post(
@@ -937,6 +957,23 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
         restarted_runner = TTERunner(self.runs_dir)
         for track_run_id in (user_run_id, sim_run_id, leg_run_id, ccw_run_id):
             self.assertEqual(restarted_runner.get(track_run_id)["state"], "completed")
+
+        # Scope-A sidecars remain usable across restart, and tampering still fails closed.
+        for sidecar, field, tampered in (
+            ("benchmark_result.json", "ipd_used", True),
+            ("handback_ack.json", "client_note", "unreviewed free text"),
+        ):
+            sidecar_path = self.runs_dir / user_run_id / sidecar
+            original = sidecar_path.read_bytes()
+            changed = json.loads(original)
+            changed[field] = tampered
+            sidecar_path.write_text(json.dumps(changed), encoding="utf-8")
+            try:
+                with self.assertRaisesRegex(ContractError, "SYNTHETIC_INSTANCE_ONLY"):
+                    restarted_runner.get(user_run_id)
+            finally:
+                sidecar_path.write_bytes(original)
+        self.assertEqual(restarted_runner.get_handback_status(user_run_id)["handback_state"], "acked")
 
         # Delete CAROLINA & FLAURA sessions -> 404
         for target_sid in (sid, flaura_sid):
