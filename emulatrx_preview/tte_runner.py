@@ -309,16 +309,63 @@ class TTERunner:
     def _assert_contained(self, path: Path) -> Path:
         """Reject symlink escapes. The resolved path must stay inside ``self.root``."""
         root = self.root.resolve()
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if os.path.islink(path):
+            raise ContractError(err_code, "symlink traversal blocked")
+        try:
+            lex_rel = path.relative_to(self.root)
+            cursor = self.root
+            for part in lex_rel.parts:
+                if part in ("", ".", ".."):
+                    raise ContractError(err_code, "unsafe relative segment blocked")
+                cursor = cursor / part
+                if os.path.islink(cursor):
+                    raise ContractError(err_code, "symlink traversal blocked")
+        except ValueError:
+            pass
         try:
             relative = path.resolve().relative_to(root)
         except ValueError as exc:
-            raise ContractError("PATH_TRAVERSAL_BLOCKED", "resolved path escaped the runs root") from exc
+            raise ContractError(err_code, "resolved path escaped the runs root") from exc
         cursor = root
         for part in relative.parts:
             cursor = cursor / part
             if cursor.is_symlink():
-                raise ContractError("PATH_TRAVERSAL_BLOCKED", "symlink traversal blocked")
+                raise ContractError(err_code, "symlink traversal blocked")
         return cursor
+
+    def _assert_run_artifact_contained(self, run_dir: Path, candidate: Path) -> Path:
+        """Walk every component from ``self.root`` and ``run_dir`` to ``candidate`` and reject any symlink or escape."""
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        self._assert_contained(run_dir)
+        try:
+            rel_lex = candidate.relative_to(run_dir)
+        except ValueError as exc:
+            raise ContractError(err_code, "artifact path escaped run directory") from exc
+        if not rel_lex.parts or any(part in ("", ".", "..") for part in rel_lex.parts):
+            raise ContractError(err_code, "invalid relative artifact path")
+        cursor = run_dir
+        for part in rel_lex.parts:
+            cursor = cursor / part
+            if os.path.islink(cursor):
+                raise ContractError(err_code, f"symlink component {part!r} blocked inside run directory")
+        resolved_run = run_dir.resolve()
+        resolved_cand = candidate.resolve()
+        try:
+            resolved_rel = resolved_cand.relative_to(resolved_run)
+        except ValueError as exc:
+            raise ContractError(err_code, "resolved artifact path escaped run directory") from exc
+        walk = resolved_run
+        for part in resolved_rel.parts:
+            walk = walk / part
+            if os.path.islink(walk):
+                raise ContractError(err_code, "symlink traversal blocked")
+        return resolved_cand
+
+    def _is_contained_regular_artifact(self, run_dir: Path, rel_name: str) -> bool:
+        target = run_dir / rel_name
+        self._assert_run_artifact_contained(run_dir, target)
+        return target.is_file() and not os.path.islink(target)
 
     def _user_dirs(self, ns: str) -> tuple[Path, Path]:
         """Return ``(sessions_dir, runs_dir)`` for a namespace.
@@ -1731,9 +1778,9 @@ class TTERunner:
                 raise RuntimeError("run artifacts exceed limit")
             status["artifact_bytes"] = total_bytes
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
             }
@@ -1825,9 +1872,9 @@ class TTERunner:
                 key=lambda item: str(item.relative_to(path)),
             )
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
             }
@@ -1929,12 +1976,12 @@ class TTERunner:
                 key=lambda item: str(item.relative_to(path)),
             )
             out_sha = {
-                str(p.relative_to(path)): _sha256(p)
+                p.relative_to(path).as_posix(): _sha256(p)
                 for p in files
-                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                if p.relative_to(path).as_posix() not in ("status.json", "preview_manifest.json", "run_manifest.json")
                 and not p.name.startswith(".status-")
                 and not p.name.startswith(".")
-                and str(p.relative_to(path)) not in ("bundle/standardized_cohort.csv", "bundle/weighted_cohort.csv")
+                and p.relative_to(path).as_posix() not in ("bundle/standardized_cohort.csv", "bundle/weighted_cohort.csv")
             }
             preview_man = {**base_man, "output_sha256": out_sha}
             unified_man = {
@@ -2171,7 +2218,7 @@ class TTERunner:
                 "curves/ccw_cif_curves.csv",
                 "curves/naive_cif_curves.csv",
             ]
-            return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "synthetic_tte":
             names = [
                 "protocol.json",
@@ -2201,14 +2248,16 @@ class TTERunner:
                 "estimates/audit_report.md",
                 "estimates/run_manifest.json",
             ]
-            curve_dir = path / "estimates" / "curves"
-            if curve_dir.is_dir():
+            est_dir = path / "estimates"
+            curve_dir = est_dir / "curves"
+            if est_dir.is_dir() and not os.path.islink(est_dir) and curve_dir.is_dir() and not os.path.islink(curve_dir):
+                self._assert_run_artifact_contained(path, curve_dir)
                 names.extend(
                     f"estimates/curves/{p.name}"
                     for p in sorted(curve_dir.glob("*.csv"))
                     if p.is_file() and not p.is_symlink()
                 )
-            return [name for name in names if (path / name).is_file() and not (path / name).is_symlink()]
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
@@ -2238,27 +2287,40 @@ class TTERunner:
         ]
         if kind == "simulated_cohort_tte":
             candidates.extend(["bundle/cohort.csv", "bundle/weighted_cohort.csv"])
-        curve_dir = path / "bundle" / "curves"
-        if curve_dir.is_dir():
+        bdir = path / "bundle"
+        curve_dir = bdir / "curves"
+        if bdir.is_dir() and not os.path.islink(bdir) and curve_dir.is_dir() and not os.path.islink(curve_dir):
+            self._assert_run_artifact_contained(path, curve_dir)
             candidates.extend(
                 f"bundle/curves/{p.name}"
                 for p in sorted(curve_dir.glob("*.csv"))
                 if p.is_file() and not p.is_symlink()
             )
-        return [name for name in candidates if (path / name).is_file() and not (path / name).is_symlink()]
+        return [name for name in candidates if self._is_contained_regular_artifact(path, name)]
 
     def artifact_path(self, run_id, name):
+        run_dir = self._path(run_id)
+        if is_synthetic_instance_only():
+            verify_synthetic_run_dir(run_dir)
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if not isinstance(name, str) or not name or name.startswith("/"):
+            raise ContractError(err_code, "invalid artifact path")
+        parts = Path(name).parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            raise ContractError(err_code, "invalid artifact path")
+        candidate = run_dir / name
+        resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable for this run")
-        path = self._path(run_id) / name
-        if path.is_symlink() or not path.is_file():
+        if os.path.islink(candidate) or not resolved.is_file():
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable")
-        return path
+        return resolved
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
             raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
         path = self.artifact_path(run_id, name)
+        self._assert_contained(path)
         size = path.stat().st_size
         if offset > size:
             raise ContractError("INVALID_RANGE", "offset exceeds artifact size")

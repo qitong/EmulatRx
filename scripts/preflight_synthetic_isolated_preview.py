@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read-only preflight, postcheck, and rollback helper for isolated synthetic preview (:8614).
 
-Guarantees zero mutations on legacy ``/opt/emulatrx-preview`` and never reads inside
-any ``secrets/`` or cohort files. Exits ``0`` on pass and ``2`` on any isolation or
-drift violation.
+Guarantees zero mutations on legacy ``/opt/emulatrx-preview`` and never opens or reads inside
+any ``secrets/`` or cohort files (strict ``os.lstat`` metadata inspection only). Exits ``0``
+on pass and ``2`` on any isolation, secret-source, or legacy volume drift violation.
 """
 
 from __future__ import annotations
@@ -14,13 +14,52 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import sys
 import urllib.error
 import urllib.request
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from emulatrx_preview.isolation_guard import forbidden_legacy_roots
+except Exception:  # pragma: no cover - standalone fallback with identical semantics
+    def forbidden_legacy_roots(env: dict[str, str] | None = None) -> list[str]:
+        src = env if env is not None else os.environ
+        ordered: list[str] = ["/opt/emulatrx-preview"]
+        extra = src.get("EMULATRX_FORBIDDEN_LEGACY_ROOTS", "")
+        for item in extra.split(os.pathsep):
+            cleaned = item.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+        return ordered
+
+
 FORBIDDEN_PORTS = frozenset({8600, 8601, 8602})
 ALWAYS_FORBIDDEN_LEGACY = Path("/opt/emulatrx-preview")
 ROLLBACK_COMMAND = "docker compose -p emulatrx-synth-8614 -f compose.synthetic-isolated.yaml down --remove-orphans"
+_OS_ROOT_ANCESTOR_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
+_LEGACY_SECRET_FILENAMES = (
+    "web_password",
+    "mcp_token",
+    "mcp_user_tokens.json",
+    "llm_api_key",
+)
+_FORBIDDEN_SYNTH_SECRET_FILENAMES = (
+    "mcp_user_tokens.json",
+    "llm_api_key",
+)
+_SNAPSHOT_COMPARE_FIELDS = (
+    "exists",
+    "is_symlink",
+    "st_dev",
+    "st_ino",
+    "st_mode",
+    "st_mtime_ns",
+    "st_ctime_ns",
+)
 
 
 def _expanded_paths(raw_path: Path) -> set[Path]:
@@ -47,6 +86,23 @@ def _overlaps(a: Path, b: Path) -> bool:
     return a == b or b in a.parents or a in b.parents
 
 
+def _find_symlink_component(raw_path: Path) -> Path | None:
+    """Return the first symlink component along ``raw_path`` (including dangling leaf symlinks)."""
+    lexical = Path(os.path.abspath(os.path.expanduser(str(raw_path))))
+    parts = lexical.parts
+    if not parts:
+        return None
+    cursor = Path(parts[0])
+    for idx in range(1, len(parts)):
+        cursor = cursor / parts[idx]
+        is_strict_ancestor = idx < len(parts) - 1
+        if is_strict_ancestor and cursor in _OS_ROOT_ANCESTOR_SYMLINKS:
+            continue
+        if os.path.islink(cursor):
+            return cursor
+    return None
+
+
 def _lstat_snapshot(target: Path) -> dict:
     expanded = Path(os.path.abspath(os.path.expanduser(str(target))))
     if not os.path.lexists(expanded):
@@ -71,6 +127,42 @@ def _lstat_snapshot(target: Path) -> dict:
         "st_mtime_ns": int(st.st_mtime_ns),
         "st_ctime_ns": int(st.st_ctime_ns),
     }
+
+
+def _collect_forbidden_legacy_paths(
+    legacy_root: Path,
+    legacy_data_dir: Path,
+    legacy_secrets_dir: Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Build complete forbidden legacy path list and secrets-dir list sharing ``EMULATRX_FORBIDDEN_LEGACY_ROOTS``."""
+    ordered_paths: list[Path] = []
+    ordered_secrets_dirs: list[Path] = []
+    extra_roots: list[Path] = []
+
+    def _add_path(p: Path) -> None:
+        if p not in ordered_paths:
+            ordered_paths.append(p)
+
+    def _add_sec(p: Path) -> None:
+        if p not in ordered_secrets_dirs:
+            ordered_secrets_dirs.append(p)
+
+    for p in (legacy_root, legacy_data_dir, legacy_secrets_dir):
+        _add_path(p)
+    _add_sec(legacy_secrets_dir)
+
+    for raw_root in forbidden_legacy_roots(env=env):
+        rp = Path(raw_root)
+        _add_path(rp)
+        _add_path(rp / "data")
+        _add_path(rp / "secrets")
+        _add_sec(rp / "secrets")
+        if rp != ALWAYS_FORBIDDEN_LEGACY and rp != legacy_root and rp not in extra_roots:
+            extra_roots.append(rp)
+
+    return ordered_paths, ordered_secrets_dirs, extra_roots
 
 
 def _check_port_available(bind_ip: str, port: int) -> str | None:
@@ -107,10 +199,16 @@ def _check_disjoint(synth_path: Path, legacy_paths: list[Path]) -> list[str]:
     for sp in synth_set:
         if os.path.lexists(sp):
             try:
-                st = os.stat(sp)
-                synth_inodes.add((st.st_dev, st.st_ino))
+                lst = os.lstat(sp)
+                synth_inodes.add((int(lst.st_dev), int(lst.st_ino)))
             except OSError:
                 pass
+            if os.path.exists(sp):
+                try:
+                    st = os.stat(sp)
+                    synth_inodes.add((int(st.st_dev), int(st.st_ino)))
+                except OSError:
+                    pass
 
     for leg in legacy_paths:
         leg_set = _expanded_paths(leg)
@@ -121,12 +219,150 @@ def _check_disjoint(synth_path: Path, legacy_paths: list[Path]) -> list[str]:
         for lp in leg_set:
             if os.path.lexists(lp):
                 try:
-                    lst = os.stat(lp)
-                    if (lst.st_dev, lst.st_ino) in synth_inodes:
+                    llst = os.lstat(lp)
+                    if (int(llst.st_dev), int(llst.st_ino)) in synth_inodes:
                         errors.append(f"synthetic path {synth_path} shares inode with legacy path {leg}")
                 except OSError:
                     pass
+                if os.path.exists(lp):
+                    try:
+                        lst = os.stat(lp)
+                        if (int(lst.st_dev), int(lst.st_ino)) in synth_inodes:
+                            errors.append(f"synthetic path {synth_path} shares inode with legacy path {leg}")
+                    except OSError:
+                        pass
     return errors
+
+
+def _validate_synth_secrets(
+    synth_secrets_dir: Path,
+    forbidden_paths: list[Path],
+    legacy_secrets_dirs: list[Path],
+) -> list[str]:
+    """Validate synthetic secret directory & files strictly via ``os.lstat`` metadata (never reads contents)."""
+    errors: list[str] = []
+    sec_dir = Path(os.path.abspath(os.path.expanduser(str(synth_secrets_dir))))
+    web_pw = sec_dir / "web_password"
+    mcp_tok = sec_dir / "mcp_token"
+
+    # 1. Walk every ancestor/component and target secret path for symlinks (including broken symlinks).
+    for target in (
+        sec_dir,
+        web_pw,
+        mcp_tok,
+        *(sec_dir / fname for fname in _FORBIDDEN_SYNTH_SECRET_FILENAMES),
+    ):
+        sym = _find_symlink_component(target)
+        if sym is not None:
+            errors.append(
+                f"SECRET_PATH_SYMLINK: synthetic secret path {target} contains symlink component {sym}"
+            )
+
+    if os.path.lexists(sec_dir) and not os.path.islink(sec_dir):
+        try:
+            dir_st = os.lstat(sec_dir)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                errors.append(f"SECRET_PATH_INVALID: synth_secrets_dir {sec_dir} exists and is not a directory")
+            else:
+                with os.scandir(sec_dir) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            errors.append(
+                                f"SECRET_PATH_SYMLINK: entry {entry.path} inside synth_secrets_dir is a symlink"
+                            )
+        except OSError as exc:
+            errors.append(f"SECRET_PATH_INVALID: unable to inspect synth_secrets_dir {sec_dir}: {exc}")
+
+    # 2. Reject forbidden multi-tenant or LLM secret files inside synthetic secrets directory.
+    for forb_name in _FORBIDDEN_SYNTH_SECRET_FILENAMES:
+        forb_target = sec_dir / forb_name
+        if os.path.lexists(forb_target):
+            errors.append(
+                f"FORBIDDEN_SYNTH_SECRET: {forb_target} must not exist in isolated synthetic secrets directory"
+            )
+
+    # 3. Lexical, symlink-expanded, and resolved ancestor/descendant overlap against all forbidden roots.
+    for target in (sec_dir, web_pw, mcp_tok):
+        t_set = _expanded_paths(target)
+        for leg in forbidden_paths:
+            l_set = _expanded_paths(leg)
+            for tp in t_set:
+                for lp in l_set:
+                    if _overlaps(tp, lp):
+                        errors.append(
+                            f"SECRET_PATH_OVERLAP: synthetic secret path {target} overlaps forbidden legacy path {leg}"
+                        )
+
+    # 4. Metadata-only (st_dev, st_ino) hardlink/inode overlap check via os.lstat ONLY (zero file reads).
+    legacy_inodes: dict[tuple[int, int], str] = {}
+    for leg in forbidden_paths:
+        for lp in _expanded_paths(leg):
+            if os.path.lexists(lp):
+                try:
+                    lst = os.lstat(lp)
+                    legacy_inodes.setdefault((int(lst.st_dev), int(lst.st_ino)), str(lp))
+                except OSError:
+                    pass
+
+    for lsec in legacy_secrets_dirs:
+        lsec_abs = Path(os.path.abspath(os.path.expanduser(str(lsec))))
+        for sname in _LEGACY_SECRET_FILENAMES:
+            cand = lsec_abs / sname
+            if os.path.lexists(cand):
+                try:
+                    cst = os.lstat(cand)
+                    legacy_inodes.setdefault((int(cst.st_dev), int(cst.st_ino)), str(cand))
+                except OSError:
+                    pass
+                if os.path.islink(cand) and os.path.exists(cand):
+                    try:
+                        rst = os.stat(cand)
+                        legacy_inodes.setdefault((int(rst.st_dev), int(rst.st_ino)), str(cand))
+                    except OSError:
+                        pass
+
+    synth_candidates: list[Path] = [sec_dir, web_pw, mcp_tok]
+    if os.path.lexists(sec_dir) and not os.path.islink(sec_dir):
+        try:
+            if stat.S_ISDIR(os.lstat(sec_dir).st_mode):
+                with os.scandir(sec_dir) as it:
+                    for entry in it:
+                        ep = Path(entry.path)
+                        if ep not in synth_candidates:
+                            synth_candidates.append(ep)
+        except OSError:
+            pass
+
+    seen_secret_file_inodes: dict[tuple[int, int], Path] = {}
+    for cand in synth_candidates:
+        if not os.path.lexists(cand):
+            continue
+        try:
+            cst = os.lstat(cand)
+        except OSError as exc:
+            errors.append(f"SECRET_PATH_INVALID: failed lstat on {cand}: {exc}")
+            continue
+        if cand in (web_pw, mcp_tok) and not os.path.islink(cand) and not stat.S_ISREG(cst.st_mode):
+            errors.append(f"SECRET_PATH_INVALID: secret path {cand} exists and is not a regular file")
+        key = (int(cst.st_dev), int(cst.st_ino))
+        if key in legacy_inodes:
+            errors.append(
+                f"SECRET_INODE_OVERLAP: synthetic secret path {cand} shares (st_dev, st_ino) with legacy path {legacy_inodes[key]}"
+            )
+        if cand in (web_pw, mcp_tok) and not os.path.islink(cand):
+            prev = seen_secret_file_inodes.get(key)
+            if prev is not None and prev != cand:
+                errors.append(
+                    f"SECRET_INODE_OVERLAP: synthetic secrets {prev} and {cand} must not share the same inode"
+                )
+            seen_secret_file_inodes[key] = cand
+
+    # Deduplicate while preserving deterministic order.
+    deduped: list[str] = []
+    for err in errors:
+        if err not in deduped:
+            deduped.append(err)
+    return deduped
 
 
 def _check_allowed_hosts(raw_hosts: str) -> list[str]:
@@ -165,29 +401,24 @@ def _check_synth_data_blank(synth_data_dir: Path) -> list[str]:
 def run_preflight(args: argparse.Namespace) -> int:
     synth_root = args.synth_root
     synth_data_dir = args.synth_data_dir or (synth_root / "data")
+    synth_secrets_dir = args.synth_secrets_dir or (synth_root / "secrets")
     legacy_root = args.legacy_root
     legacy_data_dir = args.legacy_data_dir or (legacy_root / "data")
+    legacy_secrets_dir = args.legacy_secrets_dir or (legacy_root / "secrets")
 
-    violations: list[str] = []
-    port_err = _check_port_available(args.bind_ip, args.port)
-    if port_err:
-        violations.append(port_err)
+    forb_legacy, legacy_sec_dirs, extra_roots = _collect_forbidden_legacy_paths(
+        legacy_root,
+        legacy_data_dir,
+        legacy_secrets_dir,
+    )
 
-    forb_legacy = [legacy_root, legacy_data_dir]
-    if ALWAYS_FORBIDDEN_LEGACY not in forb_legacy:
-        forb_legacy.append(ALWAYS_FORBIDDEN_LEGACY)
-    violations.extend(_check_disjoint(synth_root, forb_legacy))
-    violations.extend(_check_disjoint(synth_data_dir, forb_legacy))
-
-    if synth_root != synth_data_dir and not (
-        _expanded_paths(synth_root) & set(synth_data_dir.resolve(strict=False).parents)
-        or synth_root in synth_data_dir.parents
-    ):
-        # Allow custom disjoint --synth-data-dir as long as it also passed legacy disjointness above.
-        pass
-
-    violations.extend(_check_allowed_hosts(args.allowed_hosts))
-    violations.extend(_check_synth_data_blank(synth_data_dir))
+    # Capture aggregate directory lstat snapshots first (zero file reads, zero secret filenames).
+    extra_snapshots: dict[str, dict] = {}
+    for er in extra_roots:
+        er_key = str(Path(os.path.abspath(os.path.expanduser(str(er)))))
+        extra_snapshots[er_key] = _lstat_snapshot(er)
+        extra_snapshots[f"{er_key}/data"] = _lstat_snapshot(er / "data")
+        extra_snapshots[f"{er_key}/secrets"] = _lstat_snapshot(er / "secrets")
 
     baseline_doc = {
         "schema": "emulatrx-synth-isolated-baseline-v1",
@@ -196,11 +427,25 @@ def run_preflight(args: argparse.Namespace) -> int:
         "bind_ip": args.bind_ip,
         "synth_root": str(Path(os.path.abspath(os.path.expanduser(str(synth_root))))),
         "synth_data_dir": str(Path(os.path.abspath(os.path.expanduser(str(synth_data_dir))))),
+        "synth_secrets_dir": str(Path(os.path.abspath(os.path.expanduser(str(synth_secrets_dir))))),
         "legacy_snapshots": {
             "legacy_root": _lstat_snapshot(legacy_root),
             "legacy_data_dir": _lstat_snapshot(legacy_data_dir),
+            "legacy_secrets_dir": _lstat_snapshot(legacy_secrets_dir),
+            "extra_forbidden_roots": extra_snapshots,
         },
     }
+
+    violations: list[str] = []
+    port_err = _check_port_available(args.bind_ip, args.port)
+    if port_err:
+        violations.append(port_err)
+
+    violations.extend(_check_disjoint(synth_root, forb_legacy))
+    violations.extend(_check_disjoint(synth_data_dir, forb_legacy))
+    violations.extend(_validate_synth_secrets(synth_secrets_dir, forb_legacy, legacy_sec_dirs))
+    violations.extend(_check_allowed_hosts(args.allowed_hosts))
+    violations.extend(_check_synth_data_blank(synth_data_dir))
 
     if violations:
         payload = {
@@ -286,17 +531,60 @@ def run_postcheck(args: argparse.Namespace) -> int:
 
     violations: list[str] = []
     snaps = baseline.get("legacy_snapshots") if isinstance(baseline, dict) else None
-    if not isinstance(snaps, dict) or "legacy_root" not in snaps or "legacy_data_dir" not in snaps:
-        violations.append("baseline JSON is missing legacy_snapshots.legacy_root / legacy_data_dir")
+    required_snap_keys = ("legacy_root", "legacy_data_dir", "legacy_secrets_dir")
+    if not isinstance(snaps, dict) or any(k not in snaps for k in required_snap_keys):
+        violations.append(
+            "baseline JSON is missing legacy_snapshots.legacy_root / legacy_data_dir / legacy_secrets_dir"
+        )
     else:
-        for key in ("legacy_root", "legacy_data_dir"):
+        for key in required_snap_keys:
             expected = snaps[key]
             current = _lstat_snapshot(Path(expected["path"]))
-            for field in ("exists", "is_symlink", "st_dev", "st_ino", "st_mtime_ns", "st_ctime_ns"):
+            for field in _SNAPSHOT_COMPARE_FIELDS:
                 if current.get(field) != expected.get(field):
                     violations.append(
                         f"LEGACY_VOLUME_DRIFT on {key} ({expected['path']}): {field} changed from {expected.get(field)!r} to {current.get(field)!r}"
                     )
+        extra_snaps = snaps.get("extra_forbidden_roots")
+        if isinstance(extra_snaps, dict):
+            for extra_key, expected in sorted(extra_snaps.items()):
+                if not isinstance(expected, dict) or "path" not in expected:
+                    continue
+                current = _lstat_snapshot(Path(expected["path"]))
+                for field in _SNAPSHOT_COMPARE_FIELDS:
+                    if current.get(field) != expected.get(field):
+                        violations.append(
+                            f"LEGACY_VOLUME_DRIFT on extra_forbidden_root {extra_key}: {field} changed from {expected.get(field)!r} to {current.get(field)!r}"
+                        )
+
+        base_legacy_root = Path(snaps["legacy_root"]["path"])
+        base_legacy_data = Path(snaps["legacy_data_dir"]["path"])
+        base_legacy_secrets = Path(snaps["legacy_secrets_dir"]["path"])
+        forb_legacy, legacy_sec_dirs, _extra = _collect_forbidden_legacy_paths(
+            base_legacy_root,
+            base_legacy_data,
+            base_legacy_secrets,
+        )
+
+        synth_root_post = (
+            Path(baseline["synth_root"])
+            if isinstance(baseline, dict) and isinstance(baseline.get("synth_root"), str)
+            else args.synth_root
+        )
+        synth_data_post = args.synth_data_dir or (
+            Path(baseline["synth_data_dir"])
+            if isinstance(baseline, dict) and isinstance(baseline.get("synth_data_dir"), str)
+            else (synth_root_post / "data")
+        )
+        synth_secrets_post = args.synth_secrets_dir or (
+            Path(baseline["synth_secrets_dir"])
+            if isinstance(baseline, dict) and isinstance(baseline.get("synth_secrets_dir"), str)
+            else (synth_root_post / "secrets")
+        )
+
+        violations.extend(_check_disjoint(synth_root_post, forb_legacy))
+        violations.extend(_check_disjoint(synth_data_post, forb_legacy))
+        violations.extend(_validate_synth_secrets(synth_secrets_post, forb_legacy, legacy_sec_dirs))
 
     if args.healthz_url:
         code, body_json, raw_txt = _fetch_json_url(args.healthz_url)
@@ -365,8 +653,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bind-ip", default="127.0.0.1")
     parser.add_argument("--synth-root", type=Path, default=Path("/opt/emulatrx-synth-preview-8614"))
     parser.add_argument("--synth-data-dir", type=Path, default=None)
+    parser.add_argument("--synth-secrets-dir", type=Path, default=None)
     parser.add_argument("--legacy-root", type=Path, default=Path("/opt/emulatrx-preview"))
     parser.add_argument("--legacy-data-dir", type=Path, default=None)
+    parser.add_argument("--legacy-secrets-dir", type=Path, default=None)
     parser.add_argument(
         "--allowed-hosts",
         default=os.environ.get("EMULATRX_SYNTH_ALLOWED_HOSTS", "127.0.0.1:8614"),

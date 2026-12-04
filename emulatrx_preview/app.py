@@ -42,6 +42,7 @@ from .isolation_guard import (
     is_startup_purge_disabled,
     is_synthetic_instance_only,
     validate_synthetic_instance_env,
+    verify_synthetic_run_dir,
 )
 from .mcp_tools import benchmark_from_payload, detect_missing_clinical_semantics_from_profile, register_tools
 from .tte_runner import TTERunner
@@ -78,7 +79,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError) -> JSONResponse:
-    if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
         status_http = 403
     elif exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
         status_http = 422
@@ -886,7 +887,7 @@ async def api_get_dual_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
     except (OSError, ValueError):
@@ -927,6 +928,7 @@ _SUBJECT_ERROR_STATUS = {
     "SUBJECT_TRAJECTORY_NOT_FOUND": 404,
     "PROTOCOL_SHA256_MISMATCH": 422,
     "SYNTHETIC_ONLY_VIOLATION": 422,
+    "SYNTHETIC_INSTANCE_ONLY": 403,
     "PATH_TRAVERSAL_BLOCKED": 422,
     "CCW_TRAJECTORY_SOURCE_MISSING": 404,
     "CCW_TRAJECTORY_DRIFT": 422,
@@ -954,6 +956,8 @@ def _ccw_run_dir_for_subject_view(run_id: str) -> Path:
         run_dir = runner._path(run_id)  # noqa: SLF001 - namespace-scoped containment
     except ContractError:
         raise
+    if is_synthetic_instance_only():
+        verify_synthetic_run_dir(run_dir)
     status_path = run_dir / "status.json"
     if status_path.is_symlink() or not status_path.is_file():
         raise ContractError("RUN_NOT_FOUND", "运行不存在或已清除。")
@@ -1102,7 +1106,7 @@ async def show_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("运行不存在或已过期。", status=404)
     except (OSError, ValueError):
@@ -1115,16 +1119,18 @@ async def show_run(request):
 
 async def show_cohort(request):
     try:
-        result = runner.get(request.path_params["run_id"])
+        run_id = request.path_params["run_id"]
+        result = runner.get(run_id)
         if result["state"] not in ("completed", "blocked"):
             return page("队列尚未生成。", status=409)
+        runner.artifact_path(run_id, "cohort/cohort.csv")
         raw_page = request.query_params.get("page", "1")
         if not raw_page.isascii() or not raw_page.isdecimal():
             raise ValueError("invalid page")
         page_number = int(raw_page)
         return page(cohort_view(result, runner.root, page_number))
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("队列页不存在。", status=404)
     except (OSError, ValueError):
@@ -1157,7 +1163,7 @@ async def show_report(request):
             response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
         return response
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("报告不存在或已过期。", status=404)
     except (OSError, ValueError):
@@ -1168,7 +1174,7 @@ async def download_artifact(request):
     try:
         path = runner.artifact_path(request.path_params["run_id"], request.path_params["name"])
     except ContractError as exc:
-        if exc.code == "SYNTHETIC_INSTANCE_ONLY":
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)
     except (OSError, ValueError):

@@ -907,13 +907,17 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             proto_dict = run_view.get("normalized_protocol")
             if not isinstance(proto_dict, dict):
                 for p_cand in proto_candidates:
-                    if p_cand.is_file() and not p_cand.is_symlink():
-                        proto_dict = json.loads(p_cand.read_text(encoding="utf-8"))
-                        break
+                    if os.path.lexists(p_cand):
+                        runner._assert_run_artifact_contained(run_dir, p_cand)
+                        if p_cand.is_file():
+                            proto_dict = json.loads(p_cand.read_text(encoding="utf-8"))
+                            break
             if not isinstance(proto_dict, dict):
                 raise ContractError("PROTOCOL_NOT_READY", "Run has not materialized normalized_protocol.json yet")
 
             ing_path = run_dir / "bundle" / "ingest_manifest.json"
+            if os.path.lexists(ing_path):
+                runner._assert_run_artifact_contained(run_dir, ing_path)
             eff_ingest = (
                 json.loads(ing_path.read_text(encoding="utf-8"))
                 if ing_path.is_file() and not ing_path.is_symlink()
@@ -921,6 +925,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             )
             status_disk = runner._status(run_dir)
             rct_path = run_dir / "target_rct.json"
+            if os.path.lexists(rct_path):
+                runner._assert_run_artifact_contained(run_dir, rct_path)
             eff_rct = (
                 json.loads(rct_path.read_text(encoding="utf-8"))
                 if rct_path.is_file() and not rct_path.is_symlink()
@@ -935,14 +941,18 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             )
             md_disk = run_dir / "protocol_document.md"
             html_disk = run_dir / "protocol_document.html"
-            if md_disk.is_file() and not md_disk.is_symlink():
-                md_raw = md_disk.read_bytes()
-                bundle["markdown"] = md_raw.decode("utf-8")
-                bundle["markdown_sha256"] = hashlib.sha256(md_raw).hexdigest()
-            if html_disk.is_file() and not html_disk.is_symlink():
-                html_raw = html_disk.read_bytes()
-                bundle["html"] = html_raw.decode("utf-8")
-                bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
+            if os.path.lexists(md_disk):
+                runner._assert_run_artifact_contained(run_dir, md_disk)
+                if md_disk.is_file():
+                    md_raw = md_disk.read_bytes()
+                    bundle["markdown"] = md_raw.decode("utf-8")
+                    bundle["markdown_sha256"] = hashlib.sha256(md_raw).hexdigest()
+            if os.path.lexists(html_disk):
+                runner._assert_run_artifact_contained(run_dir, html_disk)
+                if html_disk.is_file():
+                    html_raw = html_disk.read_bytes()
+                    bundle["html"] = html_raw.decode("utf-8")
+                    bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
         elif protocol is not None:
             schema, _design_norm, _src_norm, norm_proto = _normalize_any_protocol(protocol)
             proto_rct = (
@@ -1532,6 +1542,16 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         }
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
+        err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
+        if (
+            not isinstance(artifact_name, str)
+            or not artifact_name
+            or artifact_name.startswith("/")
+            or any(p in ("", ".", "..") for p in Path(artifact_name).parts)
+        ):
+            raise ContractError(err_code, "invalid artifact path")
+        if status.get("state") not in ("completed", "blocked"):
+            raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
         name = artifact_name
         if status.get("kind") == "grace_period_ccw" and name in aliases and not (root / name).is_file():
             name = aliases[name]
@@ -1548,16 +1568,29 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             bundle = root / "bundle"
             estimates = root / "estimates"
             for folder in (root, bundle, estimates):
+                if os.path.lexists(folder):
+                    if folder != root:
+                        runner._assert_run_artifact_contained(root, folder)
                 candidate = folder / name
-                if candidate.is_file() and not candidate.is_symlink():
-                    return candidate
-            if name == "report.html" and (root / "dualmode_report.html").is_file() and not (root / "dualmode_report.html").is_symlink():
-                return root / "dualmode_report.html"
+                if os.path.lexists(candidate):
+                    resolved_cand = runner._assert_run_artifact_contained(root, candidate)
+                    if resolved_cand.is_file():
+                        return resolved_cand
+            if name == "report.html" and os.path.lexists(root / "dualmode_report.html"):
+                resolved_dm = runner._assert_run_artifact_contained(root, root / "dualmode_report.html")
+                if resolved_dm.is_file():
+                    return resolved_dm
             if name == "cif_curves.csv":
-                curves = sorted((bundle / "curves").glob("*.csv")) if (bundle / "curves").is_dir() else sorted((estimates / "curves").glob("*.csv"))
+                curves: list[Path] = []
+                for cdir in (bundle / "curves", estimates / "curves"):
+                    if os.path.lexists(cdir):
+                        runner._assert_run_artifact_contained(root, cdir)
+                        if cdir.is_dir():
+                            curves = sorted(cdir.glob("*.csv"))
+                            break
                 if not curves:
                     raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: cif curves are unavailable")
-                return curves[0]
+                return runner._assert_run_artifact_contained(root, curves[0])
         return runner.artifact_path(run_id, name)
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
@@ -1664,11 +1697,16 @@ def load_run_weights(runner, run_id: str):
     import pandas as pd
 
     path = runner._path(run_id)
+    if is_synthetic_instance_only():
+        verify_synthetic_run_dir(path)
     for relative in ("diagnostics/weighted_cohort.csv", "bundle/weighted_cohort.csv"):
         candidate = path / relative
-        if not candidate.is_file():
+        if not os.path.lexists(candidate):
             continue
-        frame = pd.read_csv(candidate)
+        resolved = runner._assert_run_artifact_contained(path, candidate)
+        if not resolved.is_file():
+            continue
+        frame = pd.read_csv(resolved)
         for column in ("analysis_weight", "normalized_weight", "raw_weight"):
             if column in frame.columns:
                 return frame, frame[column].to_numpy(dtype=float)

@@ -808,10 +808,7 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
             json={
                 "source_mode": "synthetic_only",
                 "scenario": "null_effect",
-                "grace_period_days": 60,
-                "period_length_days": 10,
-                "max_followup_days": 180,
-                "cases": 400,
+                "cases": 300,
                 "bootstrap_iterations": 10,
                 "seed": 20261130,
             },
@@ -829,15 +826,201 @@ class SyntheticInstanceHardlockServiceTests(unittest.TestCase):
         )
         self.assertEqual(subj_det.status_code, 200, subj_det.text)
 
-        # Verify container restart (re-instantiating TTERunner on populated synthetic volume) succeeds!
+        # Verify protocol document rendering + artifact downloads across ALL 4 synthetic tracks!
+        for track_run_id, sample_art in (
+            (user_run_id, "preview_manifest.json"),
+            (sim_run_id, "bundle/cohort.csv"),
+            (leg_run_id, "cohort/cohort.csv"),
+            (ccw_run_id, "ccw_estimates.json"),
+        ):
+            with self.subTest(track_run_id=track_run_id):
+                pdoc = self.mcp_rpc(
+                    "tools/call",
+                    {"name": "render_tte_protocol_document", "arguments": {"run_id": track_run_id}},
+                )
+                self.assertFalse(pdoc.json()["result"].get("isError"), pdoc.text)
+                art_http = self.client.get(
+                    f"/runs/{track_run_id}/artifacts/{sample_art}",
+                    headers=self.web_auth,
+                )
+                self.assertEqual(art_http.status_code, 200, art_http.text)
+                art_mcp = self.mcp_rpc(
+                    "tools/call",
+                    {"name": "export_tte_artifact", "arguments": {"run_id": track_run_id, "artifact_name": sample_art}},
+                )
+                self.assertFalse(art_mcp.json()["result"].get("isError"), art_mcp.text)
+                read_mcp = self.mcp_rpc(
+                    "tools/call",
+                    {"name": "read_tte_artifact", "arguments": {"run_id": track_run_id, "name": sample_art}},
+                )
+                self.assertFalse(read_mcp.json()["result"].get("isError"), read_mcp.text)
+
+        # Verify container restart (re-instantiating TTERunner on populated synthetic volume) succeeds across all 4 tracks!
         restarted_runner = TTERunner(self.runs_dir)
-        self.assertEqual(restarted_runner.get(user_run_id)["state"], "completed")
+        for track_run_id in (user_run_id, sim_run_id, leg_run_id, ccw_run_id):
+            self.assertEqual(restarted_runner.get(track_run_id)["state"], "completed")
 
         # Delete CAROLINA & FLAURA sessions -> 404
         for target_sid in (sid, flaura_sid):
             del_r = self.client.delete(f"/api/cohorts/{target_sid}", headers=self.web_auth)
             self.assertEqual(del_r.status_code, 200)
             self.assertEqual(self.client.get(f"/api/cohorts/{target_sid}", headers=self.web_auth).status_code, 404)
+
+    def test_forged_real_id_run_tampered_cohort_extra_file_and_intermediate_symlink_fail_closed(self):
+        import hashlib
+
+        # Start from legitimate completed synthetic_tte AND built-in SYN-* user_cohort runs
+        form_vals = default_fields(DEFAULT_PROTOCOL)
+        form_vals["cases"] = "300"
+        form_vals["bootstrap_iterations"] = "20"
+        leg_resp = self.client.post("/runs", data=form_vals, headers=self.web_auth, follow_redirects=False)
+        self.assertEqual(leg_resp.status_code, 303, leg_resp.text)
+        base_syn_rid = leg_resp.headers["location"].rsplit("/", 1)[-1]
+        self.assertEqual(self.wait_run(base_syn_rid)["state"], "completed")
+
+        up = self.client.post("/api/sessions/upload", json={"sample_id": "t2dm_cv_carolina"}, headers=self.web_auth)
+        self.assertEqual(up.status_code, 200)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "Linagliptin Glimepiride"},
+            headers=self.web_auth,
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        ur = self.client.post(
+            "/api/v1/projects/user-cohort/runs",
+            json={
+                "session_id": sid,
+                "target_rct": carolina_rct,
+                "mapping": {**up.json()["default_mapping"], "bootstrap_iterations": 20},
+            },
+            headers=self.web_auth,
+        )
+        self.assertEqual(ur.status_code, 202)
+        base_user_rid = ur.json()["run_id"]
+        self.assertEqual(self.wait_run(base_user_rid)["state"], "completed")
+
+        def _assert_run_rejected_everywhere(bad_rid: str, sample_artifact: str) -> None:
+            for fn_call in (
+                lambda: self.service.runner.get(bad_rid),
+                lambda: self.service.runner.artifacts(bad_rid),
+                lambda: self.service.runner.artifact_path(bad_rid, sample_artifact),
+                lambda: self.service.runner.read_artifact(bad_rid, sample_artifact),
+            ):
+                with self.assertRaises(ContractError) as r_ctx:
+                    fn_call()
+                self.assertEqual(r_ctx.exception.code, "SYNTHETIC_INSTANCE_ONLY")
+
+            for web_url in (
+                f"/runs/{bad_rid}",
+                f"/runs/{bad_rid}/cohort",
+                f"/runs/{bad_rid}/report",
+                f"/runs/{bad_rid}/artifacts/{sample_artifact}",
+                f"/api/dual-runs/{bad_rid}",
+            ):
+                resp = self.client.get(web_url, headers=self.web_auth)
+                self.assertEqual(resp.status_code, 403, (web_url, resp.text))
+
+            for mcp_tool, mcp_args in (
+                ("get_tte_run_status", {"run_id": bad_rid}),
+                ("export_tte_artifact", {"run_id": bad_rid, "artifact_name": sample_artifact}),
+                ("read_tte_artifact", {"run_id": bad_rid, "name": sample_artifact}),
+                ("render_tte_protocol_document", {"run_id": bad_rid}),
+            ):
+                m_resp = self.mcp_rpc("tools/call", {"name": mcp_tool, "arguments": mcp_args})
+                self.assertTrue(m_resp.json()["result"].get("isError"), (mcp_tool, m_resp.text))
+                self.assertIn("SYNTHETIC_INSTANCE_ONLY", m_resp.text)
+
+            with self.assertRaisesRegex(RuntimeError, "SYNTHETIC_VOLUME_CONTAMINATION"):
+                TTERunner(self.runs_dir)
+
+        # 1. Forged completed synthetic_only run with REAL-001 inside cohort/cohort.csv (even with recomputed manifest SHA!)
+        forged_rid = "a" * 32
+        forged_dir = self.runs_dir / forged_rid
+        shutil.copytree(self.runs_dir / base_syn_rid, forged_dir)
+        cohort_csv_p = forged_dir / "cohort" / "cohort.csv"
+        forged_csv = cohort_csv_p.read_text(encoding="utf-8").replace("SYN-000001", "REAL-001", 1)
+        self.assertIn("REAL-001", forged_csv)
+        cohort_csv_p.write_text(forged_csv, encoding="utf-8")
+        new_sha = hashlib.sha256(cohort_csv_p.read_bytes()).hexdigest()
+        for mname in ("preview_manifest.json", "run_manifest.json"):
+            mobj = json.loads((forged_dir / mname).read_text(encoding="utf-8"))
+            mobj["output_sha256"]["cohort/cohort.csv"] = new_sha
+            (forged_dir / mname).write_text(json.dumps(mobj), encoding="utf-8")
+        try:
+            _assert_run_rejected_everywhere(forged_rid, "cohort/cohort.csv")
+        finally:
+            shutil.rmtree(forged_dir)
+
+        # 2a. 1-byte modification in completed synthetic_tte cohort/cohort.csv (keeping SYN-* IDs!) -> rejected
+        tampered_syn_rid = "b" * 32
+        tampered_syn_dir = self.runs_dir / tampered_syn_rid
+        shutil.copytree(self.runs_dir / base_syn_rid, tampered_syn_dir)
+        (tampered_syn_dir / "cohort" / "cohort.csv").write_bytes(
+            (tampered_syn_dir / "cohort" / "cohort.csv").read_bytes() + b"\n"
+        )
+        try:
+            _assert_run_rejected_everywhere(tampered_syn_rid, "cohort/cohort.csv")
+        finally:
+            shutil.rmtree(tampered_syn_dir)
+
+        # 2b. 1-byte modification in completed user_cohort bundle/standardized_cohort.csv -> rejected
+        tampered_usr_rid = "c" * 32
+        tampered_usr_dir = self.runs_dir / tampered_usr_rid
+        shutil.copytree(self.runs_dir / base_user_rid, tampered_usr_dir)
+        (tampered_usr_dir / "bundle" / "standardized_cohort.csv").write_bytes(
+            (tampered_usr_dir / "bundle" / "standardized_cohort.csv").read_bytes() + b"\n"
+        )
+        try:
+            _assert_run_rejected_everywhere(tampered_usr_rid, "preview_manifest.json")
+        finally:
+            shutil.rmtree(tampered_usr_dir)
+
+        # 2c. Unrecognized extra file extra.csv dropped into completed run_dir (even with SYN-* IDs!) -> rejected
+        extra_rid = "d" * 32
+        extra_dir = self.runs_dir / extra_rid
+        shutil.copytree(self.runs_dir / base_syn_rid, extra_dir)
+        (extra_dir / "extra.csv").write_text("subject_id\nSYN-999999\n", encoding="utf-8")
+        try:
+            _assert_run_rejected_everywhere(extra_rid, "cohort/cohort.csv")
+        finally:
+            shutil.rmtree(extra_dir)
+
+        # 3. Intermediate directory symlinks (run_dir/cohort -> outside_dir & run_dir/bundle -> outside_dir)
+        outside_dir = self.base / "outside_escape_dir"
+        outside_dir.mkdir()
+        (outside_dir / "cohort.csv").write_text("synthetic_case_id\nSYN-000001\n", encoding="utf-8")
+        (outside_dir / "diagnostics_summary.json").write_text("{}", encoding="utf-8")
+
+        sym_cohort_rid = "e" * 32
+        sym_cohort_dir = self.runs_dir / sym_cohort_rid
+        shutil.copytree(self.runs_dir / base_syn_rid, sym_cohort_dir)
+        shutil.rmtree(sym_cohort_dir / "cohort")
+        os.symlink(outside_dir, sym_cohort_dir / "cohort")
+        try:
+            _assert_run_rejected_everywhere(sym_cohort_rid, "cohort/cohort.csv")
+        finally:
+            shutil.rmtree(sym_cohort_dir)
+
+        sym_bundle_rid = "f" * 32
+        sym_bundle_dir = self.runs_dir / sym_bundle_rid
+        shutil.copytree(self.runs_dir / base_user_rid, sym_bundle_dir)
+        shutil.rmtree(sym_bundle_dir / "bundle")
+        os.symlink(outside_dir, sym_bundle_dir / "bundle")
+        try:
+            _assert_run_rejected_everywhere(sym_bundle_rid, "bundle/diagnostics_summary.json")
+            # Also verify intermediate symlink is blocked fail-closed with PATH_TRAVERSAL_BLOCKED even when hardlock is OFF!
+            with mock.patch.dict(os.environ, {"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "0", "EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME": "0"}):
+                for unlocked_call in (
+                    lambda: self.service.runner.artifacts(sym_bundle_rid),
+                    lambda: self.service.runner.artifact_path(sym_bundle_rid, "bundle/diagnostics_summary.json"),
+                    lambda: self.service.runner.read_artifact(sym_bundle_rid, "bundle/diagnostics_summary.json"),
+                ):
+                    with self.assertRaises(ContractError) as unlocked_ctx:
+                        unlocked_call()
+                    self.assertEqual(unlocked_ctx.exception.code, "PATH_TRAVERSAL_BLOCKED")
+        finally:
+            shutil.rmtree(sym_bundle_dir)
 
 
 class PreflightSyntheticIsolatedCliTests(unittest.TestCase):
@@ -1025,6 +1208,156 @@ class PreflightSyntheticIsolatedCliTests(unittest.TestCase):
             os.utime(legacy_root / "data", ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 1_000_000_000))
             rc_post_drift = preflight_cli.main(["--mode", "postcheck", "--baseline", str(baseline_file)])
             self.assertEqual(rc_post_drift, 2)
+
+    def test_preflight_secret_symlinks_hardlinks_forbidden_files_env_roots_and_legacy_secrets_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            legacy_root = base / "legacy-preview"
+            (legacy_root / "data").mkdir(parents=True)
+            (legacy_root / "secrets").mkdir(parents=True)
+            legacy_pw = legacy_root / "secrets" / "web_password"
+            legacy_tok = legacy_root / "secrets" / "mcp_token"
+            legacy_pw.write_text("TOP_SECRET_LEGACY_PW_NEVER_READ", encoding="utf-8")
+            legacy_tok.write_text("TOP_SECRET_LEGACY_TOK_NEVER_READ", encoding="utf-8")
+
+            extra_legacy_root = base / "extra-forbidden-legacy"
+            (extra_legacy_root / "data").mkdir(parents=True)
+            (extra_legacy_root / "secrets").mkdir(parents=True)
+
+            synth_root = base / "synth-preview-8614"
+            synth_secrets = synth_root / "secrets"
+            synth_secrets.mkdir(parents=True)
+            port = self._free_port()
+
+            def _run_cli(argv: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with mock.patch.dict(os.environ, extra_env or {}, clear=False):
+                    with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                        code = preflight_cli.main(argv)
+                out_s = out_buf.getvalue()
+                err_s = err_buf.getvalue()
+                for secret_val in ("TOP_SECRET_LEGACY_PW_NEVER_READ", "TOP_SECRET_LEGACY_TOK_NEVER_READ"):
+                    self.assertNotIn(secret_val, out_s)
+                    self.assertNotIn(secret_val, err_s)
+                return code, out_s, err_s
+
+            base_args = [
+                "--mode",
+                "preflight",
+                "--port",
+                str(port),
+                "--synth-root",
+                str(synth_root),
+                "--legacy-root",
+                str(legacy_root),
+                "--allowed-hosts",
+                f"127.0.0.1:{port}",
+            ]
+
+            # (a1) Live symlink synth/secrets/web_password -> legacy/secrets/web_password
+            os.symlink(legacy_pw, synth_secrets / "web_password")
+            rc, _o, err = _run_cli(base_args)
+            self.assertEqual(rc, 2)
+            self.assertIn("SECRET_PATH_SYMLINK", err)
+            (synth_secrets / "web_password").unlink()
+
+            # (a2) Dangling / broken symlink synth/secrets/web_password -> nonexistent target
+            os.symlink(base / "does-not-exist-secret", synth_secrets / "web_password")
+            rc, _o, err = _run_cli(base_args)
+            self.assertEqual(rc, 2)
+            self.assertIn("SECRET_PATH_SYMLINK", err)
+            (synth_secrets / "web_password").unlink()
+
+            # (a3) Hardlink (os.link, exact same st_dev & st_ino!) synth/secrets/web_password -> legacy/secrets/web_password
+            os.link(legacy_pw, synth_secrets / "web_password")
+            rc, _o, err = _run_cli(base_args)
+            self.assertEqual(rc, 2)
+            self.assertIn("SECRET_INODE_OVERLAP", err)
+            (synth_secrets / "web_password").unlink()
+
+            # (b1) synth/secrets directory itself is a symlink to an external directory
+            ext_sec = base / "external-secrets-dir"
+            ext_sec.mkdir()
+            shutil.rmtree(synth_secrets)
+            os.symlink(ext_sec, synth_secrets)
+            rc, _o, err = _run_cli(base_args)
+            self.assertEqual(rc, 2)
+            self.assertIn("SECRET_PATH_SYMLINK", err)
+            synth_secrets.unlink()
+            synth_secrets.mkdir(parents=True)
+
+            # (b2) --synth-secrets-dir inside legacy_root
+            rc, _o, err = _run_cli([*base_args, "--synth-secrets-dir", str(legacy_root / "secrets")])
+            self.assertEqual(rc, 2)
+            self.assertIn("SECRET_PATH_OVERLAP", err)
+
+            # (c) Forbidden mcp_user_tokens.json or llm_api_key present in synth/secrets
+            for forbidden_secret_name in ("mcp_user_tokens.json", "llm_api_key"):
+                f_path = synth_secrets / forbidden_secret_name
+                f_path.write_text("{}", encoding="utf-8")
+                rc, _o, err = _run_cli(base_args)
+                self.assertEqual(rc, 2)
+                self.assertIn("FORBIDDEN_SYNTH_SECRET", err)
+                f_path.unlink()
+
+            # (d) N1: --synth-root overlapping an entry in EMULATRX_FORBIDDEN_LEGACY_ROOTS
+            rc, _o, err = _run_cli(
+                [
+                    "--mode",
+                    "preflight",
+                    "--port",
+                    str(port),
+                    "--synth-root",
+                    str(extra_legacy_root / "nested-synth"),
+                    "--legacy-root",
+                    str(legacy_root),
+                    "--allowed-hosts",
+                    f"127.0.0.1:{port}",
+                ],
+                extra_env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(extra_legacy_root)},
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn(str(extra_legacy_root), err)
+
+            # Valid distinct regular secret files -> preflight & postcheck pass, then detect legacy/secrets mtime_ns drift!
+            (synth_secrets / "web_password").write_text("DISTINCT_SYNTH_PW", encoding="utf-8")
+            (synth_secrets / "mcp_token").write_text("DISTINCT_SYNTH_TOK", encoding="utf-8")
+            baseline_path = base / "baseline-b2.json"
+            rc_ok, _o, err_ok = _run_cli(
+                [*base_args, "--out-baseline", str(baseline_path)],
+                extra_env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(extra_legacy_root)},
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+            baseline_raw = baseline_path.read_text(encoding="utf-8")
+            self.assertNotIn("TOP_SECRET_LEGACY_PW_NEVER_READ", baseline_raw)
+            self.assertNotIn("DISTINCT_SYNTH_PW", baseline_raw)
+            baseline_obj = json.loads(baseline_raw)
+            self.assertIn("legacy_secrets_dir", baseline_obj["legacy_snapshots"])
+
+            rc_post_ok, _o, err_post_ok = _run_cli(
+                ["--mode", "postcheck", "--baseline", str(baseline_path)],
+                extra_env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(extra_legacy_root)},
+            )
+            self.assertEqual(rc_post_ok, 0, err_post_ok)
+
+            # Postcheck also blocks if synth/secrets/mcp_token is swapped to a hardlink after preflight!
+            (synth_secrets / "mcp_token").unlink()
+            os.link(legacy_tok, synth_secrets / "mcp_token")
+            rc_post_hl, _o, err_post_hl = _run_cli(["--mode", "postcheck", "--baseline", str(baseline_path)])
+            self.assertEqual(rc_post_hl, 2)
+            self.assertIn("SECRET_INODE_OVERLAP", err_post_hl)
+            (synth_secrets / "mcp_token").unlink()
+            (synth_secrets / "mcp_token").write_text("DISTINCT_SYNTH_TOK", encoding="utf-8")
+
+            # Simulated mtime_ns drift on legacy/secrets -> postcheck exits 2 with LEGACY_VOLUME_DRIFT!
+            sec_st = os.lstat(legacy_root / "secrets")
+            os.utime(legacy_root / "secrets", ns=(sec_st.st_atime_ns, sec_st.st_mtime_ns + 2_000_000_000))
+            rc_post_sec_drift, _o, err_post_sec_drift = _run_cli(
+                ["--mode", "postcheck", "--baseline", str(baseline_path)]
+            )
+            self.assertEqual(rc_post_sec_drift, 2)
+            self.assertIn("LEGACY_VOLUME_DRIFT on legacy_secrets_dir", err_post_sec_drift)
 
 
 if __name__ == "__main__":

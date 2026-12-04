@@ -65,17 +65,21 @@
 ### 4.2 只读预检、后验零漂移核验与一键回滚命令（仅供未来冻结解除且人工审批后使用）
 
 ```bash
-# 1. 启动前只读预检（核验 8614 端口未占用且非 8600/8601/8602、新旧目录无任何重叠/软链、目标数据目录为空、Host 白名单不含 tte.medinc.cn/:8600/:8602，并记录旧目录只读 lstat 基线）
+# 1. 启动前只读预检（核验 8614 端口未占用且非 8600/8601/8602、新旧目录及 secrets 目录无任何路径/硬链 inode 重叠或软链、
+#    synth_secrets_dir 不含 mcp_user_tokens.json/llm_api_key、EMULATRX_FORBIDDEN_LEGACY_ROOTS 全路径隔离、
+#    目标数据目录为空、Host 白名单不含 tte.medinc.cn/:8600/:8602，并记录旧 root/data/secrets 只读 lstat 基线）
 python3 scripts/preflight_synthetic_isolated_preview.py \
   --mode preflight \
   --port 8614 \
   --bind-ip 127.0.0.1 \
   --synth-root /opt/emulatrx-synth-preview-8614 \
+  --synth-secrets-dir /opt/emulatrx-synth-preview-8614/secrets \
   --legacy-root /opt/emulatrx-preview \
   --allowed-hosts "127.0.0.1:8614" \
   --out-baseline /tmp/emulatrx-synth-8614-baseline.json
 
-# 2. 启动后 / 演练后零漂移核验（比对旧目录 st_dev/st_ino/st_mtime_ns/st_ctime_ns 零变化，并可选核验 8614 与 GigaTIME 8600 存活探针）
+# 2. 启动后 / 演练后零漂移核验（比对旧 root/data/secrets 目录 st_dev/st_ino/st_mode/st_mtime_ns/st_ctime_ns 零变化、
+#    复核独立密钥软链/硬链隔离，并可选核验 8614 与 GigaTIME 8600 存活探针）
 python3 scripts/preflight_synthetic_isolated_preview.py \
   --mode postcheck \
   --baseline /tmp/emulatrx-synth-8614-baseline.json \

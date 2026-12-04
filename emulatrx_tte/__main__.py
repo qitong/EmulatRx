@@ -53,12 +53,23 @@ def _assert_cli_cohort_syn_ids(cohort_path: Path) -> None:
             if not headers:
                 raise ContractError("SYNTHETIC_INSTANCE_ONLY", "纯合成隔离实例拒绝读取空表头外部队列文件。")
             id_col = None
-            for cand in ("subject_id", "deid_patient_id", "case_no", "patient_id", "id"):
+            for cand in (
+                "synthetic_case_id",
+                "subject_id",
+                "__subject_id",
+                "deid_patient_id",
+                "case_no",
+                "patient_id",
+                "id",
+            ):
                 if cand in headers:
                     id_col = cand
                     break
             if id_col is None:
-                id_col = headers[0]
+                raise ContractError(
+                    "SYNTHETIC_INSTANCE_ONLY",
+                    f"纯合成隔离实例拒绝缺少显式受试者标识列的外部队列文件（{cohort_path.name}）。",
+                )
             rows_seen = 0
             for row in reader:
                 rows_seen += 1
