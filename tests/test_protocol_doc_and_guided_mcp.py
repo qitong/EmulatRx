@@ -206,6 +206,61 @@ class ProtocolDocumentRendererTests(unittest.TestCase):
                 render_protocol_documents(PREVIEW_PROTOCOL, ingest_manifest={bad_key: [{"id": 1}]})
             self.assertEqual(ctx2.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
 
+        # Regression for Blocking 2: 201st sequence element must NOT be skipped
+        tail_patients_manifest = {"extra": [{}] * 200 + [{"patients": [{"id": "P1"}]}]}
+        with self.assertRaises(ContractError) as ctx_201:
+            render_protocol_documents(PREVIEW_PROTOCOL, ingest_manifest=tail_patients_manifest)
+        self.assertEqual(ctx_201.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+        # Regression for Blocking 2: 25-level nested dictionary carrying `patients` must NOT be skipped
+        nested_25: dict = {"patients": [{"id": "P1"}]}
+        for idx in range(25):
+            nested_25 = {f"lvl_{idx}": nested_25}
+        with self.assertRaises(ContractError) as ctx_d25:
+            render_protocol_documents(PREVIEW_PROTOCOL, ingest_manifest=nested_25)
+        self.assertEqual(ctx_d25.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+        # Regression for Blocking 2: exceeding depth/node limits fails closed with PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED
+        nested_40: dict = {"leaf": "safe"}
+        for idx in range(40):
+            nested_40 = {f"lvl_{idx}": nested_40}
+        with self.assertRaises(ContractError) as ctx_depth:
+            render_protocol_documents(PREVIEW_PROTOCOL, ingest_manifest=nested_40)
+        self.assertEqual(ctx_depth.exception.code, "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED")
+
+        wide_manifest = {"extra": [{}] * 10_050}
+        with self.assertRaises(ContractError) as ctx_nodes:
+            render_protocol_documents(PREVIEW_PROTOCOL, ingest_manifest=wide_manifest)
+        self.assertEqual(ctx_nodes.exception.code, "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED")
+
+    def test_unconfirmed_vs_confirmed_rct_divergence_banner_truthfulness(self) -> None:
+        from emulatrx_tte.protocol_doc import render_protocol_documents
+
+        unconfirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
+        unconfirmed_proto["target_rct"] = {
+            "nct_id": "NCT01243424",
+            "brief_title": "LUX-Lung 3",
+            "arm_alignment_status": "unmatched_interventions",
+            "arm_alignment_warning": "试验组阿法替尼与当前阿司匹林不一致。",
+        }
+        unconfirmed_bundle = render_protocol_documents(unconfirmed_proto)
+        for doc in (unconfirmed_bundle["markdown"], unconfirmed_bundle["html"]):
+            self.assertIn("存在未显式确认的对标偏离警告", doc)
+            self.assertNotIn("研究者已显式确认", doc)
+            self.assertNotIn("已显式确认", doc)
+
+        confirmed_proto = copy.deepcopy(PREVIEW_PROTOCOL)
+        confirmed_proto["target_rct"] = {
+            "nct_id": "NCT01243424",
+            "brief_title": "LUX-Lung 3",
+            "arm_alignment_status": "unmatched_interventions",
+            "arm_alignment_warning": "对照臂不一致参考声明（研究者已显式确认 confirm_arm_mismatch=true）：仅借用纳排与随访窗。",
+        }
+        confirmed_bundle = render_protocol_documents(confirmed_proto)
+        for doc in (confirmed_bundle["markdown"], confirmed_bundle["html"]):
+            self.assertIn("研究者已显式确认偏离", doc)
+            self.assertNotIn("存在未显式确认的对标偏离警告", doc)
+
     def test_xss_payloads_are_escaped_in_html_output(self) -> None:
         from emulatrx_tte.protocol_doc import render_protocol_documents
 
@@ -639,6 +694,34 @@ class McpProtocolRenderAndGuidedSkillTests(unittest.TestCase):
             )
             self.assertIn("ROW_LEVEL_DATA_PROHIBITED", err_ipd)
 
+        # Blocking 2 MCP probes: 201st list item, 25-deep dict, and complexity cap
+        err_201 = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": PREVIEW_PROTOCOL,
+                "ingest_manifest": {"extra": [{}] * 200 + [{"patients": [{"id": "P1"}]}]},
+            },
+        )
+        self.assertIn("ROW_LEVEL_DATA_PROHIBITED", err_201)
+
+        deep_25: dict = {"patients": [{"id": "P1"}]}
+        for idx in range(25):
+            deep_25 = {f"d{idx}": deep_25}
+        err_d25 = self.mcp_error(
+            "render_tte_protocol_document",
+            {"protocol": PREVIEW_PROTOCOL, "pico": deep_25},
+        )
+        self.assertIn("ROW_LEVEL_DATA_PROHIBITED", err_d25)
+
+        deep_36: dict = {"leaf": "ok"}
+        for idx in range(36):
+            deep_36 = {f"d{idx}": deep_36}
+        err_complex = self.mcp_error(
+            "render_tte_protocol_document",
+            {"protocol": PREVIEW_PROTOCOL, "pico": deep_36},
+        )
+        self.assertIn("PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED", err_complex)
+
     def test_mcp_rejects_unconfirmed_arm_and_picot_mismatches_fail_closed(self) -> None:
         err_arm = self.mcp_error(
             "render_tte_protocol_document",
@@ -667,6 +750,230 @@ class McpProtocolRenderAndGuidedSkillTests(unittest.TestCase):
             },
         )
         self.assertIn("PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED", err_pico)
+
+        # Blocking 1 regressions: explicit `protocol` path without `pico` MUST enforce dual-arm & 4D PICO-T gates!
+        explicit_aspirin = copy.deepcopy(PREVIEW_PROTOCOL)
+        explicit_aspirin["treatment_strategies"][0]["label"] = "Placebo"
+        explicit_aspirin["treatment_strategies"][1]["label"] = "Aspirin"
+        err_exp_arm = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": explicit_aspirin,
+                "nct_id": "NCT01243424",
+                "confirm_arm_mismatch": False,
+            },
+        )
+        self.assertIn("ARM_MISMATCH_CONFIRMATION_REQUIRED", err_exp_arm)
+
+        # Embedded `protocol["target_rct"]` (even carrying spoofed warning text) without top-level `nct_id` or confirmation
+        embedded_unconfirmed = copy.deepcopy(explicit_aspirin)
+        embedded_unconfirmed["target_rct"] = {
+            "nct_id": "NCT01243424",
+            "brief_title": "LUX-Lung 3",
+            "arm_alignment_warning": "spoofed confirm_arm_mismatch=true",
+        }
+        err_embedded_arm = self.mcp_error(
+            "render_tte_protocol_document",
+            {"protocol": embedded_unconfirmed, "confirm_arm_mismatch": False},
+        )
+        self.assertIn("ARM_MISMATCH_CONFIRMATION_REQUIRED", err_embedded_arm)
+
+        # Explicit protocol lacking recognizable drug agents cannot silently bind an RCT without confirm_arm_mismatch
+        err_generic_arms = self.mcp_error(
+            "render_tte_protocol_document",
+            {"protocol": PREVIEW_PROTOCOL, "nct_id": "NCT01243424", "confirm_arm_mismatch": False},
+        )
+        self.assertIn("ARM_MISMATCH_CONFIRMATION_REQUIRED", err_generic_arms)
+
+        # Explicit protocol with matched dual arms (Osimertinib vs Gefitinib or Erlotinib on NCT02296125)
+        # but mismatched 4D PICO-T indication/endpoint in protocol fields (no `pico` passed)
+        explicit_flaura_bad_pop = copy.deepcopy(PREVIEW_PROTOCOL)
+        explicit_flaura_bad_pop["study_title"] = "心力衰竭队列：Osimertinib vs Gefitinib or Erlotinib"
+        explicit_flaura_bad_pop["treatment_strategies"][0]["label"] = "Gefitinib or Erlotinib"
+        explicit_flaura_bad_pop["treatment_strategies"][1]["label"] = "Osimertinib"
+        err_exp_pop = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": explicit_flaura_bad_pop,
+                "nct_id": "NCT02296125",
+                "confirm_arm_mismatch": True,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED", err_exp_pop)
+
+        explicit_flaura_bad_out = copy.deepcopy(PREVIEW_PROTOCOL)
+        explicit_flaura_bad_out["study_title"] = "EGFR突变肺癌一线客观缓解率 ORR：Osimertinib vs Gefitinib or Erlotinib"
+        explicit_flaura_bad_out["treatment_strategies"][0]["label"] = "Gefitinib or Erlotinib"
+        explicit_flaura_bad_out["treatment_strategies"][1]["label"] = "Osimertinib"
+        err_exp_out = self.mcp_error(
+            "render_tte_protocol_document",
+            {
+                "protocol": explicit_flaura_bad_out,
+                "nct_id": "NCT02296125",
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED", err_exp_out)
+
+        ok_exp_out = self.mcp_call(
+            "render_tte_protocol_document",
+            {
+                "protocol": explicit_flaura_bad_out,
+                "nct_id": "NCT02296125",
+                "confirm_protocol_mismatch": True,
+            },
+        )
+        self.assertIn("研究者已显式确认偏离", ok_exp_out["markdown"])
+
+        # Fully aligned explicit protocol succeeds with confirm_* = False and zero divergence warning
+        explicit_flaura_aligned = copy.deepcopy(PREVIEW_PROTOCOL)
+        explicit_flaura_aligned["study_title"] = "EGFR突变非小细胞肺癌无进展生存 PFS：Osimertinib vs Gefitinib or Erlotinib"
+        explicit_flaura_aligned["treatment_strategies"][0]["label"] = "Gefitinib or Erlotinib"
+        explicit_flaura_aligned["treatment_strategies"][1]["label"] = "Osimertinib"
+        ok_aligned = self.mcp_call(
+            "render_tte_protocol_document",
+            {
+                "protocol": explicit_flaura_aligned,
+                "nct_id": "NCT02296125",
+                "confirm_arm_mismatch": False,
+                "confirm_protocol_mismatch": False,
+            },
+        )
+        self.assertIn("NCT02296125", ok_aligned["markdown"])
+        self.assertNotIn("对标偏离", ok_aligned["markdown"])
+
+    def test_synthetic_only_stage6_archival_manifest_and_web_mcp_exports_passed_and_blocked(self) -> None:
+        # 1. Gate-passed `synthetic_only` run: every Stage-6 artifact exports via MCP & Web and matches `run_manifest.json`
+        syn_passed = self.mcp_call(
+            "run_static_or_landmark_tte",
+            {
+                "project_mode": "synthetic_only",
+                "protocol": PREVIEW_PROTOCOL,
+                "cases": 1000,
+                "seed": 42,
+                "bootstrap_iterations": 20,
+                "wait_seconds": 30,
+            },
+            user="zhangsan",
+        )
+        self.assertEqual(syn_passed["state"], "completed")
+        self.assertEqual(syn_passed["gate_status"], "passed")
+        syn_run_id = syn_passed["run_id"]
+
+        st_passed = self.mcp_call("get_tte_run_status", {"run_id": syn_run_id}, user="zhangsan")
+        stage6_files = (
+            "protocol_document.md",
+            "protocol_document.html",
+            "report.html",
+            "audit_report.md",
+            "estimates.json",
+            "cif_curves.csv",
+            "run_manifest.json",
+        )
+        for fname in stage6_files:
+            self.assertIn(fname, st_passed["artifacts"], fname)
+
+        man_export = self.mcp_call(
+            "export_tte_artifact",
+            {"run_id": syn_run_id, "artifact_name": "run_manifest.json", "mode": "json"},
+            user="zhangsan",
+        )
+        manifest_obj = man_export["json"]
+        out_sha = manifest_obj["output_sha256"]
+
+        web_man = self.client.get(
+            f"/runs/{syn_run_id}/artifacts/run_manifest.json",
+            headers={"Authorization": f"Bearer {self.user_tokens['zhangsan']}"},
+        )
+        self.assertEqual(web_man.status_code, 200)
+        self.assertEqual(hashlib.sha256(web_man.content).hexdigest(), man_export["sha256"])
+
+        for fname in (
+            "protocol_document.md",
+            "protocol_document.html",
+            "report.html",
+            "audit_report.md",
+            "estimates.json",
+            "cif_curves.csv",
+        ):
+            self.assertIn(fname, out_sha, fname)
+            exp_item = self.mcp_call(
+                "export_tte_artifact",
+                {"run_id": syn_run_id, "artifact_name": fname, "mode": "text"},
+                user="zhangsan",
+            )
+            self.assertEqual(exp_item["sha256"], out_sha[fname], fname)
+
+            web_item = self.client.get(
+                f"/runs/{syn_run_id}/artifacts/{fname}",
+                headers={"Authorization": f"Bearer {self.user_tokens['zhangsan']}"},
+            )
+            self.assertEqual(web_item.status_code, 200, fname)
+            self.assertEqual(hashlib.sha256(web_item.content).hexdigest(), out_sha[fname], fname)
+
+            if fname == "report.html":
+                html_low = exp_item["text"].lower()
+                self.assertIn("<!doctype html>", html_low)
+                self.assertIn("研究方案与分析报告", exp_item["text"])
+                self.assertNotRegex(html_low, r"<script[^>]+src=")
+                self.assertNotRegex(html_low, r"<link[^>]+href=")
+                self.assertNotIn("http://", html_low)
+
+        # 2. Gate-blocked `synthetic_only` run: unified `run_manifest.json` hashes both protocol docs; estimates & report are omitted
+        blocked_proto = copy.deepcopy(PREVIEW_PROTOCOL)
+        blocked_proto["estimand"]["diagnostic_gates"]["positivity_epsilon"] = 0.49
+        syn_blocked = self.mcp_call(
+            "run_static_or_landmark_tte",
+            {
+                "project_mode": "synthetic_only",
+                "protocol": blocked_proto,
+                "cases": 300,
+                "seed": 11,
+                "bootstrap_iterations": 20,
+                "wait_seconds": 30,
+            },
+            user="zhangsan",
+        )
+        self.assertEqual(syn_blocked["state"], "blocked")
+        self.assertEqual(syn_blocked["gate_status"], "blocked")
+        blk_run_id = syn_blocked["run_id"]
+
+        blk_man_exp = self.mcp_call(
+            "export_tte_artifact",
+            {"run_id": blk_run_id, "artifact_name": "run_manifest.json", "mode": "json"},
+            user="zhangsan",
+        )
+        blk_sha = blk_man_exp["json"]["output_sha256"]
+        for doc_name in ("protocol_document.md", "protocol_document.html"):
+            self.assertIn(doc_name, blk_sha)
+            doc_exp = self.mcp_call(
+                "export_tte_artifact",
+                {"run_id": blk_run_id, "artifact_name": doc_name, "mode": "text"},
+                user="zhangsan",
+            )
+            self.assertEqual(doc_exp["sha256"], blk_sha[doc_name])
+            web_doc = self.client.get(
+                f"/runs/{blk_run_id}/artifacts/{doc_name}",
+                headers={"Authorization": f"Bearer {self.user_tokens['zhangsan']}"},
+            )
+            self.assertEqual(web_doc.status_code, 200)
+            self.assertEqual(hashlib.sha256(web_doc.content).hexdigest(), blk_sha[doc_name])
+
+        for omitted_name in ("estimates.json", "audit_report.md", "cif_curves.csv", "report.html"):
+            self.assertNotIn(omitted_name, blk_sha)
+            err_omit = self.mcp_error(
+                "export_tte_artifact",
+                {"run_id": blk_run_id, "artifact_name": omitted_name},
+                user="zhangsan",
+            )
+            self.assertIn("ARTIFACT_NOT_FOUND", err_omit)
+            web_omit = self.client.get(
+                f"/runs/{blk_run_id}/artifacts/{omitted_name}",
+                headers={"Authorization": f"Bearer {self.user_tokens['zhangsan']}"},
+            )
+            self.assertEqual(web_omit.status_code, 404)
 
     def test_mcp_rollback_switch_disables_protocol_doc_fail_closed(self) -> None:
         with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_PROTOCOL_DOC": "0"}):

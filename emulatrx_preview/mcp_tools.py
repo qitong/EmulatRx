@@ -29,11 +29,19 @@ from emulatrx_tte.diagnostics import diagnose_cohort
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
+    _normalize_any_protocol,
     assert_no_row_level_data,
     assert_protocol_doc_enabled,
     render_protocol_documents,
 )
-from emulatrx_tte.rct_matcher import audit_study_pico4d_alignment
+from emulatrx_tte.rct_matcher import (
+    CLINICAL_OUTCOME_DOMAINS,
+    POPULATION_DOMAIN_TAXONOMY,
+    SURROGATE_OUTCOME_DOMAINS,
+    audit_study_pico4d_alignment,
+    classify_outcome_domains,
+    extract_condition_domains,
+)
 from emulatrx_tte.synthetic import generate_synthetic_cohort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -574,25 +582,214 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 bundle["html"] = html_raw.decode("utf-8")
                 bundle["html_sha256"] = hashlib.sha256(html_raw).hexdigest()
         elif protocol is not None:
-            eff_rct = _load_target(nct_id, target_rct)
-            if eff_rct is not None and (pico or session_id.strip()):
+            schema, _design_norm, _src_norm, norm_proto = _normalize_any_protocol(protocol)
+            arg_nct = nct_id.strip().upper()
+            arg_rct_nct = str(target_rct.get("nct_id") or "").strip().upper() if isinstance(target_rct, dict) else ""
+            if arg_nct and arg_rct_nct and arg_nct != arg_rct_nct:
+                raise ContractError(
+                    "CONFLICTING_TARGET_RCT",
+                    f"CONFLICTING_TARGET_RCT: nct_id ({arg_nct}) does not match target_rct.nct_id ({arg_rct_nct})",
+                )
+            proto_rct = (
+                norm_proto.get("target_rct")
+                if schema == "tte-protocol-v1" and isinstance(norm_proto.get("target_rct"), dict)
+                else None
+            )
+            proto_nct = str((proto_rct or {}).get("nct_id") or "").strip().upper()
+            eff_nct = arg_nct or arg_rct_nct or proto_nct
+
+            eff_rct: dict | None = None
+            if eff_nct:
+                raw_rct: dict | None = None
+                if isinstance(target_rct, dict) and arg_rct_nct == eff_nct:
+                    raw_rct = dict(target_rct)
+                elif isinstance(proto_rct, dict) and proto_nct == eff_nct:
+                    raw_rct = dict(proto_rct)
+
+                # Strip any unverified caller-supplied alignment warnings before running server-side verification
+                if isinstance(raw_rct, dict):
+                    raw_rct = {
+                        k: v
+                        for k, v in raw_rct.items()
+                        if k
+                        not in (
+                            "arm_alignment_warning",
+                            "protocol_alignment_warning",
+                            "arm_alignment_status",
+                            "overall_alignment_status",
+                            "confirm_arm_mismatch",
+                            "confirm_protocol_mismatch",
+                        )
+                    }
+
+                if isinstance(raw_rct, dict) and any(
+                    raw_rct.get(k) for k in ("arm_groups_detail", "experimental_arms", "comparator_arms")
+                ):
+                    eff_rct = raw_rct
+                else:
+                    try:
+                        eff_rct = fetch_rct_by_nct(eff_nct)
+                    except ContractError as exc:
+                        if exc.code == "NCT_NOT_FOUND" and isinstance(raw_rct, dict):
+                            eff_rct = raw_rct
+                        else:
+                            raise
+
+            if eff_rct is not None:
                 ctx = dict(pico or {})
-                mapping = dict(mapping_overrides or {})
+                ing_col_map = (
+                    dict(ingest_manifest["column_mapping"])
+                    if isinstance(ingest_manifest, dict) and isinstance(ingest_manifest.get("column_mapping"), dict)
+                    else {}
+                )
+                mapping = {**ing_col_map, **dict(mapping_overrides or {})}
                 if session_id.strip():
                     sess = runner.get_session(session_id.strip())
                     mapping = {**sess["default_mapping"], **mapping}
-                    ctx = {**(sess.get("interpretation") or {}), **ctx}
+                    meta = sess.get("meta") or {}
+                    interp = dict(sess.get("interpretation") or {})
+                    if meta.get("override_condition"):
+                        interp["condition_query_en"] = meta["override_condition"]
+                    if meta.get("override_intervention"):
+                        interp["intervention_query_en"] = meta["override_intervention"]
+                    if meta.get("override_comparator"):
+                        interp["comparator_query_en"] = meta["override_comparator"]
+                    if meta.get("override_outcome"):
+                        interp["outcome_query_en"] = meta["override_outcome"]
+                    if meta.get("override_target_followup_days") is not None:
+                        interp["target_followup_days"] = meta["override_target_followup_days"]
+                    ctx = {**interp, **ctx}
+
+                if schema == "tte-protocol-v1":
+                    comp_s = norm_proto["treatment_strategies"][0]
+                    act_list = norm_proto["treatment_strategies"][1:]
+                    proto_comp = " ".join(
+                        str(x).strip() for x in (comp_s.get("label", ""), comp_s.get("description", "")) if str(x).strip()
+                    ).strip()
+                    proto_intr = " / ".join(
+                        " ".join(str(x).strip() for x in (s.get("label", ""), s.get("description", "")) if str(x).strip()).strip()
+                        for s in act_list
+                    ).strip()
+                    proto_fu = max(float(h) for h in norm_proto["followup"]["horizon_days"])
+                    elig_descs = [
+                        str(c.get("description") or "")
+                        for c in (
+                            *norm_proto["eligibility"]["inclusion_criteria"],
+                            *norm_proto["eligibility"]["exclusion_criteria"],
+                        )
+                    ]
+                    cov_descs = [str(c.get("description") or "") for c in norm_proto.get("covariates") or []]
+                    proto_cond_blob = " ".join(
+                        [norm_proto["study_title"], str(norm_proto["time_zero"].get("description") or ""), *elig_descs, *cov_descs]
+                    )
+                    proto_out_blob = " ".join(
+                        [norm_proto["study_title"], str(mapping.get("outcome_column") or mapping.get("event_col") or "")]
+                    )
+                else:
+                    act_s = norm_proto["treatment_strategies"]["initiate_within_grace"]
+                    comp_s = norm_proto["treatment_strategies"]["never_initiate_within_grace"]
+                    proto_intr = str(act_s.get("description") or "").strip()
+                    proto_comp = str(comp_s.get("description") or "").strip()
+                    proto_fu = float(norm_proto["grace_period_spec"]["max_followup_days"])
+                    elig_descs = [
+                        str(x)
+                        for x in (
+                            norm_proto["eligibility"].get("inclusion_criteria", [])
+                            + norm_proto["eligibility"].get("exclusion_criteria", [])
+                        )
+                    ]
+                    cov_descs = [
+                        str(c.get("description") or "")
+                        for c in (norm_proto.get("covariates") or {}).get("baseline_covariates", [])
+                    ]
+                    proto_cond_blob = " ".join([norm_proto["study_title"], *elig_descs, *cov_descs])
+                    proto_out_blob = " ".join(
+                        [norm_proto["study_title"], str(norm_proto["outcomes"].get("primary_outcome_description") or "")]
+                    )
+
+                _pop_canon = {dom_id: trigs[0] for dom_id, _, trigs in POPULATION_DOMAIN_TAXONOMY}
+                _clin_canon = {cid: trigs[0] for cid, _, trigs in CLINICAL_OUTCOME_DOMAINS}
+                _surr_canon = {sid: trigs[0] for sid, _, trigs in SURROGATE_OUTCOME_DOMAINS}
+
+                cond_doms = extract_condition_domains(proto_cond_blob)
+                derived_cond = " ".join(_pop_canon[d] for d in sorted(cond_doms) if d in _pop_canon)
+                out_clin, out_surr = classify_outcome_domains(proto_out_blob)
+                derived_out = " ".join(
+                    [
+                        *(_clin_canon[d] for d in sorted(out_clin) if d in _clin_canon),
+                        *(_surr_canon[d] for d in sorted(out_surr) if d in _surr_canon),
+                    ]
+                )
+
+                eff_intr = str(
+                    ctx.get("intervention_query_en")
+                    or ctx.get("intervention")
+                    or ctx.get("active_arm_label")
+                    or mapping.get("active_value")
+                    or proto_intr
+                ).strip()
+                eff_comp = str(
+                    ctx.get("comparator_query_en")
+                    or ctx.get("comparator")
+                    or ctx.get("comparator_arm_label")
+                    or mapping.get("comparator_value")
+                    or proto_comp
+                ).strip()
+                eff_cond = str(
+                    ctx.get("condition_query_en")
+                    or ctx.get("condition")
+                    or ctx.get("population")
+                    or derived_cond
+                ).strip()
+                eff_out = str(
+                    ctx.get("primary_outcome")
+                    or ctx.get("outcome_query_en")
+                    or ctx.get("outcome")
+                    or derived_out
+                ).strip()
+                raw_fu = ctx.get("target_followup_days")
+                eff_fu = float(raw_fu) if isinstance(raw_fu, (int, float)) and float(raw_fu) > 0 else proto_fu
+
+                # Explicit protocols always define two concrete arms; enforce two-arm drug & 4D PICO-T verification fail-closed
                 eff_rct = verify_and_enrich_target_rct(
                     eff_rct,
-                    intervention=str(ctx.get("intervention_query_en") or ctx.get("intervention") or mapping.get("active_value") or ""),
-                    comparator=str(ctx.get("comparator_query_en") or ctx.get("comparator") or mapping.get("comparator_value") or ""),
-                    target_condition=str(ctx.get("condition_query_en") or ctx.get("condition") or ""),
-                    target_outcome=str(ctx.get("primary_outcome") or ctx.get("outcome_query_en") or ctx.get("outcome") or ""),
-                    project_mode=project_mode or str(protocol.get("project_mode") or SOURCE_MODE_SIMULATED_COHORT),
+                    intervention=eff_intr,
+                    comparator=eff_comp,
+                    target_condition=eff_cond,
+                    target_outcome=eff_out,
+                    target_followup_days=eff_fu,
+                    project_mode=SOURCE_MODE_USER_COHORT,
                     confirm_arm_mismatch=bool(confirm_arm_mismatch),
                     confirm_protocol_mismatch=bool(confirm_protocol_mismatch),
                 )
-            bundle = render_protocol_documents(protocol, ingest_manifest=ingest_manifest, target_rct=eff_rct)
+                if eff_rct is not None:
+                    eff_rct = {
+                        **eff_rct,
+                        "confirm_arm_mismatch": bool(confirm_arm_mismatch),
+                        "confirm_protocol_mismatch": bool(confirm_protocol_mismatch),
+                    }
+                    if schema == "tte-protocol-v1" and "target_rct" in norm_proto:
+                        po0 = (eff_rct.get("primary_outcomes") or [{}])[0]
+                        trct_updated: dict = {
+                            "nct_id": str(eff_rct["nct_id"]),
+                            "brief_title": str(eff_rct.get("brief_title") or norm_proto["target_rct"]["brief_title"]),
+                            "record_url": str(eff_rct.get("record_url") or f"https://clinicaltrials.gov/study/{eff_rct['nct_id']}"),
+                            "source": str(eff_rct.get("source") or "clinicaltrials_gov_api_v2"),
+                            "receipt_sha256": str(eff_rct.get("receipt_sha256") or ""),
+                            "primary_outcome_measure": str(po0.get("measure") or norm_proto["target_rct"].get("primary_outcome_measure") or ""),
+                            "primary_outcome_timeframe": str(po0.get("timeFrame") or norm_proto["target_rct"].get("primary_outcome_timeframe") or ""),
+                        }
+                        for warn_k in (
+                            "arm_alignment_status",
+                            "arm_alignment_warning",
+                            "overall_alignment_status",
+                            "protocol_alignment_warning",
+                        ):
+                            if eff_rct.get(warn_k):
+                                trct_updated[warn_k] = str(eff_rct[warn_k])
+                        norm_proto = {**norm_proto, "target_rct": trct_updated}
+
+            bundle = render_protocol_documents(norm_proto, ingest_manifest=ingest_manifest, target_rct=eff_rct)
         else:
             drafted, enriched_study = _draft_protocol_internal(
                 design_mode=design_mode,
@@ -1029,19 +1226,19 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "run_manifest.json",
             "cif_curves.csv",
         ):
-            if name == "report.html" and (root / "dualmode_report.html").is_file():
-                return root / "dualmode_report.html"
             bundle = root / "bundle"
             estimates = root / "estimates"
+            for folder in (root, bundle, estimates):
+                candidate = folder / name
+                if candidate.is_file() and not candidate.is_symlink():
+                    return candidate
+            if name == "report.html" and (root / "dualmode_report.html").is_file() and not (root / "dualmode_report.html").is_symlink():
+                return root / "dualmode_report.html"
             if name == "cif_curves.csv":
                 curves = sorted((bundle / "curves").glob("*.csv")) if (bundle / "curves").is_dir() else sorted((estimates / "curves").glob("*.csv"))
                 if not curves:
-                    raise ContractError("ARTIFACT_NOT_FOUND", "cif curves are unavailable")
+                    raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: cif curves are unavailable")
                 return curves[0]
-            for folder in (bundle, estimates, root):
-                candidate = folder / name
-                if candidate.is_file():
-                    return candidate
         return runner.artifact_path(run_id, name)
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
@@ -1100,6 +1297,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "HTTP 422 ARM_MISMATCH_CONFIRMATION_REQUIRED: arm mismatch needs confirm_arm_mismatch.\n"
             "HTTP 422 PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED: PICO-T mismatch needs confirm_protocol_mismatch.\n"
             "ROW_LEVEL_DATA_PROHIBITED: protocol document rendering rejects any row-level patient arrays (rows/records/patients/ipd).\n"
+            "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: protocol document rendering rejects payloads exceeding nesting depth, node count, or byte scan caps.\n"
             "PROTOCOL_DOC_FEATURE_DISABLED: EMULATRX_ENABLE_PROTOCOL_DOC=0 disables render_tte_protocol_document.\n"
             "Exit 2: protocol contract violation. Fix the protocol and write to a new output directory.\n"
             "Exit 3 POSITIVITY_VIOLATION / ESS_RATIO_BELOW_MIN / SMD_EXCEEDS_MAX / POST_GRACE_SMD_EXCEEDS_MAX: diagnostic gate blocked. Do not report point estimates.\n"
@@ -1133,7 +1331,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效）；最后调用 `export_tte_artifact` 将 `protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
             "## 4. 关键失败关闭（Fail-Closed）与功能回滚开关\n"
             "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html` 与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`。\n"
-            "- `ROW_LEVEL_DATA_PROHIBITED`：`render_tte_protocol_document` 严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷。\n"
+            "- `ROW_LEVEL_DATA_PROHIBITED` / `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`：`render_tte_protocol_document` 全量扫描所有嵌套字段，严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷，超出复杂度上限立即失败关闭。\n"
             "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
         )
 

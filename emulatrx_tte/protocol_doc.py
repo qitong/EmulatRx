@@ -103,22 +103,82 @@ def assert_protocol_doc_enabled() -> None:
         )
 
 
-def assert_no_row_level_data(obj: Any, *, context: str = "payload", _depth: int = 0) -> None:
-    """Recursively reject any dictionary carrying row-level patient records."""
-    if _depth > 24:
-        return
-    if isinstance(obj, dict):
-        for key, val in obj.items():
-            key_s = str(key).strip()
-            if key_s.lower() in PROHIBITED_ROW_LEVEL_KEYS:
+MAX_PROTOCOL_SCAN_DEPTH = 32
+MAX_PROTOCOL_SCAN_NODES = 10_000
+MAX_PROTOCOL_SCAN_BYTES = 2 * 1024 * 1024
+
+
+def assert_no_row_level_data(obj: Any, *, context: str = "payload") -> None:
+    """Exhaustively reject any nested payload carrying row-level patient records; fail closed on excessive complexity."""
+    visited_nodes = 0
+    visited_bytes = 0
+    root_ancestors: frozenset[int] = frozenset()
+    stack: list[tuple[Any, str, int, frozenset[int]]] = [(obj, context, 0, root_ancestors)]
+
+    while stack:
+        cur, cur_ctx, depth, ancestors = stack.pop()
+        if depth > MAX_PROTOCOL_SCAN_DEPTH:
+            raise ContractError(
+                "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: '{cur_ctx}' exceeds maximum nesting depth "
+                f"({MAX_PROTOCOL_SCAN_DEPTH}); refusing partial row-level privacy scan.",
+            )
+        visited_nodes += 1
+        if visited_nodes > MAX_PROTOCOL_SCAN_NODES:
+            raise ContractError(
+                "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: '{context}' exceeds maximum node count "
+                f"({MAX_PROTOCOL_SCAN_NODES}); refusing partial row-level privacy scan.",
+            )
+
+        if isinstance(cur, (str, bytes, bytearray)):
+            raw_len = len(cur.encode("utf-8", errors="replace")) if isinstance(cur, str) else len(cur)
+            visited_bytes += raw_len
+            if visited_bytes > MAX_PROTOCOL_SCAN_BYTES:
                 raise ContractError(
-                    "ROW_LEVEL_DATA_PROHIBITED",
-                    f"ROW_LEVEL_DATA_PROHIBITED: row-level patient record field '{key_s}' in {context} is strictly prohibited in protocol rendering.",
+                    "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                    f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: '{context}' exceeds maximum scan payload size "
+                    f"({MAX_PROTOCOL_SCAN_BYTES} bytes); refusing partial row-level privacy scan.",
                 )
-            assert_no_row_level_data(val, context=f"{context}.{key_s}", _depth=_depth + 1)
-    elif isinstance(obj, (list, tuple)):
-        for idx, item in enumerate(obj[:200]):
-            assert_no_row_level_data(item, context=f"{context}[{idx}]", _depth=_depth + 1)
+            continue
+
+        if isinstance(cur, dict):
+            obj_id = id(cur)
+            if obj_id in ancestors:
+                raise ContractError(
+                    "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                    f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: cyclic container reference detected at '{cur_ctx}'.",
+                )
+            next_ancestors = ancestors | {obj_id}
+            items = list(cur.items())
+            for key, _val in items:
+                key_s = str(key).strip()
+                visited_bytes += len(key_s.encode("utf-8", errors="replace"))
+                if visited_bytes > MAX_PROTOCOL_SCAN_BYTES:
+                    raise ContractError(
+                        "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                        f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: '{context}' exceeds maximum scan payload size "
+                        f"({MAX_PROTOCOL_SCAN_BYTES} bytes).",
+                    )
+                if key_s.lower() in PROHIBITED_ROW_LEVEL_KEYS:
+                    raise ContractError(
+                        "ROW_LEVEL_DATA_PROHIBITED",
+                        f"ROW_LEVEL_DATA_PROHIBITED: row-level patient record field '{key_s}' in {cur_ctx} is strictly prohibited in protocol rendering.",
+                    )
+            for key, val in reversed(items):
+                key_s = str(key).strip()
+                stack.append((val, f"{cur_ctx}.{key_s}", depth + 1, next_ancestors))
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            obj_id = id(cur)
+            if obj_id in ancestors:
+                raise ContractError(
+                    "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
+                    f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: cyclic sequence reference detected at '{cur_ctx}'.",
+                )
+            next_ancestors = ancestors | {obj_id}
+            seq = list(cur)
+            for idx in range(len(seq) - 1, -1, -1):
+                stack.append((seq[idx], f"{cur_ctx}[{idx}]", depth + 1, next_ancestors))
 
 
 def _esc(value: object) -> str:
@@ -173,11 +233,22 @@ def _extract_safe_ingest_meta(ingest_manifest: dict | None) -> dict[str, Any]:
 
 def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict[str, Any] | None:
     merged: dict[str, Any] = {}
-    if isinstance(extra_rct, dict):
-        merged.update(extra_rct)
     if isinstance(protocol_rct, dict):
-        for k, v in protocol_rct.items():
-            if v not in (None, ""):
+        merged.update(protocol_rct)
+    if isinstance(extra_rct, dict):
+        has_authoritative_audit = any(
+            k in extra_rct for k in ("arm_alignment_status", "overall_alignment_status", "dimension_audit")
+        )
+        for k, v in extra_rct.items():
+            if v not in (None, "") or (
+                has_authoritative_audit
+                and k in (
+                    "arm_alignment_warning",
+                    "protocol_alignment_warning",
+                    "arm_alignment_status",
+                    "overall_alignment_status",
+                )
+            ):
                 merged[k] = v
     nct_id = str(merged.get("nct_id") or "").strip()
     if not nct_id:
@@ -186,6 +257,34 @@ def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict
     po0 = po_list[0] if po_list and isinstance(po_list[0], dict) else {}
     exp_arms = merged.get("experimental_arms") if isinstance(merged.get("experimental_arms"), list) else []
     comp_arms = merged.get("comparator_arms") if isinstance(merged.get("comparator_arms"), list) else []
+
+    arm_status = str(merged.get("arm_alignment_status") or "").strip()
+    arm_warn = str(merged.get("arm_alignment_warning") or "").strip()
+    overall_status = str(merged.get("overall_alignment_status") or "").strip()
+    proto_warn = str(merged.get("protocol_alignment_warning") or "").strip()
+
+    has_arm_divergence = bool(arm_warn) or (
+        bool(arm_status)
+        and arm_status not in ("exact_dual_arm", "single_intervention_matched", "unspecified", "aligned")
+    )
+    has_proto_divergence = bool(proto_warn) or (
+        bool(overall_status) and overall_status != "protocol_aligned"
+    )
+    has_any_divergence = has_arm_divergence or has_proto_divergence
+
+    arm_confirmed = (merged.get("confirm_arm_mismatch") is True) or ("confirm_arm_mismatch=true" in arm_warn)
+    proto_confirmed = (
+        (merged.get("confirm_protocol_mismatch") is True)
+        or arm_confirmed
+        or ("confirm_protocol_mismatch=true" in proto_warn)
+        or ("confirm_arm_mismatch=true" in proto_warn)
+    )
+    divergence_confirmed = bool(
+        has_any_divergence
+        and (not has_arm_divergence or arm_confirmed)
+        and (not has_proto_divergence or proto_confirmed)
+    )
+
     return {
         "nct_id": nct_id,
         "brief_title": str(merged.get("brief_title") or nct_id).strip(),
@@ -196,10 +295,12 @@ def _merge_target_rct(protocol_rct: dict | None, extra_rct: dict | None) -> dict
         "comparator_arms": [str(a).strip() for a in comp_arms if str(a).strip()],
         "primary_outcome_measure": str(merged.get("primary_outcome_measure") or po0.get("measure") or "").strip(),
         "primary_outcome_timeframe": str(merged.get("primary_outcome_timeframe") or po0.get("timeFrame") or "").strip(),
-        "arm_alignment_status": str(merged.get("arm_alignment_status") or "").strip(),
-        "arm_alignment_warning": str(merged.get("arm_alignment_warning") or "").strip(),
-        "overall_alignment_status": str(merged.get("overall_alignment_status") or "").strip(),
-        "protocol_alignment_warning": str(merged.get("protocol_alignment_warning") or "").strip(),
+        "arm_alignment_status": arm_status,
+        "arm_alignment_warning": arm_warn,
+        "overall_alignment_status": overall_status,
+        "protocol_alignment_warning": proto_warn,
+        "has_any_divergence": has_any_divergence,
+        "divergence_confirmed": divergence_confirmed,
     }
 
 
@@ -687,9 +788,16 @@ def _render_markdown(sec: dict[str, Any]) -> str:
                 f"  - **对齐核验状态**：`overall_alignment_status = {rct['overall_alignment_status'] or '—'}`，"
                 f"`arm_alignment_status = {rct['arm_alignment_status'] or '—'}`"
             )
-        if rct["arm_alignment_warning"] or rct["protocol_alignment_warning"]:
+        if rct["has_any_divergence"]:
             lines.append("")
-            lines.append("> **⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）**")
+            if rct["divergence_confirmed"]:
+                lines.append("> **⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）**")
+            else:
+                lines.append("> **⚠️ 目标 RCT 对标偏离警示（存在未显式确认的对标偏离警告）**")
+                lines.append(
+                    "> - **确认状态核验**：当前协议携带目标 RCT 对标偏离信息，但未附带显式确认标志"
+                    "（`confirm_arm_mismatch=true` / `confirm_protocol_mismatch=true`），不得视为已完成对标确认。"
+                )
             if rct["arm_alignment_warning"]:
                 lines.append(f"> - **双臂对齐偏离说明（`arm_alignment_warning`）**：{rct['arm_alignment_warning']}")
             if rct["protocol_alignment_warning"]:
@@ -829,8 +937,16 @@ def _render_html(sec: dict[str, Any]) -> str:
                 f"<code>arm_alignment_status = {_esc(rct['arm_alignment_status'] or '—')}</code></li>"
             )
         warn_box = ""
-        if rct["arm_alignment_warning"] or rct["protocol_alignment_warning"]:
+        if rct["has_any_divergence"]:
             warn_items = []
+            if rct["divergence_confirmed"]:
+                warn_heading = "⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）"
+            else:
+                warn_heading = "⚠️ 目标 RCT 对标偏离警示（存在未显式确认的对标偏离警告）"
+                warn_items.append(
+                    "<li><strong>确认状态核验</strong>：当前协议携带目标 RCT 对标偏离信息，但未附带显式确认标志"
+                    "（<code>confirm_arm_mismatch=true</code> / <code>confirm_protocol_mismatch=true</code>），不得视为已完成对标确认。</li>"
+                )
             if rct["arm_alignment_warning"]:
                 warn_items.append(
                     f"<li><strong>双臂对齐偏离说明（<code>arm_alignment_warning</code>）</strong>：{_esc(rct['arm_alignment_warning'])}</li>"
@@ -842,7 +958,7 @@ def _render_html(sec: dict[str, Any]) -> str:
             warn_items.append("<li><strong>使用边界</strong>：目标试验仅作为纳排结构与随访时间窗的公开参考锚点，不得宣称与原随机对照试验具备直接可比性。</li>")
             warn_box = (
                 "<div class=\"warn-box\" role=\"alert\">"
-                "<strong>⚠️ 目标 RCT 对标偏离参考声明（研究者已显式确认偏离）</strong>"
+                f"<strong>{warn_heading}</strong>"
                 f"<ul>{''.join(warn_items)}</ul></div>"
             )
         rct_html = (

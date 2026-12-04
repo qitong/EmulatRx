@@ -680,6 +680,24 @@ class TTERunner:
                 elif item.is_file():
                     shutil.copyfile(item, target)
             attach_protocol_documents_to_bundle_dir(staging)
+            if gate_status == "passed":
+                if (staging / "ccw_preview_report.html").is_file():
+                    shutil.copyfile(staging / "ccw_preview_report.html", staging / "report.html")
+                if (staging / "curves" / "ccw_cif_curves.csv").is_file():
+                    shutil.copyfile(staging / "curves" / "ccw_cif_curves.csv", staging / "cif_curves.csv")
+                ccw_man_path = staging / "run_manifest.json"
+                if ccw_man_path.is_file() and not ccw_man_path.is_symlink():
+                    ccw_man = json.loads(ccw_man_path.read_text(encoding="utf-8"))
+                    out_paths = list(ccw_man.get("output_paths") or [])
+                    out_sha = dict(ccw_man.get("output_sha256") or {})
+                    for alias_name in ("report.html", "cif_curves.csv"):
+                        if (staging / alias_name).is_file():
+                            if alias_name not in out_paths:
+                                out_paths.append(alias_name)
+                            out_sha[alias_name] = _sha256(staging / alias_name)
+                    ccw_man["output_paths"] = sorted(out_paths)
+                    ccw_man["output_sha256"] = {k: out_sha[k] for k in sorted(out_sha)}
+                    _atomic_write_bytes(ccw_man_path, _bytes(ccw_man))
             state = "completed" if gate_status == "passed" else "blocked"
             status = {
                 "run_id": run_id,
@@ -1500,13 +1518,20 @@ class TTERunner:
                         raise RuntimeError("estimate diagnostic lineage mismatch")
             advance("artifact_audit")
             write_protocol_documents_to_dir(path, protocol)
-            files = [p for p in path.rglob("*") if p.is_file()]
-            total_bytes = sum(p.stat().st_size for p in files)
-            if total_bytes > MAX_ARTIFACT_BYTES:
-                raise RuntimeError("run artifacts exceed limit")
+            if status["gate_status"] == "passed":
+                if (path / "estimates" / "audit_report.md").is_file():
+                    shutil.copyfile(path / "estimates" / "audit_report.md", path / "audit_report.md")
+                if (path / "estimates" / "estimates.json").is_file():
+                    shutil.copyfile(path / "estimates" / "estimates.json", path / "estimates.json")
+                self._write_combined_cif_curves_csv(path / "estimates" / "curves", path / "cif_curves.csv")
+
             protocol_manifest = json.loads((path / "protocol_check" / "run_manifest.json").read_text(encoding="utf-8"))
-            status["artifact_bytes"] = total_bytes
-            manifest = {
+            finished_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            status["state"] = "completed" if status["gate_status"] == "passed" else "blocked"
+            status["stage"] = "complete"
+            status["finished_utc"] = finished_utc
+
+            base_manifest = {
                 "source_mode": "synthetic_only",
                 "code_commit": protocol_manifest["code_commit"],
                 "code_dirty": protocol_manifest["code_dirty"],
@@ -1515,16 +1540,41 @@ class TTERunner:
                 "cohort_rows": screen["generated_rows"],
                 "eligible_rows": screen["eligible_rows"],
                 "dependency_versions": protocol_manifest["dependency_versions"],
-                "output_sha256": {
-                    str(p.relative_to(path)): _sha256(p)
-                    for p in files
-                    if p.name != "status.json" and not p.name.startswith(".status-")
-                },
+                "output_sha256": {},
             }
-            (path / "preview_manifest.json").write_bytes(_bytes(manifest))
-            status["state"] = "completed" if status["gate_status"] == "passed" else "blocked"
-            status["stage"] = "complete"
-            status["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
+            if status["gate_status"] == "passed":
+                self._publish_synthetic_report(path, status)
+
+            files = sorted(
+                (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
+                key=lambda item: str(item.relative_to(path)),
+            )
+            total_bytes = sum(p.stat().st_size for p in files)
+            if total_bytes > MAX_ARTIFACT_BYTES:
+                raise RuntimeError("run artifacts exceed limit")
+            status["artifact_bytes"] = total_bytes
+            out_sha = {
+                str(p.relative_to(path)): _sha256(p)
+                for p in files
+                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                and not p.name.startswith(".status-")
+                and not p.name.startswith(".")
+            }
+            manifest = {
+                **base_manifest,
+                "output_sha256": out_sha,
+            }
+            run_manifest = {
+                "status": "completed" if status["gate_status"] == "passed" else "gate_blocked",
+                "activity": "tte_synthetic_preview_bundle",
+                **base_manifest,
+                "output_paths": sorted(out_sha),
+                "output_sha256": out_sha,
+                "run_at_utc": finished_utc,
+            }
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(manifest))
+            _atomic_write_bytes(path / "run_manifest.json", _bytes(run_manifest))
             self._write_status(path, status)
         except (subprocess.TimeoutExpired, TimeoutError):
             self._write_status(path, dict(status, state="failed", error="运行超过 90 秒，请减少队列行数或 Bootstrap 次数。",
@@ -1564,9 +1614,19 @@ class TTERunner:
             for doc_name in ("protocol_document.md", "protocol_document.html"):
                 if (bundle_dir / doc_name).is_file():
                     shutil.copyfile(bundle_dir / doc_name, path / doc_name)
+            if status["gate_status"] == "passed":
+                if (bundle_dir / "audit_report.md").is_file():
+                    shutil.copyfile(bundle_dir / "audit_report.md", path / "audit_report.md")
+                if (bundle_dir / "estimates.json").is_file():
+                    shutil.copyfile(bundle_dir / "estimates.json", path / "estimates.json")
+                self._write_combined_cif_curves_csv(bundle_dir / "curves", path / "cif_curves.csv")
 
-            files = [p for p in path.rglob("*") if p.is_file() and p.name != "status.json" and not p.name.startswith(".status-")]
-            preview_man = {
+            finished_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            status["state"] = "completed" if code == 0 else "blocked"
+            status["stage"] = "complete"
+            status["finished_utc"] = finished_utc
+
+            base_man = {
                 "source_mode": SOURCE_MODE_SIMULATED_COHORT,
                 "code_commit": run_man["code_commit"],
                 "code_dirty": run_man["code_dirty"],
@@ -1575,13 +1635,35 @@ class TTERunner:
                 "cohort_rows": status["cohort_rows"],
                 "eligible_rows": status["eligible_rows"],
                 "dependency_versions": run_man["dependency_versions"],
-                "output_sha256": {str(p.relative_to(path)): _sha256(p) for p in files},
+                "output_sha256": {},
             }
-            (path / "preview_manifest.json").write_bytes(_bytes(preview_man))
-            status["state"] = "completed" if code == 0 else "blocked"
-            status["stage"] = "complete"
-            status["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_man))
             self._publish_dualmode_report(path, status)
+            if (path / "dualmode_report.html").is_file():
+                shutil.copyfile(path / "dualmode_report.html", path / "report.html")
+
+            files = sorted(
+                (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
+                key=lambda item: str(item.relative_to(path)),
+            )
+            out_sha = {
+                str(p.relative_to(path)): _sha256(p)
+                for p in files
+                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                and not p.name.startswith(".status-")
+                and not p.name.startswith(".")
+            }
+            preview_man = {**base_man, "output_sha256": out_sha}
+            unified_man = {
+                "status": "completed" if status["gate_status"] == "passed" else "gate_blocked",
+                "activity": "tte_simulated_cohort_bundle",
+                **base_man,
+                "output_paths": sorted(out_sha),
+                "output_sha256": out_sha,
+                "run_at_utc": finished_utc,
+            }
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(preview_man))
+            _atomic_write_bytes(path / "run_manifest.json", _bytes(unified_man))
             self._write_status(path, status)
         except ContractError as exc:
             self._write_status(
@@ -1633,9 +1715,19 @@ class TTERunner:
             for doc_name in ("protocol_document.md", "protocol_document.html"):
                 if (bundle_dir / doc_name).is_file():
                     shutil.copyfile(bundle_dir / doc_name, path / doc_name)
+            if status["gate_status"] == "passed":
+                if (bundle_dir / "audit_report.md").is_file():
+                    shutil.copyfile(bundle_dir / "audit_report.md", path / "audit_report.md")
+                if (bundle_dir / "estimates.json").is_file():
+                    shutil.copyfile(bundle_dir / "estimates.json", path / "estimates.json")
+                self._write_combined_cif_curves_csv(bundle_dir / "curves", path / "cif_curves.csv")
 
-            files = [p for p in path.rglob("*") if p.is_file() and p.name != "status.json" and not p.name.startswith(".status-")]
-            preview_man = {
+            finished_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            status["state"] = "completed" if code == 0 else "blocked"
+            status["stage"] = "complete"
+            status["finished_utc"] = finished_utc
+
+            base_man = {
                 "source_mode": SOURCE_MODE_USER_COHORT,
                 "code_commit": run_man["code_commit"],
                 "code_dirty": run_man["code_dirty"],
@@ -1645,13 +1737,36 @@ class TTERunner:
                 "eligible_rows": status["eligible_rows"],
                 "input_sha256": res["input_sha256"],
                 "dependency_versions": run_man["dependency_versions"],
-                "output_sha256": {str(p.relative_to(path)): _sha256(p) for p in files},
+                "output_sha256": {},
             }
-            (path / "preview_manifest.json").write_bytes(_bytes(preview_man))
-            status["state"] = "completed" if code == 0 else "blocked"
-            status["stage"] = "complete"
-            status["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_man))
             self._publish_dualmode_report(path, status)
+            if (path / "dualmode_report.html").is_file():
+                shutil.copyfile(path / "dualmode_report.html", path / "report.html")
+
+            files = sorted(
+                (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
+                key=lambda item: str(item.relative_to(path)),
+            )
+            out_sha = {
+                str(p.relative_to(path)): _sha256(p)
+                for p in files
+                if p.name not in ("status.json", "preview_manifest.json", "run_manifest.json")
+                and not p.name.startswith(".status-")
+                and not p.name.startswith(".")
+                and str(p.relative_to(path)) not in ("bundle/standardized_cohort.csv", "bundle/weighted_cohort.csv")
+            }
+            preview_man = {**base_man, "output_sha256": out_sha}
+            unified_man = {
+                "status": "completed" if status["gate_status"] == "passed" else "gate_blocked",
+                "activity": "tte_user_cohort_bundle",
+                **base_man,
+                "output_paths": sorted(out_sha),
+                "output_sha256": out_sha,
+                "run_at_utc": finished_utc,
+            }
+            _atomic_write_bytes(path / "preview_manifest.json", _bytes(preview_man))
+            _atomic_write_bytes(path / "run_manifest.json", _bytes(unified_man))
             self._write_status(path, status)
         except ContractError as exc:
             self._write_status(
@@ -1678,6 +1793,73 @@ class TTERunner:
 
     def _bind_worker_namespace(self, status: dict):
         return CURRENT_USER_NAMESPACE.set(str(status.get("user_namespace") or "default"))
+
+    @staticmethod
+    def _write_combined_cif_curves_csv(curves_dir: Path, dest: Path) -> bool:
+        if not curves_dir.is_dir():
+            return False
+        curve_files = [p for p in sorted(curves_dir.glob("*.csv")) if p.is_file() and not p.is_symlink()]
+        if not curve_files:
+            return False
+        fieldnames: list[str] | None = None
+        merged_rows: list[dict[str, str]] = []
+        for cpath in curve_files:
+            with cpath.open("r", encoding="utf-8", newline="") as stream:
+                reader = csv.DictReader(stream)
+                if reader.fieldnames and fieldnames is None:
+                    fieldnames = list(reader.fieldnames)
+                for row in reader:
+                    merged_rows.append(dict(row))
+        if not fieldnames:
+            shutil.copyfile(curve_files[0], dest)
+            return True
+        import io as _io
+
+        buf = _io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for row in merged_rows:
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
+        _atomic_write_bytes(dest, buf.getvalue().encode("utf-8"))
+        return True
+
+    def _publish_synthetic_report(self, path: Path, status: dict) -> None:
+        if status.get("kind", "synthetic_tte") != "synthetic_tte":
+            return
+        token = self._bind_worker_namespace(status)
+        try:
+            import html as _html
+            from .tte_views import report_view
+
+            view = self._materialize(path, status)
+            if "normalized_protocol" not in view:
+                return
+            body = report_view(view, path.parent)
+            title = f"EmulatRx · 合成目标试验模拟研究方案与分析报告（{view['normalized_protocol']['study_title']}）"
+            code_commit = str((view.get("preview_manifest") or {}).get("code_commit") or "development")
+            doc = (
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                f"<title>{_html.escape(title)}</title>"
+                "<style>:root{--ink:#18332f;--muted:#536965;--line:#d5dfd9;--paper:#fbfaf6;--accent:#176b5e;--soft:#e9f3ee;--warn:#fff1d7}"
+                "*{box-sizing:border-box}body{font:16px/1.65 'PingFang SC','Noto Sans CJK SC','Source Han Sans SC',sans-serif;background:#eef2ef;color:var(--ink);margin:0}"
+                "main{max-width:1180px;margin:22px auto;padding:clamp(18px,3vw,40px);background:var(--paper);border:1px solid var(--line);box-shadow:0 8px 28px #18332f12}"
+                "h1,h2,h3{font-family:'Noto Serif CJK SC','Songti SC',serif;line-height:1.35}h1{margin:0 0 6px;font-size:1.82rem}h2{margin:32px 0 14px;font-size:1.48rem;border-bottom:1px solid var(--line);padding-bottom:8px}h3{margin:18px 0 8px;font-size:1.14rem}"
+                "p{max-width:86ch}.eyebrow{font-size:.78rem;letter-spacing:.1em;color:var(--accent);font-weight:700}"
+                ".notice{background:var(--warn);border-left:5px solid #a26416;padding:12px 16px;margin:16px 0;font-size:.92rem}.error{background:#fff0ec;color:#912b1d;border-left:4px solid #ae4937;padding:10px 14px}"
+                "pre{white-space:pre-wrap;word-break:break-word;background:#eef2ef;padding:14px;max-height:550px;overflow:auto;font-size:.82rem}details{border:1px solid var(--line);border-radius:5px;background:#fff;margin:14px 0;padding:10px 14px}summary{cursor:pointer;font-weight:700;color:var(--accent)}"
+                ".scroll{overflow:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-size:.88rem}td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}th{background:#eef3ef}"
+                "figure{display:inline-block;vertical-align:top;max-width:48.5%;min-width:320px;margin:8px 1% 8px 0}figure svg{width:100%;height:auto;background:#f8faf8}figcaption{font-weight:700;margin-bottom:6px}.legend{font-size:.8rem;margin-top:6px}a{color:#125e53}code{font-size:.82rem;word-break:break-all}"
+                "@media print{body{background:white;color:#111}main{border:0;box-shadow:none;max-width:none;margin:0;padding:0}.notice{background:white;border:1px solid #aaa}.print-hide{display:none!important}details{border:0;padding:0}details>summary{display:none}details>*{display:block}figure{break-inside:avoid}.scroll{overflow:visible}table{font-size:9pt}td,th{white-space:normal;padding:4px}}"
+                "</style></head><body><main>"
+                "<h1>EmulatRx · 目标试验模拟（TTE）双轨研究工作台</h1>"
+                "<div class=\"notice\"><strong>方法学与数据隐私边界：</strong>合成基准（synthetic_only）为完全合成教学实例，非真实患者数据、非临床疗效证据。</div>"
+                f"<p class=\"eyebrow\">确定性引擎提交 <code>{_html.escape(code_commit)}</code></p>"
+                f"{body}</main></body></html>"
+            )
+            _atomic_write_bytes(path / "report.html", doc.encode("utf-8"))
+        finally:
+            CURRENT_USER_NAMESPACE.reset(token)
 
     def _publish_dualmode_report(self, path: Path, status: dict) -> None:
         if status.get("kind") not in ("user_cohort_tte", "simulated_cohort_tte"):
@@ -1708,7 +1890,7 @@ class TTERunner:
 
         kind = status.get("kind", "synthetic_tte")
         if kind == "grace_period_ccw":
-            return {**status, "available_artifacts": self.artifacts(run_id)}
+            return {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
         if kind == "synthetic_tte":
             diagnostic = json.loads((path / "diagnostics" / "diagnostics_summary.json").read_text(encoding="utf-8"))
             _, screening_attrition = _csv_rows(path / "screen" / "eligibility_attrition.csv", limit=30)
@@ -1724,7 +1906,7 @@ class TTERunner:
                 "balance": balance,
                 "sample_cases": sample,
                 "preview_manifest": manifest,
-                "available_artifacts": self.artifacts(run_id),
+                "available_artifacts": self.artifacts(run_id, _status_override=status),
             }
             if status["gate_status"] == "passed":
                 estimates = json.loads((path / "estimates" / "estimates.json").read_text(encoding="utf-8"))
@@ -1769,7 +1951,7 @@ class TTERunner:
             "balance": balance,
             "propensity_overlap": ps_hist,
             "preview_manifest": manifest,
-            "available_artifacts": self.artifacts(run_id),
+            "available_artifacts": self.artifacts(run_id, _status_override=status),
         }
         if status["gate_status"] == "passed":
             estimates = json.loads((bdir / "estimates.json").read_text(encoding="utf-8"))
@@ -1778,9 +1960,9 @@ class TTERunner:
             result["audit_report_markdown"] = (bdir / "audit_report.md").read_text(encoding="utf-8")
         return result
 
-    def artifacts(self, run_id):
+    def artifacts(self, run_id, *, _status_override: dict | None = None):
         path = self._path(run_id)
-        status = self._status(path)
+        status = _status_override if isinstance(_status_override, dict) else self._status(path)
         if status["state"] not in ("completed", "blocked"):
             return []
         kind = status.get("kind", "synthetic_tte")
@@ -1790,9 +1972,11 @@ class TTERunner:
                 "normalized_protocol.json",
                 "protocol_document.md",
                 "protocol_document.html",
+                "report.html",
                 "ccw_estimates.json",
                 "ccw_preview_report.html",
                 "audit_report.md",
+                "cif_curves.csv",
                 "run_manifest.json",
                 "ccw_diagnostics.json",
                 "ccw_attrition.json",
@@ -1806,6 +1990,11 @@ class TTERunner:
                 "protocol.json",
                 "protocol_document.md",
                 "protocol_document.html",
+                "report.html",
+                "audit_report.md",
+                "estimates.json",
+                "cif_curves.csv",
+                "run_manifest.json",
                 "preview_manifest.json",
                 "protocol_check/normalized_protocol.json",
                 "protocol_check/protocol_check_report.md",
@@ -1837,8 +2026,13 @@ class TTERunner:
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
             "dualmode_report.html",
+            "report.html",
             "protocol_document.md",
             "protocol_document.html",
+            "audit_report.md",
+            "estimates.json",
+            "cif_curves.csv",
+            "run_manifest.json",
             "preview_manifest.json",
             "target_rct.json",
             "bundle/normalized_protocol.json",
@@ -1868,10 +2062,10 @@ class TTERunner:
 
     def artifact_path(self, run_id, name):
         if name not in self.artifacts(run_id):
-            raise ContractError("ARTIFACT_NOT_FOUND", "artifact is unavailable for this run")
+            raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable for this run")
         path = self._path(run_id) / name
         if path.is_symlink() or not path.is_file():
-            raise ContractError("ARTIFACT_NOT_FOUND", "artifact is unavailable")
+            raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable")
         return path
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
