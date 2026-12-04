@@ -95,6 +95,7 @@ jobs:
               "validate_tte_protocol", "validate_ccw_protocol", "diagnose_tte_feasibility",
               "run_static_or_landmark_tte", "run_grace_period_ccw", "get_tte_run_status",
               "get_tte_result_summary", "export_tte_artifact",
+              "get_tte_artifact_manifest", "acknowledge_tte_handback",
           ):
               assert tool_name in mcp_body, tool_name
           res_code, res_body = status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":2,"method":"resources/list"}', headers=mcp_hdr, method="POST"))

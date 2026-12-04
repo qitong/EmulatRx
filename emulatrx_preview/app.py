@@ -72,7 +72,7 @@ def _public_interpretation(interp: dict) -> dict:
     return {k: v for k, v in interp.items() if k != "sanitized_llm_payload"}
 
 
-def _contract_error_json(exc: ContractError) -> JSONResponse:
+def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
     if exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
         status_http = 422
     elif exc.code == "COHORT_FILE_TOO_LARGE":
@@ -90,7 +90,7 @@ def _contract_error_json(exc: ContractError) -> JSONResponse:
     else:
         status_http = 400
     return JSONResponse(
-        {"error": f"{exc.code}: {exc}", "code": exc.code, "error_code": exc.code},
+        {"error": f"{exc.code}: {exc}", "code": exc.code, "error_code": exc.code, **(extra or {})},
         status_code=status_http,
         headers={"Cache-Control": "no-store"},
     )
@@ -1015,16 +1015,7 @@ async def api_v1_tte_benchmark(request):
         report = benchmark_from_payload(payload, runner)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
-        status_code = 404 if exc.code in {"RUN_NOT_FOUND", "INVALID_RUN_ID"} else 400
-        return JSONResponse(
-            {
-                "error": f"{exc.code}: {exc}",
-                "code": exc.code,
-                "interpretive_guardrail": interpretive_guardrail(),
-            },
-            status_code=status_code,
-            headers={"Cache-Control": "no-store"},
-        )
+        return _contract_error_json(exc, extra={"interpretive_guardrail": interpretive_guardrail()})
 
 
 async def new_protocol(request):
@@ -1067,12 +1058,14 @@ async def create_run(request):
 async def show_run(request):
     try:
         result = runner.get(request.path_params["run_id"])
+        handback = runner.get_handback_status(request.path_params["run_id"])
     except (ContractError, OSError, ValueError):
         return page("运行不存在或已过期。", status=404)
     is_running = result["state"] in ("queued", "running")
+    handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
     if result.get("kind", "synthetic_tte") != "synthetic_tte":
-        return page(_render_dualmode_or_ccw(result), refresh=is_running)
-    return page(result_view(result, runner.root), refresh=is_running)
+        return page(handback_banner + _render_dualmode_or_ccw(result), refresh=is_running)
+    return page(handback_banner + result_view(result, runner.root), refresh=is_running)
 
 
 async def show_cohort(request):

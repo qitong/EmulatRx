@@ -724,7 +724,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Legacy alias of get_tte_run_status that also returns the bounded run payload.")
     def get_tte_run(run_id: str) -> dict:
-        result = runner.get(run_id)
+        result = {**runner.get(run_id), **runner.get_handback_status(run_id)}
         if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 32 * 1024:
             compact = {
                 "run_id": result["run_id"],
@@ -734,6 +734,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 "cohort_rows": result.get("cohort_rows"),
                 "eligible_rows": result.get("eligible_rows"),
                 "available_artifacts": result.get("available_artifacts", []),
+                **{key: result[key] for key in ("handback_state", "manifest_sha256", "artifact_count", "total_artifact_bytes", "handback_ack")},
                 "truncated": True,
                 "hint": "Read specific artifacts with read_tte_artifact",
             }
@@ -835,24 +836,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
-        import hashlib
-
         path = _artifact_file(run_id, artifact_name)
-        raw = path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if mode == "json":
-            return {"artifact_name": artifact_name, "sha256": digest, "size_bytes": len(raw), "mode": "json", "truncated": False, "json": json.loads(raw.decode("utf-8"))}
-        if mode == "base64_chunk":
-            chunk = runner.read_artifact(run_id, str(path.relative_to(runner._path(run_id))), offset=offset, limit=limit)
-            return {"artifact_name": artifact_name, **chunk, "size_bytes": len(raw), "eof": chunk["next_offset"] >= len(raw), "sha256": digest}
-        if mode != "text":
-            raise ContractError("INVALID_EXPORT_MODE", "mode must be text, json, or base64_chunk")
-        text = raw.decode("utf-8")
-        returned = text[:200000]
-        response = {"artifact_name": artifact_name, "sha256": digest, "size_bytes": len(raw), "mode": "text", "total_chars": len(text), "returned_chars": len(returned), "returned_bytes": len(returned.encode("utf-8")), "truncated": len(text) > 200000, "text": returned}
-        if response["truncated"]:
-            response.update(truncation_warning="Text is truncated at 200000 characters; use base64_chunk to verify the complete artifact.", recommended_mode="base64_chunk")
-        return response
+        name = str(path.relative_to(runner._path(run_id)))
+        return runner.read_artifact_snapshot(run_id, name, artifact_name=artifact_name, mode=mode, offset=offset, limit=limit)
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
@@ -927,6 +913,10 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
     run_id = str(payload.get("run_id") or "").strip()
     if run_id:
         run_record = runner.get(run_id)
+        if run_record.get("state") in ("queued", "running"):
+            raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
+        if run_record.get("state") not in ("completed", "blocked"):
+            raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
         run_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
         # Persisted run state is authoritative. Drop caller overrides before they can
         # upgrade gate_passed, alignment, or a synthetic demo pasted next to run_id.

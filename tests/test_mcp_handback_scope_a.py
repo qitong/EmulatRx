@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -257,13 +258,18 @@ class HandbackScopeATests(unittest.TestCase):
         old = time.time() - 1000
         os.utime(oldest_path, (old, old))
         os.utime(first_session, (old, old))
-        for _ in range(100):
+        referenced_id, referenced_path = self.make_run(state="running", name=None)
+        referenced_status = self.runner._status(referenced_path)
+        referenced_status["session_id"] = first_session.name
+        self.runner._write_status(referenced_path, referenced_status)
+        for _ in range(99):
             self.make_run()
         for i in range(60):
             (self.runner._sessions_parent("tte1") / f"{i:032x}").mkdir()
         self.runner.cleanup()
         self.assertFalse(oldest_path.exists())
         self.assertFalse(first_session.exists())
+        self.assertTrue(referenced_path.exists(), referenced_id)
         self.assertEqual(RETENTION_SECONDS, 86400)
 
     def test_four_hour_boundary_keeps_pending_ack_contract_ready(self):
@@ -277,6 +283,163 @@ class HandbackScopeATests(unittest.TestCase):
             self.assertEqual(state["handback_state"], "pending_ack")
             self.assertEqual(len(state["manifest_sha256"]), 64)
             self.assertGreater(state["total_artifact_bytes"], 0)
+
+    def test_real_benchmark_engine_rest_and_mcp_refresh_manifest(self):
+        run_id, path = self.make_run()
+        status = self.runner._status(path)
+        status.update({
+            "target_rct": {
+                "nct_id": "NCT01243424",
+                "overall_alignment_status": "protocol_aligned",
+                "population_alignment": "matched",
+                "arm_alignment_status": "exact_dual_arm",
+                "outcome_alignment": "matched",
+                "followup_alignment": "adequate",
+            },
+            "estimates": {"co_presented_comparison_table": [{"cshr_primary": 0.90, "cshr_primary_ci_lower": 0.75, "cshr_primary_ci_upper": 1.08}]},
+        })
+        self.runner._write_status(path, status)
+        before = self.bound("tte1", self.runner.artifact_manifest, run_id)
+        self.bound("tte1", self.runner.acknowledge_handback, run_id, manifest_sha256=before["manifest_sha256"], client_saved_confirmed=True)
+        with mock.patch("emulatrx_tte.benchmarking._utc_now", return_value="2026-12-04T00:00:00Z"):
+            rest = self.client.post("/api/v1/tte/benchmark", headers=self.headers("tte1"), json={"run_id": run_id, "nct_id": "NCT01243424"})
+        self.assertEqual(rest.status_code, 200, rest.text[:500])
+        self.assertIs(rest.json()["ipd_used"], False)
+        saved = json.loads((path / "benchmark_result.json").read_text())
+        self.assertEqual(saved, rest.json())
+        middle = self.bound("tte1", self.runner.artifact_manifest, run_id)
+        self.assertIn("benchmark_result.json", [row["name"] for row in middle["artifacts"]])
+        self.assertNotEqual(before["manifest_sha256"], middle["manifest_sha256"])
+        self.assertEqual(self.bound("tte1", self.runner.get_handback_status, run_id)["handback_state"], "pending_ack")
+        self.bound("tte1", self.runner.acknowledge_handback, run_id, manifest_sha256=middle["manifest_sha256"], client_saved_confirmed=True)
+        with mock.patch("emulatrx_tte.benchmarking._utc_now", return_value="2026-12-04T00:00:01Z"):
+            mcp_report = self.mcp("tte1", "benchmark_rct_and_negative_control", {"run_id": run_id, "nct_id": "NCT01243424"})
+        self.assertIs(mcp_report["ipd_used"], False)
+        self.assertEqual(json.loads((path / "benchmark_result.json").read_text()), mcp_report)
+        after = self.bound("tte1", self.runner.artifact_manifest, run_id)
+        self.assertNotEqual(middle["manifest_sha256"], after["manifest_sha256"])
+        self.assertEqual(self.bound("tte1", self.runner.get_handback_status, run_id)["handback_state"], "pending_ack")
+
+    def test_binary_text_invalid_json_empty_and_ranges(self):
+        binary_id, _ = self.make_run(data=b"\xff\xfe\x00")
+        self.assertIn("[ARTIFACT_NOT_TEXT]", self.mcp("tte1", "export_tte_artifact", {"run_id": binary_id, "artifact_name": "audit_report.md", "mode": "text"}, error=True))
+        self.assertIn("base64_chunk", self.mcp("tte1", "export_tte_artifact", {"run_id": binary_id, "artifact_name": "audit_report.md", "mode": "text"}, error=True))
+        invalid_id, _ = self.make_run(data=b"{not-json}")
+        self.assertIn("[ARTIFACT_NOT_JSON]", self.mcp("tte1", "export_tte_artifact", {"run_id": invalid_id, "artifact_name": "audit_report.md", "mode": "json"}, error=True))
+        empty_id, _ = self.make_run(data=b"")
+        manifest = self.bound("tte1", self.runner.artifact_manifest, empty_id)
+        empty_row = next(row for row in manifest["artifacts"] if row["name"] == "audit_report.md")
+        self.assertEqual((empty_row["size_bytes"], empty_row["required_chunks"]), (0, 1))
+        first = self.mcp("tte1", "export_tte_artifact", {"run_id": empty_id, "artifact_name": "audit_report.md", "mode": "base64_chunk"})
+        self.assertTrue(first["eof"])
+        self.assertEqual((first["data"], first["size_bytes"], first["sha256"]), ("", 0, hashlib.sha256(b"").hexdigest()))
+        for offset, limit in ((-1, 1), (1, 1), (0, 0), (0, 16385)):
+            self.assert_code("INVALID_RANGE", self.bound, "tte1", self.runner.read_artifact_snapshot, empty_id, "audit_report.md", artifact_name="audit_report.md", mode="base64_chunk", offset=offset, limit=limit)
+        self.assertIn("[INVALID_EXPORT_MODE]", self.mcp("tte1", "export_tte_artifact", {"run_id": empty_id, "artifact_name": "audit_report.md", "mode": "unknown"}, error=True))
+
+    def test_benchmark_rejects_ipd_and_failed_run_http_409(self):
+        run_id, _ = self.make_run()
+        self.assert_code("INVALID_BENCHMARK_RESULT", self.bound, "tte1", self.runner.record_benchmark_artifact, run_id, {"ipd_used": True})
+        self.assert_code("INVALID_BENCHMARK_RESULT", self.bound, "tte1", self.runner.record_benchmark_artifact, run_id, {"status": "benchmarked"})
+        failed_id, _ = self.make_run(state="failed", name=None)
+        self.assert_code("HANDBACK_RUN_FAILED", self.bound, "tte1", self.runner.record_benchmark_artifact, failed_id, {"ipd_used": False})
+        queued_id, _ = self.make_run(state="queued", name=None)
+        self.assert_code("HANDBACK_RUN_NOT_READY", self.bound, "tte1", self.runner.record_benchmark_artifact, queued_id, {"ipd_used": False})
+        response = self.client.post("/api/v1/tte/benchmark", headers=self.headers("tte1"), json={"run_id": failed_id})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["code"], "HANDBACK_RUN_FAILED")
+        self.assertIn("interpretive_guardrail", response.json())
+
+    def test_rest_ack_rejects_invalid_payload_types(self):
+        run_id, _ = self.make_run()
+        url = f"/api/runs/{run_id}/handback-ack"
+        headers = self.headers("tte1")
+        invalid_json = self.client.post(url, headers={**headers, "Content-Type": "application/json"}, content=b"{")
+        self.assertEqual((invalid_json.status_code, invalid_json.json()["code"]), (400, "INVALID_JSON"))
+        array_body = self.client.post(url, headers=headers, json=[])
+        self.assertEqual((array_body.status_code, array_body.json()["code"]), (400, "INVALID_TYPE"))
+        for payload in ({"client_saved_confirmed": True}, {"manifest_sha256": None, "client_saved_confirmed": True}, {"manifest_sha256": 1, "client_saved_confirmed": True}, {"manifest_sha256": "", "client_saved_confirmed": True}):
+            response = self.client.post(url, headers=headers, json=payload)
+            self.assertEqual((response.status_code, response.json()["code"]), (400, "INVALID_MANIFEST_SHA256"))
+        digest = self.bound("tte1", self.runner.artifact_manifest, run_id)["manifest_sha256"]
+        saved_string = self.client.post(url, headers=headers, json={"manifest_sha256": digest, "client_saved_confirmed": "true"})
+        self.assertEqual((saved_string.status_code, saved_string.json()["code"]), (422, "HANDBACK_CLIENT_SAVE_NOT_CONFIRMED"))
+        null_note = self.client.post(url, headers=headers, json={"manifest_sha256": digest, "client_saved_confirmed": True, "client_note": None})
+        self.assertEqual((null_note.status_code, null_note.json()["code"]), (400, "INVALID_CLIENT_NOTE"))
+        self.assertIn("[INVALID_MANIFEST_SHA256]", self.mcp("tte1", "acknowledge_tte_handback", {"run_id": run_id, "manifest_sha256": "", "client_saved_confirmed": True}, error=True))
+
+    def test_legacy_get_run_includes_handback_full_and_compact(self):
+        run_id, path = self.make_run()
+        full = self.mcp("tte1", "get_tte_run", {"run_id": run_id})
+        self.assertEqual(full["handback_state"], "pending_ack")
+        self.assertEqual(len(full["manifest_sha256"]), 64)
+        self.assertEqual(full["artifact_count"], 2)
+        status = self.runner._status(path)
+        status["synthetic_padding"] = "x" * 35000
+        self.runner._write_status(path, status)
+        compact = self.mcp("tte1", "get_tte_run", {"run_id": run_id})
+        self.assertTrue(compact["truncated"])
+        self.assertEqual(compact["handback_state"], "pending_ack")
+        self.assertEqual(len(compact["manifest_sha256"]), 64)
+        self.assertEqual(compact["artifact_count"], 2)
+        self.assertIsNone(compact["handback_ack"])
+        manifest = self.bound("tte1", self.runner.artifact_manifest, run_id)
+        self.bound("tte1", self.runner.acknowledge_handback, run_id, manifest_sha256=manifest["manifest_sha256"], client_saved_confirmed=True)
+        acked = self.mcp("tte1", "get_tte_run", {"run_id": run_id})
+        self.assertEqual(acked["handback_state"], "acked")
+        self.assertEqual(acked["handback_ack"]["manifest_sha256"], manifest["manifest_sha256"])
+        html_page = self.client.get(f"/runs/{run_id}", headers=self.headers("tte1"))
+        self.assertEqual(html_page.status_code, 200)
+        self.assertIn("回传收妥状态", html_page.text)
+        self.assertIn("acked", html_page.text)
+
+    def test_export_snapshot_remains_self_consistent_during_atomic_replacement(self):
+        versions = []
+        for i in range(12):
+            payload = {"ipd_used": False, "version": i, "padding": chr(65 + i) * (18000 + i)}
+            raw = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            versions.append(raw)
+        run_id, _ = self.make_run(name="benchmark_result.json", data=versions[0])
+        by_hash = {hashlib.sha256(raw).hexdigest(): raw for raw in versions}
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def writer():
+            try:
+                barrier.wait()
+                for i in range(48):
+                    self.bound("tte1", self.runner.record_benchmark_artifact, run_id, {"ipd_used": False, "version": i % 12, "padding": chr(65 + i % 12) * (18000 + i % 12)})
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            barrier.wait()
+            for _ in range(32):
+                part = self.mcp("tte1", "export_tte_artifact", {"run_id": run_id, "artifact_name": "benchmark_result.json", "mode": "base64_chunk", "offset": 16000, "limit": 16000})
+                raw = by_hash.get(part["sha256"])
+                self.assertIsNotNone(raw, part)
+                self.assertEqual(part["size_bytes"], len(raw))
+                self.assertEqual(base64.b64decode(part["data"]), raw[16000:32000])
+                self.assertEqual(part["next_offset"], 16000 + len(raw[16000:32000]))
+                self.assertEqual(part["eof"], part["next_offset"] >= len(raw))
+        finally:
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_directory_mtime_slides_after_benchmark_and_ack_baseline(self):
+        run_id, path = self.make_run()
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        self.bound("tte1", self.runner.record_benchmark_artifact, run_id, {"ipd_used": False, "synthetic_diagnostic": "aggregate"})
+        self.assertGreater(path.stat().st_mtime, old)
+        os.utime(path, (old, old))
+        manifest = self.bound("tte1", self.runner.artifact_manifest, run_id)
+        self.bound("tte1", self.runner.acknowledge_handback, run_id, manifest_sha256=manifest["manifest_sha256"], client_saved_confirmed=True)
+        self.assertGreater(path.stat().st_mtime, old)
+        self.assertEqual(RETENTION_SECONDS, 24 * 60 * 60)
 
 
 if __name__ == "__main__":

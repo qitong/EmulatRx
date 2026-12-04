@@ -160,9 +160,9 @@ For full CLI flags, JSON field schemas, Web/MCP endpoints, and Python SDK signat
 
 ## 5. Agent MCP Suite and the 3-Tier Evidence Ladder
 
-`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR]` and authenticated `POST /mcp` expose the same 14 canonical tools, 4 resources, and `benchmark_rct_and_negative_control`.
+`python -m emulatrx_tte mcp-serve [--runs-dir DIR] [--allow-ingest-dir DIR]` and authenticated `POST /mcp` expose the same 16 canonical tools and 4 resources. `benchmark_rct_and_negative_control` is the 17th tool; its execution is controlled by `EMULATRX_ENABLE_BENCHMARKING`.
 
-Canonical tools: `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_result_summary`, `export_tte_artifact`.
+Canonical tools: `parse_research_idea`, `ingest_cohort_session`, `delete_cohort_session`, `search_target_rcts`, `audit_target_rct_alignment`, `draft_tte_protocol`, `validate_tte_protocol`, `validate_ccw_protocol`, `diagnose_tte_feasibility`, `run_static_or_landmark_tte`, `run_grace_period_ccw`, `get_tte_run_status`, `get_tte_artifact_manifest`, `acknowledge_tte_handback`, `get_tte_result_summary`, `export_tte_artifact`.
 
 Legacy aliases that still resolve: `profile_cohort_session`, `start_user_cohort_tte`, `start_simulated_rct_tte`, `start_synthetic_tte`, `get_tte_run`, `read_tte_artifact`.
 
@@ -170,4 +170,4 @@ Resources: `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schemas/tte-ccw-v1`
 
 When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason`.
 
-Local unittest loader counts on this tree: `validate` 26, `tte-foundation` 48 (`test_tte_*.py`, including `test_tte_clinical_ladder.py`), `service` 27 (`test_preview_service.py` 11 + `test_dualmode_workbench.py` 14 + `test_mcp_agent_suite.py` 2), full `discover -s tests` 101.
+Run `python -m unittest discover -s tests -v` for the full local suite; the `service` CI job also runs `test_mcp_handback_scope_a.py` for manifest, chunk, and ACK boundaries. Test counts are reported by the runner rather than frozen in this skill.
