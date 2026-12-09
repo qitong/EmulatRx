@@ -62,7 +62,7 @@ SAMPLE_COHORT_SPECS = {
         "sample_id": "t2dm_cv_carolina",
         "filename": "cardiovascular_t2dm_linagliptin_vs_glimepiride_1400.csv",
         "title_zh": "样表 3 · 2 型糖尿病高心血管风险主动对照队列（Linagliptin vs Glimepiride，1,400 例）",
-        "subtitle_zh": "四维精确对标国际多中心 III 期心血管结局试验 CAROLINA（NCT01243424：利格列汀 vs 格列美脲 3P-MACE 硬终点），可直接无摩擦一键对标运行",
+        "subtitle_zh": "四维精确对标国际多中心 III 期心血管结局试验 CAROLINA（NCT01243424：利格列汀 vs 格列美脲 3P-MACE 硬终点），内置满足零治疗因果效应且无未测混杂的干净二元阴性对照列 nco_clean_dental_visit",
         "domain_hint_zh": "2型糖尿病合并高心血管风险成人患者，比较利格列汀（Linagliptin）对比格列美脲（Glimepiride）对心血管死亡、非致死性心肌梗死或卒中（MACE）及非心血管竞争死亡的影响",
         "active_intervention_zh": "利格列汀 (Linagliptin)",
         "active_intervention_en": "Linagliptin",
@@ -96,12 +96,35 @@ SAMPLE_COHORT_SPECS = {
             {"id": "exc_ecog_2", "kind": "exclusion", "variable": "ecog_ps", "operator": ">=", "value": 2, "description": "排除基线 ECOG 体力评分 ≥ 2 分患者"},
         ],
     },
+    "t2dm_cv_carolina_hidden_u": {
+        "sample_id": "t2dm_cv_carolina_hidden_u",
+        "filename": "synthetic_carolina_hidden_frailty_u_1400.csv",
+        "title_zh": "样表 5 · 隐匿衰弱未测混杂阳性对照合成队列（SYN-CAROLINA-U，Linagliptin vs Glimepiride，1,400 例）",
+        "subtitle_zh": (
+            "纯合成 SYN-* 受试者主键，四维对标 CAROLINA（NCT01243424）：未观测前驱衰弱因子 U 先于治疗并同时混杂治疗分配与 3P-MACE 主终点，"
+            "且治疗对 nco_frailty_fall_fracture 精确零结构因果效应（用于验收第 4 步已测协变量均衡通过但第 5 步 NCO 亮红灯并置灰一致性徽章）"
+        ),
+        "domain_hint_zh": "2型糖尿病合并高心血管风险成人患者，比较利格列汀（Linagliptin）对比格列美脲（Glimepiride）对心血管死亡、非致死性心肌梗死或卒中（MACE）及非心血管竞争死亡的影响",
+        "active_intervention_zh": "利格列汀 (Linagliptin)",
+        "active_intervention_en": "Linagliptin",
+        "comparator_intervention_zh": "格列美脲 (Glimepiride)",
+        "comparator_intervention_en": "Glimepiride",
+        "condition_en": "Type 2 Diabetes Cardiovascular Risk",
+        "outcome_en": "Cardiovascular Death Myocardial Infarction Stroke MACE",
+        "target_followup_days": 730.0,
+        "row_count": 1400,
+        "recommended_eligibility": [
+            {"id": "inc_age_40", "kind": "inclusion", "variable": "age_years", "operator": ">=", "value": 40, "description": "纳入年龄 ≥ 40 岁合并心血管风险患者"},
+            {"id": "inc_egfr_30", "kind": "inclusion", "variable": "egfr_ml_min", "operator": ">=", "value": 30, "description": "纳入基线 eGFR ≥ 30 mL/min/1.73m²"},
+        ],
+    },
 }
 
 SAMPLE_ID_ALIASES = {
     "sample_cardiorenal_sglt2_dpp4": "cardiorenal_sglt2i",
     "sample_nsclc_egfr_tki": "nsclc_egfr_flaura",
     "sample_t2dm_cv_carolina": "t2dm_cv_carolina",
+    "sample_t2dm_cv_carolina_hidden_u": "t2dm_cv_carolina_hidden_u",
     "nsclc_io_keynote189": "oncology_io_nsclc",
     "sample_nsclc_io_keynote189": "oncology_io_nsclc",
 }
@@ -183,6 +206,11 @@ def generate_sample_cohort_csv_bytes(
         return (
             SAMPLE_COHORT_SPECS["nsclc_egfr_flaura"]["filename"],
             _build_flaura_csv(syn_ids=use_syn_ids),
+        )
+    if canonical == "t2dm_cv_carolina_hidden_u":
+        return (
+            SAMPLE_COHORT_SPECS["t2dm_cv_carolina_hidden_u"]["filename"],
+            _build_carolina_hidden_u_csv(syn_ids=use_syn_ids),
         )
     raise ValueError(f"Unknown sample_id: {sample_id}")
 
@@ -398,9 +426,19 @@ def _build_oncology_csv(*, syn_ids: bool = False) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
-    rng = np.random.default_rng(20261403)
-    n = 1400
+def simulate_carolina_cohort_dgp(
+    *,
+    seed: int = 20261403,
+    n: int = 1400,
+    force_treatment: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Deterministic clean CAROLINA DGP (no unmeasured confounder U; exact zero treatment effect on NCO).
+
+    Preserves the exact RNG draw order for baseline covariates, treatment selection, and 3P-MACE survival
+    outcomes while generating a strictly exogenous clean negative-control outcome ``nco_clean_dental_visit``
+    with zero structural dependence on ``is_lina`` (``NCO(do(T=1)) == NCO(do(T=0))`` elementwise).
+    """
+    rng = np.random.default_rng(seed)
     age = np.clip(rng.normal(64.0, 9.5, size=n), 40.0, 86.0)
     female = (rng.uniform(size=n) < 0.40).astype(int)
     egfr = np.clip(rng.normal(74.0 - 0.30 * (age - 64.0), 16.0, size=n), 24.0, 115.0)
@@ -408,14 +446,57 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
     prior_ascvd = (rng.uniform(size=n) < expit(-0.35 + 0.03 * (age - 64.0))).astype(int)
 
     logit_lina = 0.05 + 0.015 * (age - 64.0) - 0.010 * (egfr - 74.0) + 0.38 * prior_ascvd + 0.12 * (hba1c - 7.5)
-    is_lina = (rng.uniform(size=n) < expit(logit_lina)).astype(int)
+    u_treat = rng.uniform(size=n)
+    if force_treatment is None:
+        is_lina = (u_treat < expit(logit_lina)).astype(int)
+    else:
+        is_lina = np.full(n, 1 if int(force_treatment) else 0, dtype=int)
+
+    u_mace = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_comp = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_cens_exp = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_cens_adm = rng.uniform(24.0, 48.0, size=n)
+    u_dental = rng.uniform(size=n)
 
     lin_mace = 0.028 * (age - 64.0) - 0.012 * (egfr - 74.0) + 0.48 * prior_ascvd + 0.10 * (hba1c - 7.5) - 0.04 * is_lina
-    t_mace_mo = -np.log(np.clip(rng.uniform(size=n), 1e-12, 1.0)) / (0.0085 * np.exp(lin_mace))
+    t_mace_mo = -np.log(u_mace) / (0.0085 * np.exp(lin_mace))
     lin_comp = 0.040 * (age - 64.0) + 0.25 * prior_ascvd
-    t_comp_mo = -np.log(np.clip(rng.uniform(size=n), 1e-12, 1.0)) / (0.0038 * np.exp(lin_comp))
-    c_mo = np.minimum(-np.log(np.clip(rng.uniform(size=n), 1e-12, 1.0)) / 0.008, rng.uniform(24.0, 48.0, size=n))
+    t_comp_mo = -np.log(u_comp) / (0.0038 * np.exp(lin_comp))
+    c_mo = np.minimum(-np.log(u_cens_exp) / 0.008, u_cens_adm)
     obs_mo = np.maximum(0.20, np.minimum(np.minimum(t_mace_mo, t_comp_mo), c_mo))
+
+    # Clean null negative-control outcome: depends ONLY on baseline age + exogenous noise (zero T term, zero U term)
+    nco_clean_dental_visit = (u_dental < expit(-1.85 + 0.012 * (age - 64.0))).astype(int)
+
+    return {
+        "age": age,
+        "female": female,
+        "egfr": egfr,
+        "hba1c": hba1c,
+        "prior_ascvd": prior_ascvd,
+        "is_lina": is_lina,
+        "t_mace_mo": t_mace_mo,
+        "t_comp_mo": t_comp_mo,
+        "c_mo": c_mo,
+        "obs_mo": obs_mo,
+        "nco_clean_dental_visit": nco_clean_dental_visit,
+    }
+
+
+def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
+    dgp = simulate_carolina_cohort_dgp()
+    age = dgp["age"]
+    female = dgp["female"]
+    egfr = dgp["egfr"]
+    hba1c = dgp["hba1c"]
+    prior_ascvd = dgp["prior_ascvd"]
+    is_lina = dgp["is_lina"]
+    t_mace_mo = dgp["t_mace_mo"]
+    t_comp_mo = dgp["t_comp_mo"]
+    c_mo = dgp["c_mo"]
+    obs_mo = dgp["obs_mo"]
+    nco_clean_dental_visit = dgp["nco_clean_dental_visit"]
+    n = len(age)
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
@@ -430,6 +511,7 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
             "initiated_drug",
             "followup_months",
             "mace_outcome",
+            "nco_clean_dental_visit",
         ]
     )
     for i in range(n):
@@ -450,6 +532,156 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
                 "Linagliptin" if is_lina[i] == 1 else "Glimepiride",
                 f"{obs_mo[i]:.2f}",
                 ev,
+                int(nco_clean_dental_visit[i]),
+            ]
+        )
+    return buf.getvalue().encode("utf-8")
+
+
+def simulate_carolina_hidden_u_dgp(
+    *,
+    seed: int = 20261405,
+    n: int = 1400,
+    force_treatment: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Causal topological hidden-confounder CAROLINA DGP (Lipsitch et al., 2010 compliant).
+
+    Topological generation order:
+    1. Draw observed baseline covariates X and pre-treatment unmeasured frailty U ~ N(0, 1) plus all
+       exogenous uniform noises upfront (U precedes treatment T).
+    2. Treatment T (`is_lina`) is determined by (X, U): U -> T.
+    3. Primary 3P-MACE survival time is determined by (X, U, T): U -> Y, genuinely confounding primary TTE
+       even when observed covariates X balance to |SMD| <= 0.10.
+    4. Positive-control NCO `nco_frailty_fall_fracture` is determined ONLY by (X, U, eps_nco) with ZERO T
+       term (`NCO(do(T=1)) == NCO(do(T=0))` elementwise; true causal risk difference === 0.0), while the
+       open backdoor path T <- U -> NCO triggers residual confounding detection after X-only weighting.
+    """
+    rng = np.random.default_rng(seed)
+    age = np.clip(rng.normal(64.0, 9.5, size=n), 40.0, 86.0)
+    female = (rng.uniform(size=n) < 0.40).astype(int)
+    egfr = np.clip(rng.normal(74.0 - 0.30 * (age - 64.0), 16.0, size=n), 24.0, 115.0)
+    hba1c = np.clip(rng.normal(7.6, 0.85, size=n), 6.2, 10.5)
+    prior_ascvd = (rng.uniform(size=n) < expit(-0.35 + 0.03 * (age - 64.0))).astype(int)
+
+    # Pre-treatment unmeasured frailty confounder U ~ N(0, 1) (omitted from exported CSV columns)
+    hidden_u = rng.normal(0.0, 1.0, size=n)
+
+    # Draw all exogenous noises upfront so counterfactual interventions do(T=1) vs do(T=0) share identical noise
+    u_treat = rng.uniform(size=n)
+    u_mace = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_comp = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_cens_exp = np.clip(rng.uniform(size=n), 1e-12, 1.0)
+    u_cens_adm = rng.uniform(24.0, 48.0, size=n)
+    u_nco_fall = rng.uniform(size=n)
+    u_nco_clean = rng.uniform(size=n)
+
+    # U -> T (higher unmeasured frailty strongly increases preference for DPP-4i Linagliptin over SU Glimepiride)
+    logit_lina = (
+        0.05
+        + 0.015 * (age - 64.0)
+        - 0.010 * (egfr - 74.0)
+        + 0.38 * prior_ascvd
+        + 0.12 * (hba1c - 7.5)
+        + 1.35 * hidden_u
+    )
+    if force_treatment is None:
+        is_lina = (u_treat < expit(logit_lina)).astype(int)
+    else:
+        is_lina = np.full(n, 1 if int(force_treatment) else 0, dtype=int)
+
+    # (X, U, T) -> Y: U directly accelerates primary 3P-MACE events (confounding primary outcome!)
+    lin_mace = (
+        0.028 * (age - 64.0)
+        - 0.012 * (egfr - 74.0)
+        + 0.48 * prior_ascvd
+        + 0.10 * (hba1c - 7.5)
+        + 0.75 * hidden_u
+        - 0.02 * is_lina
+    )
+    t_mace_mo = -np.log(u_mace) / (0.0085 * np.exp(lin_mace))
+    lin_comp = 0.040 * (age - 64.0) + 0.25 * prior_ascvd + 0.15 * hidden_u
+    t_comp_mo = -np.log(u_comp) / (0.0038 * np.exp(lin_comp))
+    c_mo = np.minimum(-np.log(u_cens_exp) / 0.008, u_cens_adm)
+    obs_mo = np.maximum(0.20, np.minimum(np.minimum(t_mace_mo, t_comp_mo), c_mo))
+
+    # Positive-control NCO: depends ONLY on (age, hidden_u, u_nco_fall), ZERO treatment term!
+    nco_frailty_fall_fracture = (
+        u_nco_fall < expit(-1.75 + 0.018 * (age - 64.0) + 1.25 * hidden_u)
+    ).astype(int)
+    # Clean null NCO: depends ONLY on (age, u_nco_clean), ZERO treatment and ZERO hidden_u term!
+    nco_clean_dental_visit = (u_nco_clean < expit(-1.85 + 0.012 * (age - 64.0))).astype(int)
+
+    return {
+        "age": age,
+        "female": female,
+        "egfr": egfr,
+        "hba1c": hba1c,
+        "prior_ascvd": prior_ascvd,
+        "hidden_u": hidden_u,
+        "is_lina": is_lina,
+        "t_mace_mo": t_mace_mo,
+        "t_comp_mo": t_comp_mo,
+        "c_mo": c_mo,
+        "obs_mo": obs_mo,
+        "nco_frailty_fall_fracture": nco_frailty_fall_fracture,
+        "nco_clean_dental_visit": nco_clean_dental_visit,
+    }
+
+
+def _build_carolina_hidden_u_csv(*, syn_ids: bool = True) -> bytes:
+    _ = syn_ids  # Always 100% SYN-* subject IDs by contract
+    dgp = simulate_carolina_hidden_u_dgp()
+    age = dgp["age"]
+    female = dgp["female"]
+    egfr = dgp["egfr"]
+    hba1c = dgp["hba1c"]
+    prior_ascvd = dgp["prior_ascvd"]
+    is_lina = dgp["is_lina"]
+    t_mace_mo = dgp["t_mace_mo"]
+    t_comp_mo = dgp["t_comp_mo"]
+    c_mo = dgp["c_mo"]
+    obs_mo = dgp["obs_mo"]
+    nco_frailty_fall_fracture = dgp["nco_frailty_fall_fracture"]
+    nco_clean_dental_visit = dgp["nco_clean_dental_visit"]
+    n = len(age)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        [
+            "deid_patient_id",
+            "age_years",
+            "female",
+            "egfr_ml_min",
+            "hba1c_pct",
+            "prior_ascvd",
+            "initiated_drug",
+            "followup_months",
+            "mace_outcome",
+            "nco_frailty_fall_fracture",
+            "nco_clean_dental_visit",
+        ]
+    )
+    for i in range(n):
+        if t_mace_mo[i] <= t_comp_mo[i] and t_mace_mo[i] <= c_mo[i]:
+            ev = "MACE_CV_Event"
+        elif t_comp_mo[i] < t_mace_mo[i] and t_comp_mo[i] <= c_mo[i]:
+            ev = "NonCV_Competing_Death"
+        else:
+            ev = "Alive_Censored"
+        writer.writerow(
+            [
+                f"SYN-CAROLINA-U-{i + 1:04d}",
+                f"{age[i]:.1f}",
+                int(female[i]),
+                f"{egfr[i]:.1f}",
+                f"{hba1c[i]:.2f}",
+                int(prior_ascvd[i]),
+                "Linagliptin" if is_lina[i] == 1 else "Glimepiride",
+                f"{obs_mo[i]:.2f}",
+                ev,
+                int(nco_frailty_fall_fracture[i]),
+                int(nco_clean_dental_visit[i]),
             ]
         )
     return buf.getvalue().encode("utf-8")

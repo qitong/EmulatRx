@@ -62,6 +62,7 @@ from .ccw_subject_trajectories import (
     subject_detail_payload,
     subject_index_payload,
 )
+from .wizard_benchmark import execute_rest_benchmark
 from .wizard_ccw import (
     execute_wizard_ccw_synthetic,
     is_wizard_ccw_enabled,
@@ -324,6 +325,7 @@ async def api_workbench_bootstrap(request):
             "samples": list(SAMPLE_COHORT_SPECS.values()),
             "ideas": list(CLINICAL_IDEA_PRESETS),
             "wizard_ccw_enabled": is_wizard_ccw_enabled(),
+            "benchmarking_enabled": is_benchmarking_enabled(),
             "synthetic_instance_only": is_synthetic_instance_only(),
             "startup_purge_disabled": is_startup_purge_disabled(),
         },
@@ -954,6 +956,7 @@ async def home(request):
     return page(
         workbench_home_view(
             wizard_ccw_enabled=is_wizard_ccw_enabled(),
+            benchmarking_enabled=is_benchmarking_enabled(),
             synthetic_instance_only=is_synthetic_instance_only(),
             startup_purge_disabled=is_startup_purge_disabled(),
         )
@@ -1082,7 +1085,7 @@ async def api_v1_tte_benchmark(request):
         )
     try:
         payload = await _read_json_body(request)
-        report = benchmark_from_payload(payload, runner)
+        report = execute_rest_benchmark(payload, runner)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc, extra={"interpretive_guardrail": interpretive_guardrail()})
