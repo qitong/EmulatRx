@@ -23,12 +23,17 @@ import uuid
 
 from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte import (
+    EXECUTIVE_DOSSIER_ALIASES,
+    EXECUTIVE_DOSSIER_FILENAME,
+    assert_executive_dossier_enabled,
+    attach_executive_dossier_to_bundle_dir,
     attach_protocol_documents_to_bundle_dir,
     build_simulated_protocol_and_dgp,
     diagnose_cohort,
     generate_synthetic_cohort,
     ingest_user_cohort,
     interpret_cohort_profile,
+    is_executive_dossier_enabled,
     profile_cohort_dataframe,
     read_tabular_cohort_bytes,
     recommend_column_mapping,
@@ -948,6 +953,7 @@ class TTERunner:
                 status["session_id"] = session_id
             with self._user_lock(ns):
                 self._write_status(staging, status)
+                attach_executive_dossier_to_bundle_dir(staging)
                 os.replace(staging, dest)
                 os.chmod(dest, 0o700)
                 self._assert_contained(dest)
@@ -1796,6 +1802,8 @@ class TTERunner:
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
             if status["gate_status"] == "passed":
                 self._publish_synthetic_report(path, status)
+            self._write_status(path, status)
+            attach_executive_dossier_to_bundle_dir(path)
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -1894,6 +1902,12 @@ class TTERunner:
             self._publish_dualmode_report(path, status)
             if (path / "dualmode_report.html").is_file():
                 shutil.copyfile(path / "dualmode_report.html", path / "report.html")
+            self._write_status(path, status)
+            attach_executive_dossier_to_bundle_dir(
+                path,
+                confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
+                confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
+            )
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -1998,6 +2012,12 @@ class TTERunner:
             self._publish_dualmode_report(path, status)
             if (path / "dualmode_report.html").is_file():
                 shutil.copyfile(path / "dualmode_report.html", path / "report.html")
+            self._write_status(path, status)
+            attach_executive_dossier_to_bundle_dir(
+                path,
+                confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
+                confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
+            )
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -2228,12 +2248,14 @@ class TTERunner:
         if status["state"] not in ("completed", "blocked"):
             return []
         kind = status.get("kind", "synthetic_tte")
+        dossier_on = is_executive_dossier_enabled()
         if kind == "grace_period_ccw":
             names = [
                 "status.json",
                 "normalized_protocol.json",
                 "protocol_document.md",
                 "protocol_document.html",
+                *(["clinician_executive_dossier.html"] if dossier_on else []),
                 "report.html",
                 "ccw_estimates.json",
                 "ccw_preview_report.html",
@@ -2253,6 +2275,7 @@ class TTERunner:
                 "protocol.json",
                 "protocol_document.md",
                 "protocol_document.html",
+                *(["clinician_executive_dossier.html"] if dossier_on else []),
                 "report.html",
                 "audit_report.md",
                 "estimates.json",
@@ -2292,6 +2315,7 @@ class TTERunner:
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
             "benchmark_result.json",
+            *(["clinician_executive_dossier.html"] if dossier_on else []),
             "dualmode_report.html",
             "report.html",
             "protocol_document.md",
@@ -2306,6 +2330,7 @@ class TTERunner:
             "bundle/protocol_check_report.md",
             "bundle/protocol_document.md",
             "bundle/protocol_document.html",
+            *(["bundle/clinician_executive_dossier.html"] if dossier_on else []),
             "bundle/ingest_manifest.json",
             "bundle/ingest_attrition.csv",
             "bundle/dgp_truth.json",
@@ -2345,6 +2370,7 @@ class TTERunner:
                 raise ContractError("INVALID_BENCHMARK_RESULT", "[INVALID_BENCHMARK_RESULT] only aggregate, IPD-free benchmark results may be saved")
             target = self._assert_contained(path / "benchmark_result.json")
             _atomic_write_private_json(target, benchmark_result)
+            attach_executive_dossier_to_bundle_dir(path, benchmark_result=benchmark_result)
 
     def artifact_manifest(self, run_id: str) -> dict:
         ns = self._namespace()
@@ -2468,6 +2494,9 @@ class TTERunner:
         parts = Path(name).parts
         if not parts or any(p in ("", ".", "..") for p in parts):
             raise ContractError(err_code, "invalid artifact path")
+        if name in EXECUTIVE_DOSSIER_ALIASES:
+            assert_executive_dossier_enabled()
+            name = EXECUTIVE_DOSSIER_FILENAME
         candidate = run_dir / name
         resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):
