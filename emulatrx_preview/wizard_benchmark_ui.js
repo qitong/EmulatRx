@@ -394,6 +394,8 @@ function _bmGateExplanationZh(code) {
       return '效应估计区间无效或标准误非正（BENCHMARK_INVALID_EFFECT_BOUNDS）：已失败关闭。';
     case 'NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE':
       return '阴性对照列与已入模倾向得分协变量或核心角色列重叠（NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE）：已被权重平衡的基线协变量严禁充当阴性对照结局，系统已失败关闭。';
+    case 'RUN_ROLE_OVERRIDE_PROHIBITED':
+      return '严禁覆盖已绑定运行的治疗/权重/结局等持久化角色列（RUN_ROLE_OVERRIDE_PROHIBITED）：携带 run_id 对标时角色与权重由服务端产物强锁定，已失败关闭。';
     case 'RUN_SESSION_MISMATCH':
       return '运行与会话归属不匹配（RUN_SESSION_MISMATCH）：显式传入的 session_id 与该 run_id 绑定的源会话不一致，已失败关闭。';
     case 'IPD_NOT_ACCEPTED':

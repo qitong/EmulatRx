@@ -15,6 +15,8 @@ import pandas as pd
 
 from emulatrx_tte._common import ContractError
 from emulatrx_tte.benchmarking import (
+    SCHEMA_VERSION,
+    audit_benchmark_eligibility,
     benchmarking_disabled_payload,
     compute_baseline_comparability,
     execute_benchmark_request,
@@ -40,6 +42,8 @@ _FORBIDDEN_IPD_KEYS_LOWER = frozenset(
 )
 _MAX_BENCHMARK_JSON_DEPTH = 32
 _MAX_BENCHMARK_JSON_CONTAINERS = 10000
+_LOCKED_TREATMENT_COL = "__locked_run_treatment_01"
+_LOCKED_OUTCOME_COL = "__locked_run_outcome"
 _INTERNAL_ROLE_AND_WEIGHT_COLS = frozenset(
     {
         "__subject_id",
@@ -58,8 +62,53 @@ _INTERNAL_ROLE_AND_WEIGHT_COLS = frozenset(
         "raw_weight",
         "normalized_weight",
         "analysis_weight",
+        _LOCKED_TREATMENT_COL,
+        _LOCKED_OUTCOME_COL,
     }
 )
+_FORBIDDEN_RUN_ROLE_OVERRIDE_KEYS = frozenset(
+    {
+        "treatment_col",
+        "treatment_column",
+        "weight_col",
+        "weight_column",
+        "weights",
+        "outcome_col",
+        "outcome_column",
+        "time_col",
+        "time_column",
+        "id_col",
+        "id_column",
+        "weighted_cohort",
+        "standardized_cohort",
+        "cohort",
+        "horizon_time",
+    }
+)
+_RUN_BENCHMARK_ALLOWED_KEYS = frozenset(
+    {
+        "run_id",
+        "nct_id",
+        "study_json",
+        "curated_published_summary",
+        "negative_control_outcome_col",
+        "negative_control_time_col",
+        "allow_live",
+        "confirm_protocol_mismatch",
+        "confirm_arm_mismatch",
+    }
+)
+_RUN_BENCHMARK_IGNORED_SPOOF_KEYS = frozenset(
+    {
+        "session_id",
+        "tte_result",
+        "alignment_audit",
+        "synthetic_demo",
+        "n",
+        "seed",
+    }
+)
+_NCT_ID_RE = re.compile(r"^NCT[0-9]{8}$")
 _SOURCE_COL_DESC_RE = re.compile(r"^Source column:\s*(.+)$")
 _ONEHOT_COL_DESC_RE = re.compile(r"^One-hot indicator\s+(.+?)\s*==\s*'")
 
@@ -262,6 +311,124 @@ def _extract_weighted_rwd_baseline(cohort: pd.DataFrame, weights: np.ndarray) ->
     return baseline
 
 
+def _extract_persisted_target_nct(run_record: dict) -> str:
+    """Return persisted target ``NCT########`` bound to ``run_record`` when present."""
+    candidates: list[object] = []
+    if isinstance(run_record.get("target_rct"), dict):
+        candidates.append(run_record["target_rct"].get("nct_id"))
+    if isinstance(run_record.get("normalized_protocol"), dict):
+        proto_trct = run_record["normalized_protocol"].get("target_rct")
+        if isinstance(proto_trct, dict):
+            candidates.append(proto_trct.get("nct_id"))
+    if isinstance(run_record.get("alignment_audit"), dict):
+        candidates.append(run_record["alignment_audit"].get("nct_id"))
+    for item in candidates:
+        token = str(item or "").strip().upper()
+        if _NCT_ID_RE.fullmatch(token):
+            return token
+    return ""
+
+
+def _extract_study_json_nct(study_json: object) -> str:
+    if not isinstance(study_json, dict):
+        return ""
+    direct = str(study_json.get("nctId") or study_json.get("nct_id") or "").strip().upper()
+    if _NCT_ID_RE.fullmatch(direct):
+        return direct
+    proto = study_json.get("protocolSection")
+    if isinstance(proto, dict) and isinstance(proto.get("identificationModule"), dict):
+        nested = str(proto["identificationModule"].get("nctId") or "").strip().upper()
+        if _NCT_ID_RE.fullmatch(nested):
+            return nested
+    return ""
+
+
+def _build_locked_nct_mismatch_report() -> dict:
+    blocked = audit_benchmark_eligibility(
+        {"gate_passed": True},
+        {
+            "overall_alignment": "mismatched",
+            "population_aligned": False,
+            "arms_aligned": False,
+            "outcome_aligned": False,
+            "timeframe_aligned": False,
+        },
+    )
+    blocked["schema_version"] = SCHEMA_VERSION
+    blocked["overall_validity_flag"] = "not_interpretable"
+    return blocked
+
+
+def _lock_persisted_run_roles_on_cohort(
+    runner,
+    run_record: dict,
+    cohort: pd.DataFrame,
+) -> tuple[pd.DataFrame, str, str | None, str]:
+    """Pin authoritative binary treatment, primary outcome, and weight column BEFORE attaching raw columns."""
+    locked_weight_col = next(
+        (col for col in ("analysis_weight", "normalized_weight", "raw_weight") if col in cohort.columns),
+        "analysis_weight",
+    )
+
+    locked_trt_arr: np.ndarray | None = None
+    norm_proto = run_record.get("normalized_protocol") if isinstance(run_record.get("normalized_protocol"), dict) else {}
+    strategies = norm_proto.get("treatment_strategies") if isinstance(norm_proto.get("treatment_strategies"), list) else []
+    if "treatment_arm" in cohort.columns and len(strategies) == 2:
+        active_ids = {
+            str(s.get("id")).strip()
+            for s in strategies
+            if isinstance(s, dict) and str(s.get("role") or "").strip() == "active" and str(s.get("id") or "").strip()
+        }
+        control_ids = {
+            str(s.get("id")).strip()
+            for s in strategies
+            if isinstance(s, dict)
+            and str(s.get("role") or "").strip() in {"control", "comparator", "reference"}
+            and str(s.get("id") or "").strip()
+        }
+        if len(active_ids) == 1 and len(control_ids) == 1:
+            act_id = next(iter(active_ids))
+            ctrl_id = next(iter(control_ids))
+            arm_vals = cohort["treatment_arm"].astype(str).str.strip()
+            if set(arm_vals.unique().tolist()) <= {act_id, ctrl_id}:
+                locked_trt_arr = (arm_vals == act_id).to_numpy(dtype=np.int64)
+
+    if locked_trt_arr is None and "treatment_idx" in cohort.columns:
+        num_idx = pd.to_numeric(cohort["treatment_idx"], errors="coerce").to_numpy(dtype=float)
+        if np.all(np.isfinite(num_idx)) and np.all(np.isin(num_idx, (0.0, 1.0))):
+            locked_trt_arr = num_idx.astype(np.int64)
+
+    if locked_trt_arr is None and "treatment" in cohort.columns:
+        num_trt = pd.to_numeric(cohort["treatment"], errors="coerce").to_numpy(dtype=float)
+        if np.all(np.isfinite(num_trt)) and np.all(np.isin(num_trt, (0.0, 1.0))):
+            locked_trt_arr = num_trt.astype(np.int64)
+
+    locked_out_arr: np.ndarray | None = None
+    if "event_code" in cohort.columns:
+        locked_out_arr = cohort["event_code"].to_numpy(copy=True)
+    elif "outcome_event" in cohort.columns:
+        locked_out_arr = cohort["outcome_event"].to_numpy(copy=True)
+
+    enriched = _attach_session_raw_columns(runner, run_record, cohort)
+    if locked_trt_arr is not None:
+        enriched = enriched.copy()
+        enriched[_LOCKED_TREATMENT_COL] = locked_trt_arr
+        locked_treatment_col = _LOCKED_TREATMENT_COL
+    elif "treatment_idx" in enriched.columns:
+        locked_treatment_col = "treatment_idx"
+    else:
+        locked_treatment_col = "treatment"
+
+    locked_outcome_col: str | None = None
+    if locked_out_arr is not None:
+        if locked_trt_arr is None:
+            enriched = enriched.copy()
+        enriched[_LOCKED_OUTCOME_COL] = locked_out_arr
+        locked_outcome_col = _LOCKED_OUTCOME_COL
+
+    return enriched, locked_treatment_col, locked_outcome_col, locked_weight_col
+
+
 def execute_rest_benchmark(payload: dict, runner) -> dict:
     """Execute ``POST /api/v1/tte/benchmark`` preserving authoritative persisted run state."""
     if not is_benchmarking_enabled():
@@ -293,8 +460,18 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
         runner.get_session(requested_sid)
         raise ContractError(
             "RUN_SESSION_MISMATCH",
-            f"请求的 session_id 与该 run_id 持久化绑定的源会话不一致（或该运行无源会话），已失败关闭拒绝混用。",
+            "请求的 session_id 与该 run_id 持久化绑定的源会话不一致（或该运行无源会话），已失败关闭拒绝混用。",
         )
+
+    for raw_key in payload:
+        if raw_key in _FORBIDDEN_RUN_ROLE_OVERRIDE_KEYS or (
+            raw_key not in _RUN_BENCHMARK_ALLOWED_KEYS
+            and raw_key not in _RUN_BENCHMARK_IGNORED_SPOOF_KEYS
+        ):
+            raise ContractError(
+                "RUN_ROLE_OVERRIDE_PROHIBITED",
+                f"携带 run_id 对标时，治疗、权重、结局、时间与主键等角色列由服务端持久化产物强锁定，严禁通过请求参数 '{raw_key}' 覆盖或注入未授权角色字段（已失败关闭）。",
+            )
 
     if run_record.get("state") in ("queued", "running"):
         raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
@@ -302,30 +479,58 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
         raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
 
     sanitized_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
-    nco_col = str(payload.get("negative_control_outcome_col") or "").strip()
-    if nco_col:
-        forbidden_nco_cols = collect_run_forbidden_nco_columns(sanitized_record)
+    forbidden_nco_cols: set[str] | None = None
+    for nco_field, field_label in (
+        ("negative_control_outcome_col", "阴性对照结局"),
+        ("negative_control_time_col", "阴性对照时间"),
+    ):
+        col_val = str(payload.get(nco_field) or "").strip()
+        if not col_val:
+            continue
+        if forbidden_nco_cols is None:
+            forbidden_nco_cols = collect_run_forbidden_nco_columns(sanitized_record)
         if (
-            nco_col in forbidden_nco_cols
-            or nco_col.startswith(("ps_", "raw_weight__", "normalized_weight__"))
+            col_val in forbidden_nco_cols
+            or col_val.startswith(("ps_", "raw_weight__", "normalized_weight__", "__locked_run_"))
         ):
             raise ContractError(
                 "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE",
-                f"列 '{nco_col}' 已作为本次倾向得分加权协变量或核心暴露/时间/主结局/主键列参与建模，严禁充当阴性对照结局（已失败关闭）。",
+                f"列 '{col_val}' 已作为本次倾向得分加权协变量或核心暴露/时间/主结局/主键列参与建模，严禁充当{field_label}（已失败关闭）。",
             )
 
-    effective_payload = {
-        key: value
-        for key, value in payload.items()
-        if key not in {"tte_result", "alignment_audit", "synthetic_demo", "session_id"}
+    # Strict allowlist construction: never pass caller-supplied unvalidated keys downstream
+    effective_payload: dict = {
+        key: payload[key]
+        for key in _RUN_BENCHMARK_ALLOWED_KEYS
+        if key in payload
     }
+
+    # Strict persisted NCT parity guard: a run already bound to a specific NCT######## cannot swap to another NCT########
+    persisted_nct = _extract_persisted_target_nct(sanitized_record)
+    if persisted_nct:
+        req_nct_token = str(effective_payload.get("nct_id") or "").strip().upper()
+        study_nct_token = _extract_study_json_nct(effective_payload.get("study_json"))
+        if (_NCT_ID_RE.fullmatch(req_nct_token) and req_nct_token != persisted_nct) or (
+            study_nct_token and study_nct_token != persisted_nct
+        ):
+            blocked_nct_report = _build_locked_nct_mismatch_report()
+            runner.record_benchmark_artifact(run_id, blocked_nct_report)
+            return blocked_nct_report
 
     cohort, weights = load_run_weights(runner, run_id)
     if cohort is not None and weights is not None:
-        cohort = _attach_session_raw_columns(runner, sanitized_record, cohort)
-        if "treatment" not in cohort.columns and "treatment_idx" in cohort.columns:
-            if not effective_payload.get("treatment_col"):
-                effective_payload["treatment_col"] = "treatment_idx"
+        cohort, locked_trt_col, locked_out_col, locked_weight_col = _lock_persisted_run_roles_on_cohort(
+            runner,
+            sanitized_record,
+            cohort,
+        )
+        effective_payload["treatment_col"] = locked_trt_col
+        effective_payload["weight_col"] = locked_weight_col
+        if locked_out_col is not None:
+            effective_payload["outcome_col"] = locked_out_col
+    else:
+        effective_payload["treatment_col"] = "treatment"
+        effective_payload["weight_col"] = "analysis_weight"
 
     result = execute_benchmark_request(
         effective_payload,

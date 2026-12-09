@@ -1344,6 +1344,149 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         )
         self.assertEqual(cross_run_probe.status_code, 404, cross_run_probe.text)
 
+    def test_round2_blocking_run_id_locks_persisted_treatment_and_rejects_role_overrides(self):
+        from emulatrx_tte.sample_cohorts import generate_sample_cohort_csv_bytes
+
+        _up_u, pf_u, finished_u = self._start_sample_run("t2dm_cv_carolina_hidden_u", "NCT01243424")
+        self.assertTrue(pf_u["gate_passed"])
+        self.assertEqual(finished_u["state"], "completed")
+        run_id = finished_u["run_id"]
+
+        # 1. Baseline without override: triggers NEGATIVE_CONTROL_BIAS_DETECTED and greys all 3 consistency badges
+        base_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": run_id,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+            },
+        )
+        self.assertEqual(base_resp.status_code, 200, base_resp.text)
+        base_report = base_resp.json()
+        self.assertTrue(base_report["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(base_report["negative_control"]["alert_code"], "NEGATIVE_CONTROL_BIAS_DETECTED")
+        self.assertFalse(base_report["consistency_conclusion_allowed"])
+
+        # 2. Exact Round-2 audit probe: injecting treatment_col='female' (or any role/weight/cohort override)
+        # alongside run_id MUST fail closed with HTTP 400 RUN_ROLE_OVERRIDE_PROHIBITED and zero green badges
+        curated_same_scale = {
+            "effect_scale": "hr",
+            "point_estimate": 0.98,
+            "ci_lower": 0.84,
+            "ci_upper": 1.14,
+            "n_treatment": 3023,
+            "n_control": 3010,
+            "primary_outcome_label": "3P-MACE",
+            "source_citation": "Rosenstock J, et al. JAMA. 2019;322(12):1155-1166. doi:10.1001/jama.2019.13772",
+        }
+        for bad_override in (
+            {"treatment_col": "female"},
+            {"treatment_col": "treatment_idx"},
+            {"treatment_column": "female"},
+            {"weight_col": "female"},
+            {"weight_column": "analysis_weight"},
+            {"weights": [1.0, 1.0]},
+            {"outcome_col": "female"},
+            {"outcome_column": "mace_outcome"},
+            {"time_col": "followup_months"},
+            {"time_column": "followup_months"},
+            {"id_col": "deid_patient_id"},
+            {"id_column": "deid_patient_id"},
+            {"weighted_cohort": "diagnostics/weighted_cohort.csv"},
+            {"horizon_time": 365.0},
+            {"unexpected_role_override": "female"},
+        ):
+            with self.subTest(bad_override=bad_override):
+                spoof_resp = self.client.post(
+                    BENCHMARK_ENDPOINT,
+                    headers=self.auth,
+                    json={
+                        "run_id": run_id,
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                        "curated_published_summary": curated_same_scale,
+                        **bad_override,
+                    },
+                )
+                self.assertEqual(spoof_resp.status_code, 400, spoof_resp.text)
+                spoof_body = spoof_resp.json()
+                self.assertEqual(spoof_body["code"], "RUN_ROLE_OVERRIDE_PROHIBITED")
+                self.assertEqual(spoof_body["error_code"], "RUN_ROLE_OVERRIDE_PROHIBITED")
+                spoof_html = self._render_report_in_vm(
+                    spoof_body,
+                    http_ok=False,
+                    selected_nco="nco_frailty_fall_fracture",
+                )
+                self.assertIn("RUN_ROLE_OVERRIDE_PROHIBITED", spoof_html)
+                self.assertNotIn("bm-badge-ok", spoof_html)
+
+        # 3. Passing PS covariate as negative_control_time_col also fails closed
+        bad_time_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": run_id,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                "negative_control_time_col": "age_years",
+            },
+        )
+        self.assertEqual(bad_time_resp.status_code, 400, bad_time_resp.text)
+        self.assertEqual(bad_time_resp.json()["code"], "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE")
+
+        # 4. Defense-in-depth: even if a raw uploaded CSV contains an unmapped binary column literally named 'treatment'
+        # (copying balanced 'female') while mapped treatment_column is 'initiated_drug', the persisted run's locked
+        # treatment arm MUST win and still trigger NEGATIVE_CONTROL_BIAS_DETECTED!
+        import pandas as pd
+
+        _fname, raw_hidden_csv = generate_sample_cohort_csv_bytes("t2dm_cv_carolina_hidden_u")
+        shadow_df = pd.read_csv(io.BytesIO(raw_hidden_csv))
+        shadow_df["treatment"] = shadow_df["female"].astype(int)
+        shadow_bytes = shadow_df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up_shadow = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("shadow_treatment_col.csv", io.BytesIO(shadow_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up_shadow.status_code, 200, up_shadow.text)
+        sid_shadow = up_shadow.json()["session_id"]
+        sr_shadow = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid_shadow, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr_shadow.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        shadow_map = dict(up_shadow.json()["default_mapping"])
+        shadow_map["treatment_column"] = "initiated_drug"
+        shadow_map["covariate_columns"] = ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"]
+        shadow_map["bootstrap_iterations"] = 20
+        run_shadow = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid_shadow, "mapping": shadow_map, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_shadow.status_code, 202, run_shadow.text)
+        fin_shadow = self._wait_dual_run(run_shadow.json()["run_id"])
+        self.assertEqual(fin_shadow["state"], "completed")
+
+        bm_shadow = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": fin_shadow["run_id"],
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+            },
+        )
+        self.assertEqual(bm_shadow.status_code, 200, bm_shadow.text)
+        bm_shadow_body = bm_shadow.json()
+        self.assertTrue(bm_shadow_body["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(bm_shadow_body["negative_control"]["alert_code"], "NEGATIVE_CONTROL_BIAS_DETECTED")
+        self.assertFalse(bm_shadow_body["consistency_conclusion_allowed"])
+
 
 if __name__ == "__main__":
     unittest.main()
