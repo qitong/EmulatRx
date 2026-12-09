@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 
+import numpy as np
 from starlette.testclient import TestClient
 
 from emulatrx_tte.benchmarking import generate_hidden_confounding_benchmark_cohort
@@ -51,6 +53,10 @@ class WizardBenchmarkDrawerTests(unittest.TestCase):
         root = Path(self.tmp.name)
         (root / "web_secret").write_text("w" * 40, encoding="utf-8")
         (root / "mcp_secret").write_text("m" * 40, encoding="utf-8")
+        (root / "user_tokens.json").write_text(
+            json.dumps({"zhangsan": "z" * 40, "lisi": "l" * 40}),
+            encoding="utf-8",
+        )
         self.runs_dir = root / "runs"
         self.env = mock.patch.dict(
             os.environ,
@@ -58,6 +64,7 @@ class WizardBenchmarkDrawerTests(unittest.TestCase):
                 "EMULATRX_RUNS_DIR": str(self.runs_dir),
                 "EMULATRX_WEB_PASSWORD_FILE": str(root / "web_secret"),
                 "EMULATRX_MCP_TOKEN_FILE": str(root / "mcp_secret"),
+                "EMULATRX_MCP_USER_TOKENS_FILE": str(root / "user_tokens.json"),
                 "EMULATRX_CODE_COMMIT": "c" * 40,
                 "EMULATRX_CODE_DIRTY": "false",
                 "EMULATRX_ALLOWED_HOSTS": "testserver",
@@ -79,6 +86,8 @@ class WizardBenchmarkDrawerTests(unittest.TestCase):
         self.auth = {
             "Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()
         }
+        self.zhang_auth = {"Authorization": "Bearer " + "z" * 40}
+        self.li_auth = {"Authorization": "Bearer " + "l" * 40}
 
     def _wait_dual_run(self, run_id: str, timeout: float = 35.0) -> dict:
         deadline = time.time() + timeout
@@ -248,10 +257,21 @@ const cols = context.getBenchmarkCandidateNcoColumns(input.run).map(c => c.name)
 process.stdout.write(JSON.stringify({ cols }));
 """
         cand_cols = self._run_node_vm(cand_vm, {"profile": up_data["profile"], "run": finished})["cols"]
-        for forbidden_col in ("deid_patient_id", "initiated_drug", "followup_months", "mace_outcome"):
+        # Must strictly exclude core role columns, all PS-weighted covariates (including binary female/prior_ascvd),
+        # and non-binary continuous columns (age_years, egfr_ml_min, hba1c_pct)
+        for forbidden_col in (
+            "deid_patient_id",
+            "initiated_drug",
+            "followup_months",
+            "mace_outcome",
+            "female",
+            "prior_ascvd",
+            "age_years",
+            "egfr_ml_min",
+            "hba1c_pct",
+        ):
             self.assertNotIn(forbidden_col, cand_cols)
-        self.assertIn("nco_accidental_sprain", cand_cols)
-        self.assertIn("nco_frailty_fall_fracture", cand_cols)
+        self.assertEqual(cand_cols, ["nco_clean_dental_visit"])
 
         # Call POST /api/v1/tte/benchmark without NCO first, then with clean NCO
         resp = self.client.post(
@@ -288,26 +308,56 @@ process.stdout.write(JSON.stringify({ cols }));
             json={
                 "run_id": finished["run_id"],
                 "nct_id": "NCT01243424",
-                "negative_control_outcome_col": "nco_accidental_sprain",
+                "negative_control_outcome_col": "nco_clean_dental_visit",
             },
         )
         self.assertEqual(clean_resp.status_code, 200, clean_resp.text[:600])
         clean_report = clean_resp.json()
         self.assertEqual(clean_report["status"], "benchmarked")
         self.assertFalse(clean_report["negative_control"]["residual_confounding_alert"])
-        clean_html = self._render_report_in_vm(clean_report, selected_nco="nco_accidental_sprain")
+        clean_html = self._render_report_in_vm(clean_report, selected_nco="nco_clean_dental_visit")
         self.assertNotIn('data-nco-bias-alert="1"', clean_html)
         self.assertNotIn(GREYED_BADGE_TEXT, clean_html)
 
     def test_positive_2_hidden_confounder_u_balances_observed_smd_but_nco_triggers_red_alert_and_greys_badges(self):
-        # 2A: Built-in CAROLINA sample cohort with hidden frailty U driving nco_frailty_fall_fracture
-        _up_carolina, preflight_carolina, finished_carolina = self._start_sample_run("t2dm_cv_carolina", "NCT01243424")
+        # 2A: White-box causal DAG verification under identical exogenous noise:
+        # U precedes treatment, U -> T, U -> primary MACE Y, U -> NCO, and NCO(do(T=1)) === NCO(do(T=0)) elementwise!
+        from emulatrx_tte.sample_cohorts import simulate_carolina_cohort_dgp, simulate_carolina_hidden_u_dgp
+
+        clean_t0 = simulate_carolina_cohort_dgp(force_treatment=0)
+        clean_t1 = simulate_carolina_cohort_dgp(force_treatment=1)
+        self.assertTrue(np.array_equal(clean_t0["nco_clean_dental_visit"], clean_t1["nco_clean_dental_visit"]))
+
+        obs_u = simulate_carolina_hidden_u_dgp(force_treatment=None)
+        cf_t0 = simulate_carolina_hidden_u_dgp(force_treatment=0)
+        cf_t1 = simulate_carolina_hidden_u_dgp(force_treatment=1)
+        self.assertTrue(np.array_equal(cf_t0["hidden_u"], cf_t1["hidden_u"]))
+        self.assertTrue(np.array_equal(obs_u["hidden_u"], cf_t0["hidden_u"]))
+        # Exact zero structural causal effect of treatment on both NCOs for EVERY individual:
+        self.assertTrue(np.array_equal(cf_t0["nco_frailty_fall_fracture"], cf_t1["nco_frailty_fall_fracture"]))
+        self.assertEqual(
+            float(np.mean(cf_t1["nco_frailty_fall_fracture"]) - np.mean(cf_t0["nco_frailty_fall_fracture"])),
+            0.0,
+        )
+        self.assertTrue(np.array_equal(cf_t0["nco_clean_dental_visit"], cf_t1["nco_clean_dental_visit"]))
+        # Verify U genuinely confounds BOTH treatment T and primary 3P-MACE outcome Y:
+        high_u = obs_u["hidden_u"] > 0.0
+        low_u = obs_u["hidden_u"] <= 0.0
+        self.assertGreater(float(np.mean(obs_u["is_lina"][high_u]) - np.mean(obs_u["is_lina"][low_u])), 0.30)
+        self.assertLess(float(np.mean(cf_t0["t_mace_mo"][high_u])), float(np.mean(cf_t0["t_mace_mo"][low_u])))
+        self.assertGreater(float(np.mean(cf_t0["nco_frailty_fall_fracture"][high_u])), float(np.mean(cf_t0["nco_frailty_fall_fracture"][low_u])) + 0.15)
+
+        # Built-in t2dm_cv_carolina_hidden_u sample cohort (100% SYN-* IDs) end-to-end through Wizard Step 4 -> Step 5
+        _up_carolina, preflight_carolina, finished_carolina = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u",
+            "NCT01243424",
+        )
         self.assertTrue(preflight_carolina["gate_passed"])
         self.assertLessEqual(preflight_carolina["max_abs_smd_weighted"], 0.10)
-        # Ensure NCO columns were NOT included in propensity score covariates
         used_covs = finished_carolina["ingest_manifest"]["column_mapping"]["selected_raw_covariates"]
         self.assertNotIn("nco_frailty_fall_fracture", used_covs)
-        self.assertNotIn("nco_accidental_sprain", used_covs)
+        self.assertNotIn("nco_clean_dental_visit", used_covs)
+        self.assertNotIn("hidden_u", used_covs)
 
         nco_resp = self.client.post(
             BENCHMARK_ENDPOINT,
@@ -755,6 +805,166 @@ function makeBenchmarkedPayload(tag, biasAlert) {
         result = self._run_node_vm(race_vm)
         self.assertTrue(result["ok"])
 
+        # Real home-page inline script VM test: goStep(4) during inflight benchmark aborts, increments seq, and drops response
+        home_html = self.client.get("/", headers=self.auth).text
+        scripts = re.findall(r"<script>([\s\S]*?)</script>", home_html)
+        self.assertEqual(len(scripts), 1)
+        boot_match = re.search(r'<script id="wb-boot-data" type="application/json">([\s\S]*?)</script>', home_html)
+        self.assertIsNotNone(boot_match)
+
+        gostep_vm = r"""
+const vm = require('vm'), fs = require('fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const queue = [];
+const elements = {};
+function makeClassList(initialHidden = false) {
+  const set = new Set(initialHidden ? ['hidden'] : []);
+  return {
+    add: (...names) => names.forEach(n => set.add(n)),
+    remove: (...names) => names.forEach(n => set.delete(n)),
+    toggle: (name, force) => {
+      const shouldAdd = force !== undefined ? Boolean(force) : !set.has(name);
+      if (shouldAdd) set.add(name); else set.delete(name);
+    },
+    contains: name => set.has(name)
+  };
+}
+function getEl(id) {
+  if (!elements[id]) {
+    if (id === 'wb-boot-data') {
+      elements[id] = { textContent: input.bootJson };
+    } else {
+      elements[id] = {
+        id,
+        value: id === 'timeline-landmark' ? '0' : (id === 'timeline-horizon' ? '365' : ''),
+        checked: false,
+        open: false,
+        disabled: false,
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        classList: makeClassList(id.startsWith('panel-step-') && id !== 'panel-step-1'),
+        setAttribute() {},
+        addEventListener() {}
+      };
+    }
+  }
+  return elements[id];
+}
+const context = {
+  AbortController,
+  setTimeout,
+  clearTimeout,
+  console,
+  window: null,
+  document: {
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => getEl('dyn-' + Math.random())
+  },
+  fetch: (url, opts) => new Promise(resolve => {
+    queue.push({
+      url,
+      opts,
+      signal: opts && opts.signal,
+      resolve: res => resolve({ ok: res.ok !== false, status: res.status || 200, json: async () => res.payload })
+    });
+  })
+};
+context.window = context;
+context.window.scrollTo = () => {};
+vm.createContext(context);
+vm.runInContext(input.pageScript, context);
+
+(async () => {
+  const runObj = {
+    run_id: 'run-step5-live',
+    kind: 'user_cohort_tte',
+    gate_status: 'passed',
+    target_rct: { nct_id: 'NCT01243424' }
+  };
+  vm.runInContext(`
+    STATE.preflight = { gate_passed: true, gate_status: 'passed' };
+    STATE.currentRunId = 'run-step5-live';
+    STATE.lastRun = ${JSON.stringify(runObj)};
+  `, context);
+  context.goStep(5);
+  context.mountWizardBenchmarkDrawer(vm.runInContext('STATE.lastRun', context));
+
+  const seqBeforeReq = context.benchmarkReqSeq;
+  const inflight = context.runWizardBenchmark();
+  const seqDuringReq = context.benchmarkReqSeq;
+  if (seqDuringReq !== seqBeforeReq + 1) throw new Error('runWizardBenchmark did not increment benchmarkReqSeq');
+  if (queue.length !== 1) throw new Error('expected 1 inflight fetch');
+  const firstCall = queue[0];
+  if (!firstCall.signal || firstCall.signal.aborted) throw new Error('expected active AbortSignal before goStep(4)');
+
+  // Navigate back to Step 4 WITHOUT modifying config / calling invalidateDownstream
+  context.goStep(4);
+  if (context.benchmarkReqSeq <= seqDuringReq) {
+    throw new Error('goStep(4) did not increment benchmarkReqSeq');
+  }
+  if (!firstCall.signal.aborted) {
+    throw new Error('goStep(4) did not abort inflight benchmark AbortController');
+  }
+  const stillCurrentAtStep4 = context.isBenchmarkRequestCurrent(
+    vm.runInContext('STATE.lastRun', context),
+    'run-step5-live',
+    'user_cohort',
+    'static',
+    seqDuringReq
+  );
+  if (stillCurrentAtStep4 !== false) {
+    throw new Error('isBenchmarkRequestCurrent remained true after goStep(4)');
+  }
+
+  // Even if user returns to Step 5 before old response arrives, old response MUST be dropped
+  context.goStep(5);
+  firstCall.resolve({
+    ok: true,
+    payload: {
+      status: 'benchmarked',
+      benchmarkable: true,
+      ipd_used: false,
+      consistency_conclusion_allowed: true,
+      overall_validity_flag: 'numerical_proximity_only',
+      source_receipt: { nct_id: 'NCT01243424', source_mode: 'clinicaltrials_results_section', source_citation: 'STALE_FROM_BEFORE_GOSTEP4', payload_sha256: 'b'.repeat(64), ipd_used: false },
+      baseline_comparability: { rows: [] },
+      effect_comparison: {
+        effect_scale: 'hr',
+        rwd: { point_estimate: 0.95, ci_lower: 0.80, ci_upper: 1.12 },
+        rct: { point_estimate: 0.98, ci_lower: 0.84, ci_upper: 1.14 },
+        standardized_difference_z: -0.25,
+        p_difference: 0.80,
+        standardized_difference_within_196: true,
+        prediction_interval_95: [0.75, 1.25],
+        estimate_within_95_pi: true,
+        regulatory_direction_agreement: { agree: true, rwd_direction: 'nonsignificant', rct_direction: 'nonsignificant' }
+      },
+      negative_control: null,
+      interpretive_guardrail: { summary_zh: 'guard' }
+    }
+  });
+  await inflight;
+  if (getEl('bm-results-host').innerHTML !== '') {
+    throw new Error('stale response before goStep(4) wrote into bm-results-host: ' + getEl('bm-results-host').innerHTML);
+  }
+  if (vm.runInContext('STATE.benchmarkReport', context) !== null) {
+    throw new Error('stale response before goStep(4) polluted STATE.benchmarkReport');
+  }
+  process.stdout.write(JSON.stringify({ ok: true }));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        gostep_res = self._run_node_vm(
+            gostep_vm,
+            {"bootJson": boot_match.group(1), "pageScript": scripts[0]},
+        )
+        self.assertTrue(gostep_res["ok"])
+
     def test_negative_4_feature_flag_off_ccw_isolation_xss_escaping_and_frozen_files(self):
         with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_BENCHMARKING": "0"}):
             home_off = self.client.get("/", headers=self.auth)
@@ -867,6 +1077,7 @@ function makeBenchmarkedPayload(tag, biasAlert) {
                     "EMULATRX_RUNS_DIR": str(sruns),
                     "EMULATRX_WEB_PASSWORD_FILE": str(sbase / "web_secret"),
                     "EMULATRX_MCP_TOKEN_FILE": str(sbase / "mcp_secret"),
+                    "EMULATRX_MCP_USER_TOKENS_FILE": "",
                     "EMULATRX_ALLOWED_HOSTS": "testserver",
                     "EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1",
                     "EMULATRX_DISABLE_STARTUP_PURGE": "1",
@@ -878,7 +1089,11 @@ function makeBenchmarkedPayload(tag, biasAlert) {
 
                 synth_service = importlib.reload(preview_app)
                 with TestClient(synth_service.app) as sclient:
-                    up = sclient.post("/api/sessions/upload", headers=self.auth, json={"sample_id": "t2dm_cv_carolina"})
+                    up = sclient.post(
+                        "/api/sessions/upload",
+                        headers=self.auth,
+                        json={"sample_id": "t2dm_cv_carolina_hidden_u"},
+                    )
                     self.assertEqual(up.status_code, 200, up.text)
                     sid = up.json()["session_id"]
 
@@ -927,6 +1142,207 @@ function makeBenchmarkedPayload(tag, biasAlert) {
 
                     ok, reason, _st = inspect_synthetic_run_dir(sruns / rid)
                     self.assertTrue(ok, reason)
+
+    def test_blocking_2_3_and_nb_1_2_covariate_overlap_ipd_rows_and_session_mismatch(self):
+        # 1. Blocking 3: Top-level and nested 'rows' and all IPD container keys fail closed with HTTP 400 IPD_NOT_ACCEPTED
+        for bad_payload in (
+            {"synthetic_demo": "clean_null", "n": 200, "rows": [{"subject_id": "real-patient-1"}]},
+            {"synthetic_demo": "clean_null", "n": 200, "data_rows": [{"id": 1}]},
+            {"synthetic_demo": "clean_null", "n": 200, "patient_rows": [{"id": 1}]},
+            {"synthetic_demo": "clean_null", "n": 200, "individual_records": [{"id": 1}]},
+            {
+                "synthetic_demo": "clean_null",
+                "n": 200,
+                "curated_published_summary": {"nested": [{"rows": [{"subject_id": "PT-1"}]}]},
+            },
+        ):
+            with self.subTest(bad_payload=list(bad_payload.keys())):
+                ipd_resp = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=bad_payload)
+                self.assertEqual(ipd_resp.status_code, 400, ipd_resp.text)
+                self.assertEqual(ipd_resp.json()["code"], "IPD_NOT_ACCEPTED")
+
+        # Deeply nested payload (>32 levels) fails closed with HTTP 400
+        deep: dict = {"leaf": 1}
+        for _ in range(36):
+            deep = {"child": deep}
+        deep_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"synthetic_demo": "clean_null", "n": 200, "meta": deep},
+        )
+        self.assertEqual(deep_resp.status_code, 400, deep_resp.text)
+
+        # 2. Blocking 2 + NB-2: Backend rejects PS model covariates & core role columns; frontend filters non-binary & PS cols
+        up_carolina, _pf_carolina, finished_carolina = self._start_sample_run("t2dm_cv_carolina", "NCT01243424")
+        for overlap_col in ("female", "prior_ascvd", "age_years", "cov_female", "initiated_drug", "mace_outcome", "deid_patient_id"):
+            with self.subTest(overlap_col=overlap_col):
+                ov_resp = self.client.post(
+                    BENCHMARK_ENDPOINT,
+                    headers=self.auth,
+                    json={
+                        "run_id": finished_carolina["run_id"],
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": overlap_col,
+                    },
+                )
+                self.assertIn(ov_resp.status_code, (400, 422), ov_resp.text)
+                self.assertEqual(ov_resp.json()["code"], "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE")
+
+        # Verify frontend dropdown marks non-nco_* binary columns with explicit methodological warning & excludes non-0/1
+        synthetic_profile = {
+            "id_column_guess": "subject_id",
+            "columns": [
+                {"name": "subject_id", "dtype_kind": "categorical", "inferred_role": "identifier", "n_unique": 500},
+                {"name": "female", "dtype_kind": "numeric", "inferred_role": "binary_covariate", "n_unique": 2, "numeric_summary": {"min": 0, "max": 1}},
+                {"name": "age_years", "dtype_kind": "numeric", "inferred_role": "continuous_covariate", "n_unique": 74, "numeric_summary": {"min": 40, "max": 86}},
+                {"name": "ecog_1_2", "dtype_kind": "numeric", "inferred_role": "continuous_covariate", "n_unique": 2, "numeric_summary": {"min": 1, "max": 2}},
+                {"name": "sex_str", "dtype_kind": "categorical", "inferred_role": "categorical_covariate", "n_unique": 2, "top_categories": [{"value": "F", "count": 10}, {"value": "M", "count": 10}]},
+                {"name": "unadjusted_bin_flag", "dtype_kind": "numeric", "inferred_role": "binary_covariate", "n_unique": 2, "numeric_summary": {"min": 0, "max": 1}},
+                {"name": "nco_prespecified_burn", "dtype_kind": "numeric", "inferred_role": "binary_covariate", "n_unique": 2, "numeric_summary": {"min": 0, "max": 1}},
+            ],
+        }
+        filter_vm = r"""
+const fs = require('fs'), vm = require('vm');
+const jsSource = fs.readFileSync(process.argv[1], 'utf8');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const dom = {
+  'step5-benchmark-drawer': { classList: { add() {}, remove() {} } },
+  'bm-nct-display': { innerHTML: '' },
+  'bm-nco-col': { innerHTML: '', value: '' },
+  'bm-nco-hint': { textContent: '' },
+  'bm-use-curated': { checked: false },
+  'bm-curated-details': { open: false },
+  'bm-results-host': { innerHTML: '' },
+  'bm-form-error': { textContent: '', classList: { add() {}, remove() {} } },
+  'btn-run-wizard-benchmark': { disabled: false, textContent: '' }
+};
+const context = {
+  BOOT: { benchmarking_enabled: true },
+  STATE: {
+    mode: 'user_cohort',
+    simDesignMode: 'static',
+    profile: input.profile,
+    lastRun: {
+      run_id: 'r1',
+      kind: 'user_cohort_tte',
+      target_rct: { nct_id: 'NCT01243424' },
+      ingest_manifest: { column_mapping: { id_column: 'subject_id', treatment_column: 'trt', time_column: 't', outcome_column: 'y', selected_raw_covariates: ['female'] } }
+    }
+  },
+  document: { getElementById: id => dom[id] || null },
+  isCcwActive: () => false,
+  escHtml: s => String(s ?? ''),
+  safeRecordHref: u => String(u ?? '#'),
+  invalidateDownstream: () => {}
+};
+vm.createContext(context);
+vm.runInContext(jsSource, context);
+context.mountWizardBenchmarkDrawer(context.STATE.lastRun);
+const cols = context.getBenchmarkCandidateNcoColumns(context.STATE.lastRun).map(c => c.name);
+process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerHTML, hint: dom['bm-nco-hint'].textContent }));
+"""
+        f_out = self._run_node_vm(filter_vm, {"profile": synthetic_profile})
+        self.assertEqual(f_out["cols"], ["nco_prespecified_burn", "unadjusted_bin_flag"])
+        self.assertIn("禁止拿普通基线特征事后充当阴性对照", f_out["hint"] + f_out["selectHtml"])
+
+        # 3. Non-blocking 1: Same-tenant mismatched session_id fails closed with RUN_SESSION_MISMATCH; cross-tenant stays 404
+        up_onc = self.client.post("/api/sessions/upload", headers=self.auth, json={"sample_id": "oncology_io_nsclc"})
+        self.assertEqual(up_onc.status_code, 200, up_onc.text)
+        sid_onc = up_onc.json()["session_id"]
+
+        # Matching session_id succeeds
+        match_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": finished_carolina["run_id"],
+                "session_id": up_carolina["session_id"],
+                "nct_id": "NCT01243424",
+            },
+        )
+        self.assertEqual(match_resp.status_code, 200, match_resp.text)
+
+        # Mismatched same-tenant session_id fails closed with RUN_SESSION_MISMATCH
+        mismatch_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": finished_carolina["run_id"],
+                "session_id": sid_onc,
+                "nct_id": "NCT01243424",
+            },
+        )
+        self.assertIn(mismatch_resp.status_code, (400, 422), mismatch_resp.text)
+        self.assertEqual(mismatch_resp.json()["code"], "RUN_SESSION_MISMATCH")
+
+        # Simulated cohort run (no persisted session_id) called with a non-empty session_id also fails closed with RUN_SESSION_MISMATCH
+        sim_start = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={
+                "project_mode": "simulated_cohort",
+                "idea_text": "2型糖尿病高心血管风险人群比较利格列汀（Linagliptin）与格列美脲（Glimepiride）对MACE心血管事件的影响",
+                "sim_config": {"cases": 400, "bootstrap_iterations": 20, "seed": 42},
+            },
+        )
+        self.assertEqual(sim_start.status_code, 202, sim_start.text)
+        sim_finished = self._wait_dual_run(sim_start.json()["run_id"])
+        self.assertFalse(str(sim_finished.get("session_id") or "").strip())
+        sim_sess_mismatch = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": sim_finished["run_id"],
+                "session_id": sid_onc,
+                "nct_id": "NCT01243424",
+            },
+        )
+        self.assertIn(sim_sess_mismatch.status_code, (400, 422), sim_sess_mismatch.text)
+        self.assertEqual(sim_sess_mismatch.json()["code"], "RUN_SESSION_MISMATCH")
+
+        # Cross-tenant isolation: zhangsan's session/run stays 404 for lisi (zero existence disclosure)
+        z_up = self.client.post("/api/sessions/upload", headers=self.zhang_auth, json={"sample_id": "t2dm_cv_carolina"})
+        self.assertEqual(z_up.status_code, 200, z_up.text)
+        z_sid = z_up.json()["session_id"]
+        l_up = self.client.post("/api/sessions/upload", headers=self.li_auth, json={"sample_id": "t2dm_cv_carolina"})
+        self.assertEqual(l_up.status_code, 200, l_up.text)
+        l_sid = l_up.json()["session_id"]
+        l_sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.li_auth,
+            json={"session_id": l_sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        l_rct = next(c for c in l_sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        l_map = dict(l_up.json()["default_mapping"])
+        l_map["bootstrap_iterations"] = 20
+        l_start = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.li_auth,
+            json={"project_mode": "user_cohort", "session_id": l_sid, "mapping": l_map, "target_rct": l_rct},
+        )
+        self.assertEqual(l_start.status_code, 202, l_start.text)
+        l_rid = l_start.json()["run_id"]
+        deadline = time.time() + 35.0
+        while time.time() < deadline:
+            st = self.client.get(f"/api/dual-runs/{l_rid}", headers=self.li_auth).json()
+            if st.get("state") not in ("queued", "running"):
+                break
+            time.sleep(0.08)
+
+        # lisi probing zhangsan's session_id alongside lisi's own run_id MUST get 404 SESSION_NOT_FOUND
+        cross_sess_probe = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.li_auth,
+            json={"run_id": l_rid, "session_id": z_sid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(cross_sess_probe.status_code, 404, cross_sess_probe.text)
+        # zhangsan probing lisi's run_id MUST get 404 RUN_NOT_FOUND
+        cross_run_probe = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.zhang_auth,
+            json={"run_id": l_rid, "session_id": z_sid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(cross_run_probe.status_code, 404, cross_run_probe.text)
 
 
 if __name__ == "__main__":

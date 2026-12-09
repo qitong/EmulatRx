@@ -4,6 +4,7 @@
 const BM_ECOLOGICAL_DISCLAIMER = '生态级外部参照探索（ipd_used=false）：研究层面数值接近目标 RCT 绝不证明无未测混杂、因果有效性或监管等效';
 const BM_NO_RESULTS_TITLE = '该注册试验无公开结构化结果摘要，不可直接对标';
 const BM_GREYED_BADGE_TEXT = '因阴性对照检出残余混杂，一致性徽章已失效置灰';
+const BM_NCO_METHOD_WARNING = '仅限方案预指定、与主结局共享潜在未测混杂且不受研究治疗因果影响的二元结局变量，禁止拿普通基线特征事后充当阴性对照';
 
 var benchmarkReqSeq = 0;
 var benchmarkAbortController = null;
@@ -36,12 +37,34 @@ function bmEcologicalBannerHtml(guardrailSummaryZh) {
   return `<div class="bm-disclaimer-banner" role="note" data-ecological-disclaimer="1"><strong>⚠️ ${escHtml(BM_ECOLOGICAL_DISCLAIMER)}</strong>${extra}</div>`;
 }
 
-function getBenchmarkCandidateNcoColumns(runData) {
-  const profile = (typeof STATE !== 'undefined' && STATE && STATE.profile) ? STATE.profile : null;
-  const cols = (profile && Array.isArray(profile.columns)) ? profile.columns : [];
-  if (!cols.length) return [];
+function bmIsStrictBinary01Column(col) {
+  if (!col || col.dtype_kind !== 'numeric') return false;
+  const nUniq = Number(col.n_unique);
+  if (!Number.isFinite(nUniq) || nUniq !== 2) return false;
 
-  const mapping = (runData && runData.ingest_manifest && runData.ingest_manifest.column_mapping) || {};
+  const allowedTokens = new Set(['0', '1', '0.0', '1.0']);
+  if (Array.isArray(col.top_categories) && col.top_categories.length > 0) {
+    return col.top_categories.every(item => {
+      const rawVal = (item && typeof item === 'object' && 'value' in item) ? item.value : item;
+      return allowedTokens.has(String(rawVal ?? '').trim());
+    });
+  }
+  if (col.numeric_summary && typeof col.numeric_summary === 'object'
+      && col.numeric_summary.min !== undefined && col.numeric_summary.max !== undefined) {
+    const mn = Number(col.numeric_summary.min);
+    const mx = Number(col.numeric_summary.max);
+    return mn === 0 && mx === 1;
+  }
+  return col.inferred_role === 'binary_covariate';
+}
+
+function bmCollectExcludedModelAndRoleColumns(runData, profile) {
+  const ingestManifest = (runData && runData.ingest_manifest && typeof runData.ingest_manifest === 'object')
+    ? runData.ingest_manifest
+    : {};
+  const mapping = (ingestManifest.column_mapping && typeof ingestManifest.column_mapping === 'object')
+    ? ingestManifest.column_mapping
+    : {};
   const trtCol = String(mapping.treatment_column || (bmEl('map-trt-col') && bmEl('map-trt-col').value) || '').trim();
   const timeCol = String(mapping.time_column || (bmEl('map-time-col') && bmEl('map-time-col').value) || '').trim();
   const outCol = String(mapping.outcome_column || (bmEl('map-out-col') && bmEl('map-out-col').value) || '').trim();
@@ -56,36 +79,111 @@ function getBenchmarkCandidateNcoColumns(runData) {
     'subject_id',
     'synthetic_case_id',
     'simulation_or_data_label',
+    'treatment',
     'treatment_arm',
     'treatment_idx',
     'duration_day',
     'duration_since_landmark_day',
     'event_code',
+    'outcome_time',
+    'outcome_event',
     'raw_weight',
     'normalized_weight',
     'analysis_weight',
     'tilting_h'
   ].filter(Boolean));
 
+  ['selected_raw_covariates', 'covariate_columns'].forEach(listKey => {
+    const arr = mapping[listKey];
+    if (Array.isArray(arr)) {
+      arr.forEach(item => {
+        const s = String(item || '').trim();
+        if (s) excluded.add(s);
+      });
+    }
+  });
+
+  if (ingestManifest.covariate_display_labels && typeof ingestManifest.covariate_display_labels === 'object') {
+    Object.entries(ingestManifest.covariate_display_labels).forEach(([encKey, lblVal]) => {
+      const ek = String(encKey || '').trim();
+      const lv = String(lblVal || '').trim();
+      if (ek) excluded.add(ek);
+      if (lv) {
+        excluded.add(lv);
+        if (lv.includes(' = ')) excluded.add(lv.split(' = ')[0].trim());
+      }
+    });
+  }
+
+  const protoCovs = runData && runData.normalized_protocol && Array.isArray(runData.normalized_protocol.covariates)
+    ? runData.normalized_protocol.covariates
+    : [];
+  protoCovs.forEach(spec => {
+    if (!spec || typeof spec !== 'object') return;
+    const cname = String(spec.name || '').trim();
+    if (cname) excluded.add(cname);
+    const desc = String(spec.description || '').trim();
+    const mSrc = desc.match(/^Source column:\s*(.+)$/);
+    if (mSrc && mSrc[1].trim()) excluded.add(mSrc[1].trim());
+    const mOh = desc.match(/^One-hot indicator\s+(.+?)\s*==\s*'/);
+    if (mOh && mOh[1].trim()) excluded.add(mOh[1].trim());
+  });
+
+  const diagCovs = runData && runData.diagnostics && Array.isArray(runData.diagnostics.covariates)
+    ? runData.diagnostics.covariates
+    : [];
+  diagCovs.forEach(item => {
+    if (typeof item === 'string' && item.trim()) {
+      excluded.add(item.trim());
+    } else if (item && typeof item === 'object') {
+      ['name', 'covariate', 'source_column', 'label'].forEach(k => {
+        const v = String(item[k] || '').trim();
+        if (v) excluded.add(v);
+      });
+    }
+  });
+
+  if ((!runData || !runData.ingest_manifest) && typeof getSelectedCovariates === 'function') {
+    try {
+      const uiCovs = getSelectedCovariates();
+      if (Array.isArray(uiCovs)) {
+        uiCovs.forEach(c => {
+          const s = String(c || '').trim();
+          if (s) excluded.add(s);
+        });
+      }
+    } catch (_err) {}
+  }
+
+  return excluded;
+}
+
+function getBenchmarkCandidateNcoColumns(runData) {
+  const profile = (typeof STATE !== 'undefined' && STATE && STATE.profile) ? STATE.profile : null;
+  const cols = (profile && Array.isArray(profile.columns)) ? profile.columns : [];
+  if (!cols.length) return [];
+
+  const excluded = bmCollectExcludedModelAndRoleColumns(runData, profile);
+
   const candidates = [];
   cols.forEach((col, idx) => {
     const name = String((col && col.name) || '').trim();
     if (!name || excluded.has(name)) return;
+    if (/^(ps_|raw_weight__|normalized_weight__)/.test(name)) return;
     if (col.inferred_role === 'identifier' || col.inferred_role === 'constant_or_unusable') return;
+    if (!bmIsStrictBinary01Column(col)) return;
     const isRecommendedNco = /^(nco_|negative_control)/i.test(name);
-    const isBinary01 = col.inferred_role === 'binary_covariate' || (col.dtype_kind === 'numeric' && Number(col.n_unique) === 2);
     candidates.push({
       name,
       idx,
       isRecommendedNco,
-      isBinary01,
+      isBinary01: true,
       inferred_role: col.inferred_role || ''
     });
   });
 
   candidates.sort((a, b) => {
     if (a.isRecommendedNco !== b.isRecommendedNco) return a.isRecommendedNco ? -1 : 1;
-    if (a.isBinary01 !== b.isBinary01) return a.isBinary01 ? -1 : 1;
     return a.idx - b.idx;
   });
   return candidates;
@@ -165,7 +263,9 @@ function mountWizardBenchmarkDrawer(runData) {
   if (sel) {
     const options = ['<option value="">暂不指定阴性对照列（仅做公开 RCT 对标）</option>'];
     candidates.forEach(c => {
-      const tag = c.isRecommendedNco ? '（预设阴性对照 0/1）' : (c.isBinary01 ? '（二元 0/1）' : '');
+      const tag = c.isRecommendedNco
+        ? '（预设二元阴性对照 0/1）'
+        : '（未入模二元 0/1 · 仅限方案预指定阴性对照，禁止拿普通基线特征事后充当阴性对照）';
       options.push(`<option value="${escHtml(c.name)}">${escHtml(c.name)}${tag}</option>`);
     });
     sel.innerHTML = options.join('');
@@ -173,11 +273,11 @@ function mountWizardBenchmarkDrawer(runData) {
   }
   if (hint) {
     if (STATE && STATE.mode === 'simulated_cohort' && !candidates.length) {
-      hint.textContent = '当前为无数据模拟预演队列（运行目录无额外用户阴性对照结局列），仅执行公开 RCT 结果摘要对标。';
+      hint.textContent = '当前为无数据模拟预演队列（运行目录无额外未入模二元 0/1 阴性对照结局列），仅执行公开 RCT 结果摘要对标。';
     } else if (!candidates.length) {
-      hint.textContent = '当前队列除主治疗列、生存时间列、主结局列与 ID 列外无额外候选列，仅执行公开 RCT 结果摘要对标。';
+      hint.textContent = '已自动剔除主治疗列、生存时间列、主结局列、主体 ID 列、本次全部已入模 PS 协变量及非二元 {0,1} 列；当前无剩余二元候选列，仅执行公开 RCT 对标。' + BM_NCO_METHOD_WARNING + '。';
     } else {
-      hint.textContent = '已自动排除主治疗列、主生存时间列、主结局事件列与主体 ID 列；建议点选与暴露无直接因果效应的二元 (0/1) 阴性对照列排查未测混杂。';
+      hint.textContent = '已自动剔除核心暴露/时间/主结局/ID 列、本次全部已纳入 PS 模型的基线协变量及非二元 {0,1} 列。' + BM_NCO_METHOD_WARNING + '。';
     }
   }
 
@@ -245,12 +345,29 @@ function readCuratedPublishedSummaryFromDom() {
   return { enabled: true, summary, error: '' };
 }
 
+function bmIsStep5Active() {
+  if (typeof STATE !== 'undefined' && STATE && STATE.currentStep !== undefined && Number(STATE.currentStep) !== 5) {
+    return false;
+  }
+  const panel5 = bmEl('panel-step-5') || bmEl('step-panel-5');
+  if (panel5 && panel5.classList) {
+    if (typeof panel5.classList.contains === 'function' && panel5.classList.contains('hidden')) {
+      return false;
+    }
+    if (panel5.classList.hidden === true) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isBenchmarkRequestCurrent(targetRun, expectedRunId, expectedMode, expectedSimDesign, reqSeq) {
   return Boolean(
     typeof BOOT !== 'undefined'
     && BOOT
     && BOOT.benchmarking_enabled
     && !bmIsCcwMode()
+    && bmIsStep5Active()
     && typeof STATE !== 'undefined'
     && STATE
     && STATE.mode === expectedMode
@@ -275,6 +392,12 @@ function _bmGateExplanationZh(code) {
     case 'BENCHMARK_INVALID_EFFECT_BOUNDS':
     case 'INVALID_EFFECT_BOUNDS':
       return '效应估计区间无效或标准误非正（BENCHMARK_INVALID_EFFECT_BOUNDS）：已失败关闭。';
+    case 'NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE':
+      return '阴性对照列与已入模倾向得分协变量或核心角色列重叠（NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE）：已被权重平衡的基线协变量严禁充当阴性对照结局，系统已失败关闭。';
+    case 'RUN_SESSION_MISMATCH':
+      return '运行与会话归属不匹配（RUN_SESSION_MISMATCH）：显式传入的 session_id 与该 run_id 绑定的源会话不一致，已失败关闭。';
+    case 'IPD_NOT_ACCEPTED':
+      return '严禁提交个体患者行数据（IPD_NOT_ACCEPTED）：对标接口严格要求 ipd_used=false，已失败关闭。';
     case 'BENCHMARKING_FEATURE_DISABLED':
       return '目标 RCT 对标与阴性对照模块当前已通过 EMULATRX_ENABLE_BENCHMARKING 关闭。';
     default:
@@ -651,6 +774,10 @@ async function runWizardBenchmark() {
       btn.textContent = '运行目标 RCT 对标与阴性对照体检';
     }
   }
+}
+
+if (typeof window !== 'undefined' && window) {
+  window.invalidateWizardBenchmarkState = invalidateWizardBenchmarkState;
 }
 
 if (typeof invalidateDownstream === 'function' && !invalidateDownstream.wizardBenchmarkWrapped) {

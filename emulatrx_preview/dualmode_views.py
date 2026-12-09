@@ -841,7 +841,8 @@ def workbench_home_view(
       </div>
 
       <div class="preset-chips">
-        <button type="button" class="preset-chip" onclick="loadSampleCohort('t2dm_cv_carolina')">加载 CAROLINA 心血管样表</button>
+        <button type="button" class="preset-chip" onclick="loadSampleCohort('t2dm_cv_carolina')">加载 CAROLINA 心血管样表（干净 NCO）</button>
+        <button type="button" class="preset-chip" onclick="loadSampleCohort('t2dm_cv_carolina_hidden_u')">加载 CAROLINA 隐匿混杂阳性对照样表</button>
         <button type="button" class="preset-chip" onclick="loadSampleCohort('nsclc_egfr_flaura')">加载 FLAURA 肿瘤样表</button>
         <button type="button" class="danger-btn" style="padding:8px 12px" onclick="wipeCurrentSession()">一键物理清除会话</button>
       </div>
@@ -1117,6 +1118,7 @@ const STATE = {{
   ccwResult: null,
   ccwSubjectIndex: null,
   ccwSubjectTimeline: null,
+  currentStep: 1,
   benchmarkReport: null,
   benchmarkMountedRunId: null,
   benchmarkLoading: false,
@@ -1173,6 +1175,15 @@ function goStep(n) {{
     showError('请先完成并通过当前配置的秒级均衡预检，再打开第 5 步。');
     return;
   }}
+  const targetStep = Number(n);
+  if (targetStep !== 5) {{
+    if (typeof window !== 'undefined' && window && typeof window.invalidateWizardBenchmarkState === 'function') {{
+      window.invalidateWizardBenchmarkState('leave_step5');
+    }} else if (typeof invalidateWizardBenchmarkState === 'function') {{
+      invalidateWizardBenchmarkState('leave_step5');
+    }}
+  }}
+  STATE.currentStep = targetStep;
   showError('');
   syncCcwPanelsVisibility();
   for (let i = 1; i <= 5; i++) {{

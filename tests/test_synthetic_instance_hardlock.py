@@ -334,6 +334,7 @@ class SampleCohortSynDeterminismTests(unittest.TestCase):
             "cardiorenal_sglt2i": ("Hosp-2023-", "SYN-HOSP-2023-"),
             "oncology_io_nsclc": ("ONC-88", "SYN-ONC-88"),
             "t2dm_cv_carolina": ("Hosp-2024-", "SYN-HOSP-2024-"),
+            "t2dm_cv_carolina_hidden_u": ("SYN-CAROLINA-U-", "SYN-CAROLINA-U-"),
             "nsclc_egfr_flaura": ("ONC-89", "SYN-ONC-89"),
         }
         all_ids = [*SAMPLE_COHORT_SPECS.keys(), *SAMPLE_ID_ALIASES.keys()]
