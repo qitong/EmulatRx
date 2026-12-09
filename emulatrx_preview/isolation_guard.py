@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -349,6 +350,50 @@ def _verify_sha_map_against_files(
     return True, "ok"
 
 
+def _verify_handback_sidecars(rdir: Path, actual_rel_files: set[str]) -> tuple[bool, str, frozenset[str]]:
+    """Validate the two post-run scope-A files before exempting them from the pipeline manifest."""
+    sidecars = frozenset(actual_rel_files & {"benchmark_result.json", "handback_ack.json"})
+    if "benchmark_result.json" in sidecars:
+        report, err = _read_json_dict(rdir / "benchmark_result.json", f"run {rdir.name} benchmark_result.json")
+        if err or report is None or report.get("ipd_used") is not False:
+            return False, err or f"run {rdir.name} benchmark result is not an IPD-free object", frozenset()
+        stack = [(report, "")]
+        scanned = 0
+        while stack:
+            item, parent = stack.pop()
+            scanned += 1
+            if scanned > 100000:
+                return False, f"run {rdir.name} benchmark result exceeds safe scan size", frozenset()
+            if isinstance(item, dict):
+                for key, value in item.items():
+                    label = str(key).strip().lower()
+                    if label in {"cohort_rows", "patients", "ipd", "records", "subject_rows", "data_rows"}:
+                        return False, f"run {rdir.name} benchmark result contains row-level field {label!r}", frozenset()
+                    if label == "rows" and parent != "baseline_comparability":
+                        return False, f"run {rdir.name} benchmark result contains unapproved rows", frozenset()
+                    stack.append((value, label))
+            elif isinstance(item, list):
+                stack.extend((value, parent) for value in item)
+    if "handback_ack.json" in sidecars:
+        ack, err = _read_json_dict(rdir / "handback_ack.json", f"run {rdir.name} handback_ack.json")
+        if err or ack is None:
+            return False, err or f"run {rdir.name} handback ACK is invalid", frozenset()
+        digest = ack.get("ack_receipt_sha256")
+        body = {key: value for key, value in ack.items() if key != "ack_receipt_sha256"}
+        expected = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if (
+            ack.get("run_id") != rdir.name
+            or ack.get("user_namespace") != "default"
+            or ack.get("client_saved_confirmed") is not True
+            or ack.get("client_note") != ""
+            or not isinstance(ack.get("manifest_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", ack["manifest_sha256"])
+            or digest != expected
+        ):
+            return False, f"run {rdir.name} handback ACK receipt failed verification", frozenset()
+    return True, "ok", sidecars
+
+
 def inspect_synthetic_run_dir(
     rdir: Path,
     *,
@@ -481,6 +526,11 @@ def inspect_synthetic_run_dir(
                 return False, f"run {rdir.name} ({state}) contains unexpected directory {parts[0]!r}", None
         return True, "ok", status
 
+    # Terminal completed / blocked runs may add two independently checked scope-A sidecars.
+    sidecars_ok, sidecars_err, sidecars = _verify_handback_sidecars(rdir, actual_rel_files)
+    if not sidecars_ok:
+        return False, sidecars_err, None
+
     # Terminal completed / blocked runs require complete manifest SHA-256 verification and canonical cohort presence.
     if kind == "grace_period_ccw":
         ccw_man, man_err = _read_json_dict(rdir / "run_manifest.json", f"run {rdir.name} run_manifest.json")
@@ -495,7 +545,7 @@ def inspect_synthetic_run_dir(
             rdir,
             sha_map,
             actual_rel_files,
-            exempt_meta_files=frozenset({"status.json", "run_manifest.json"}),
+            exempt_meta_files=frozenset({"status.json", "run_manifest.json"}) | sidecars,
         )
         if not ok_sha:
             return False, sha_err, None
@@ -578,7 +628,7 @@ def inspect_synthetic_run_dir(
         rdir,
         combined_sha,
         actual_rel_files,
-        exempt_meta_files=frozenset({"status.json", "preview_manifest.json", "run_manifest.json"}),
+        exempt_meta_files=frozenset({"status.json", "preview_manifest.json", "run_manifest.json"}) | sidecars,
     )
     if not ok_sha:
         return False, sha_err, None
