@@ -62,7 +62,7 @@ SAMPLE_COHORT_SPECS = {
         "sample_id": "t2dm_cv_carolina",
         "filename": "cardiovascular_t2dm_linagliptin_vs_glimepiride_1400.csv",
         "title_zh": "样表 3 · 2 型糖尿病高心血管风险主动对照队列（Linagliptin vs Glimepiride，1,400 例）",
-        "subtitle_zh": "四维精确对标国际多中心 III 期心血管结局试验 CAROLINA（NCT01243424：利格列汀 vs 格列美脲 3P-MACE 硬终点），可直接无摩擦一键对标运行",
+        "subtitle_zh": "四维精确对标国际多中心 III 期心血管结局试验 CAROLINA（NCT01243424：利格列汀 vs 格列美脲 3P-MACE 硬终点），内置干净/残余混杂二元阴性对照列可直接一键对标与体检",
         "domain_hint_zh": "2型糖尿病合并高心血管风险成人患者，比较利格列汀（Linagliptin）对比格列美脲（Glimepiride）对心血管死亡、非致死性心肌梗死或卒中（MACE）及非心血管竞争死亡的影响",
         "active_intervention_zh": "利格列汀 (Linagliptin)",
         "active_intervention_en": "Linagliptin",
@@ -416,6 +416,14 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
     t_comp_mo = -np.log(np.clip(rng.uniform(size=n), 1e-12, 1.0)) / (0.0038 * np.exp(lin_comp))
     c_mo = np.minimum(-np.log(np.clip(rng.uniform(size=n), 1e-12, 1.0)) / 0.008, rng.uniform(24.0, 48.0, size=n))
     obs_mo = np.maximum(0.20, np.minimum(np.minimum(t_mace_mo, t_comp_mo), c_mo))
+    # Prespecified binary negative-control outcomes (appended after all primary RNG draws so baseline
+    # covariates, treatment assignment, follow-up times, and 3P-MACE outcomes remain byte-identical):
+    # 1) nco_accidental_sprain: clean null negative control independent of treatment and covariates;
+    # 2) nco_frailty_fall_fracture: driven solely by unmeasured frailty U correlated with treatment selection
+    #    (zero structural treatment effect, observed covariates still balance to |SMD| <= 0.10).
+    nco_accidental_sprain = (rng.uniform(size=n) < 0.14).astype(int)
+    hidden_frailty_u = rng.normal(0.65 * (2.0 * is_lina - 1.0), 1.0, size=n)
+    nco_frailty_fall_fracture = (rng.uniform(size=n) < expit(-1.65 + 1.15 * hidden_frailty_u)).astype(int)
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
@@ -430,6 +438,8 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
             "initiated_drug",
             "followup_months",
             "mace_outcome",
+            "nco_accidental_sprain",
+            "nco_frailty_fall_fracture",
         ]
     )
     for i in range(n):
@@ -450,6 +460,8 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
                 "Linagliptin" if is_lina[i] == 1 else "Glimepiride",
                 f"{obs_mo[i]:.2f}",
                 ev,
+                int(nco_accidental_sprain[i]),
+                int(nco_frailty_fall_fracture[i]),
             ]
         )
     return buf.getvalue().encode("utf-8")

@@ -576,6 +576,8 @@ def recommend_column_mapping(profile: dict, target_rct: dict | None = None) -> d
             continue
         if col["inferred_role"] in ("identifier", "constant_or_unusable"):
             continue
+        if cname.strip().lower().startswith(("nco_", "negative_control")):
+            continue
         if col["dtype_kind"] == "categorical" and int(col.get("n_unique", 99)) > 12:
             continue
         covariates.append(cname)

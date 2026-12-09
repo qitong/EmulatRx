@@ -435,6 +435,7 @@ def render_dualmode_run_view(result: dict, root: Path, *, standalone_report: boo
 def workbench_home_view(
     *,
     wizard_ccw_enabled: bool = True,
+    benchmarking_enabled: bool = True,
     synthetic_instance_only: bool = False,
     startup_purge_disabled: bool = True,
 ) -> str:
@@ -449,6 +450,7 @@ def workbench_home_view(
             "samples": samples_list,
             "ideas": ideas_list,
             "wizard_ccw_enabled": bool(wizard_ccw_enabled),
+            "benchmarking_enabled": bool(benchmarking_enabled),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
         },
@@ -457,6 +459,77 @@ def workbench_home_view(
 
     ccw_flag_attr = "1" if wizard_ccw_enabled else "0"
     ccw_script = (Path(__file__).with_name("wizard_ccw_ui.js")).read_text(encoding="utf-8")
+    benchmark_script = (
+        (Path(__file__).with_name("wizard_benchmark_ui.js")).read_text(encoding="utf-8")
+        if benchmarking_enabled
+        else ""
+    )
+    step5_benchmark_drawer_html = ""
+    ccw_benchmark_scope_note_html = ""
+    if benchmarking_enabled:
+        ccw_benchmark_scope_note_html = (
+            '<div id="ccw-benchmark-scope-note" class="notice" style="font-size:.86rem">'
+            "<strong>ℹ️ 公开 RCT 对标适用域说明：</strong>「目标 RCT 公开结果对标与阴性对照体检抽屉」专用于对标已绑定目标 <code>NCT</code> 的静态/地标 TTE 运行，"
+            "不支持与 <code>synthetic_only</code> 宽限期 CCW 实验串用 <code>run_id</code>。"
+            "</div>"
+        )
+        step5_benchmark_drawer_html = """
+    <details id="step5-benchmark-drawer" class="benchmark-drawer hidden" data-wizard-benchmark-drawer="5" open>
+      <summary>🔬 目标 RCT 公开结果对标与阴性对照体检抽屉（研究级 <code>ipd_used=false</code> · 隐藏未测混杂排查）</summary>
+      <div class="bm-drawer-body">
+        <p style="margin:6px 0 12px;font-size:.88rem;color:var(--muted)">
+          对照第 2 步选定的目标注册试验公开结果摘要（或附期刊/DOI/PMID 出处的已发表研究级汇总），同步运行预设二元阴性对照结局（NCO）探针。一旦阴性对照检出残余混杂告警，一致性徽章将自动熔断置灰。
+        </p>
+        <div class="field-grid">
+          <div class="control">
+            <span>当前锁定对标目标试验（Target RCT）</span>
+            <div id="bm-nct-display" class="bm-readonly-field">—</div>
+          </div>
+          <label class="control">
+            <span>预设阴性对照结局列（NCO · 二元 0/1）</span>
+            <select id="bm-nco-col">
+              <option value="">暂不指定阴性对照列（仅做公开 RCT 对标）</option>
+            </select>
+            <small id="bm-nco-hint">自动排除主治疗列、主生存时间列、主结局事件列及主体 ID 列。</small>
+          </label>
+        </div>
+
+        <details id="bm-curated-details" style="margin-top:10px;background:#f8fafc">
+          <summary style="font-size:.88rem">📄 手工录入已公开发表文献汇总结果（当 ClinicalTrials.gov 无公开 resultsSection 时使用，需附期刊/DOI/PMID 出处引用）</summary>
+          <div style="margin-top:10px">
+            <label style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:.88rem;cursor:pointer;margin-bottom:10px">
+              <input type="checkbox" id="bm-use-curated" style="width:auto" onchange="onToggleCuratedSummary(this.checked)">
+              <span>启用已公开发表文献研究级汇总数对标（<code>curated_published_summary</code> · 严格 <code>ipd_used=false</code>，严禁录入任何个体患者数据）</span>
+            </label>
+            <div class="field-grid">
+              <label class="control">
+                <span>效应尺度 <code>effect_scale</code></span>
+                <select id="bm-curated-scale">
+                  <option value="hr" selected>风险比 HR (Hazard Ratio)</option>
+                  <option value="rr">相对危险度 RR (Risk Ratio)</option>
+                  <option value="rd">绝对风险差 RD (Risk Difference)</option>
+                </select>
+              </label>
+              <label class="control"><span>点估计 <code>point_estimate</code></span><input type="number" step="any" id="bm-curated-point" placeholder="如 0.49"></label>
+              <label class="control"><span>95% CI 下界 <code>ci_lower</code></span><input type="number" step="any" id="bm-curated-lower" placeholder="如 0.38"></label>
+              <label class="control"><span>95% CI 上界 <code>ci_upper</code></span><input type="number" step="any" id="bm-curated-upper" placeholder="如 0.64"></label>
+              <label class="control"><span>试验臂样本量 <code>n_treatment</code></span><input type="number" step="1" min="1" id="bm-curated-ntrt" placeholder="如 410"></label>
+              <label class="control"><span>对照臂样本量 <code>n_control</code></span><input type="number" step="1" min="1" id="bm-curated-nctrl" placeholder="如 206"></label>
+              <label class="control"><span>主要终点名称 <code>primary_outcome_label</code></span><input type="text" id="bm-curated-outcome-label" maxlength="160" placeholder="如 Overall Survival 或 3P-MACE"></label>
+              <label class="control"><span>文献出处引用 <code>source_citation</code>（必填）</span><input type="text" id="bm-curated-citation" maxlength="300" placeholder="必填：期刊 / 年份 / DOI / PMID"></label>
+              <label class="control"><span>公开文献链接 <code>source_url</code>（可选 https://）</span><input type="url" id="bm-curated-url" maxlength="300" placeholder="https://pubmed.ncbi.nlm.nih.gov/..."></label>
+            </div>
+          </div>
+        </details>
+
+        <p id="bm-form-error" class="error hidden" role="alert"></p>
+        <div class="actions" style="margin:12px 0">
+          <button type="button" id="btn-run-wizard-benchmark" onclick="runWizardBenchmark()">运行目标 RCT 对标与阴性对照体检</button>
+        </div>
+        <div id="bm-results-host"></div>
+      </div>
+    </details>
+"""
     ccw_step1_entry_html = ""
     ccw_step3_panel_html = ""
     ccw_step4_panel_html = ""
@@ -580,11 +653,12 @@ def workbench_home_view(
     </div>
   </div>
 """
-        ccw_step5_panel_html = """
+        ccw_step5_panel_html = f"""
   <div id="step5-ccw-panel" class="hidden" data-wizard-ccw-step="5">
     <div class="ccw-synth-guard" role="region" aria-label="合成数据与非临床证据声明">
       <strong>🔒 <code>synthetic_only</code> 纯合成教学演示声明：</strong>本看板全部受试者均为 <code>SYN-*</code> 随机数合成，<strong>非真实患者数据、非临床疗效证据、非因果实证定论，严禁用于临床决策</strong>。
     </div>
+    {ccw_benchmark_scope_note_html}
     <div id="ccw-step5-body">
       <p>请先在第 3 步运行合成宽限期 CCW 实验。</p>
     </div>
@@ -692,7 +766,27 @@ def workbench_home_view(
 .ccw-gate-pill.ok{{border-color:#86efac;background:#f0fdf4;color:#166534}}
 .ccw-gate-pill.fail{{border-color:#fca5a5;background:#fef2f2;color:#991b1b}}
 .ccw-curve-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin:14px 0}}
-@media(max-width:900px){{.wizard-rail,.tier-row,.role-grid{{grid-template-columns:1fr}}.tier-arrow{{transform:rotate(90deg);justify-self:center}}}}
+.benchmark-drawer{{border:2px solid #0f766e;background:#f7fbfa;border-radius:8px;padding:12px 16px;margin:16px 0}}
+.benchmark-drawer>summary{{font-size:1.02rem;color:#115e59}}
+.bm-readonly-field{{padding:8px 10px;border:1px solid #cbd5e1;border-radius:4px;background:#fff;font-size:.92rem;margin-top:4px}}
+.bm-cards-grid{{display:grid;gap:14px;margin-top:12px}}
+.bm-card{{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:14px 16px}}
+.bm-card h4{{margin:0 0 10px;font-size:1.02rem;color:#134e4a}}
+.bm-disclaimer-banner{{background:#fffbeb;border:1.5px solid #d97706;border-left:5px solid #d97706;border-radius:6px;padding:10px 13px;color:#78350f;font-size:.88rem;margin:8px 0}}
+.bm-nco-red-banner{{background:#fef2f2;border:2px solid #dc2626;border-left:6px solid #dc2626;border-radius:8px;padding:12px 15px;color:#7f1d1d;font-size:.9rem}}
+.bm-smd-row{{display:grid;grid-template-columns:190px 1fr 185px;gap:10px;align-items:center;padding:6px 0;border-bottom:1px dashed #e2e8f0}}
+.bm-smd-track{{position:relative;height:14px;background:#e2e8f0;border-radius:7px;overflow:hidden}}
+.bm-smd-fill{{display:block;height:100%;background:#0f766e;border-radius:7px}}
+.bm-smd-fill.shifted{{background:#d97706}}
+.bm-smd-thresh{{position:absolute;top:0;bottom:0;width:2px;background:#dc2626}}
+.bm-badge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:.79rem;font-weight:700}}
+.bm-badge-ok{{background:#dcfce7;color:#166534;border:1px solid #86efac}}
+.bm-badge-warn{{background:#fef3c7;color:#92400e;border:1px solid #fcd34d}}
+.bm-badge-greyed{{background:#e2e8f0;color:#475569;border:1px solid #94a3b8;text-decoration:line-through}}
+.bm-lamp-red{{background:#fef2f2;border:1.5px solid #fca5a5;border-radius:6px;padding:10px 13px;color:#991b1b}}
+.bm-lamp-amber{{background:#fffbeb;border:1.5px solid #fcd34d;border-radius:6px;padding:10px 13px;color:#92400e}}
+.bm-lamp-green{{background:#f0fdf4;border:1.5px solid #86efac;border-radius:6px;padding:10px 13px;color:#166534}}
+@media(max-width:900px){{.wizard-rail,.tier-row,.role-grid,.bm-smd-row{{grid-template-columns:1fr}}.tier-arrow{{transform:rotate(90deg);justify-self:center}}}}
 .idea-input{{width:100%;min-height:92px;padding:10px 12px;border:1px solid #94a3b8;border-radius:5px;font:inherit;line-height:1.5}}
 .chart-card{{background:#fff;border:1px solid var(--line);padding:12px;border-radius:6px}}
 @media(max-width:760px){{.stepper,.wizard-rail{{grid-template-columns:1fr 1fr}}.elig-row,.outcome-chip-row{{grid-template-columns:1fr}}}}
@@ -986,6 +1080,7 @@ def workbench_home_view(
 <section id="panel-step-5" data-wizard-step="5" class="wizard-panel hidden">
   <div id="step5-standard-panel">
     <div id="clinical-ladder" data-clinical-ladder="3tier" data-tier-dashboard="1"></div>
+    {step5_benchmark_drawer_html}
     <div id="step5-result-container">
       <p>请先通过第 4 步均衡预检，再生成三阶对比。</p>
     </div>
@@ -1022,6 +1117,9 @@ const STATE = {{
   ccwResult: null,
   ccwSubjectIndex: null,
   ccwSubjectTimeline: null,
+  benchmarkReport: null,
+  benchmarkMountedRunId: null,
+  benchmarkLoading: false,
 }};
 
 function isCcwActive() {{
@@ -2181,6 +2279,7 @@ async function launchSimulatedRun() {{
 }}
 
 async function pollDualRun(runId) {{
+  if (typeof invalidateWizardBenchmarkState === 'function') invalidateWizardBenchmarkState();
   STATE.currentRunId = runId;
   goStep(5);
   const box = document.getElementById('step5-result-container');
@@ -2189,8 +2288,10 @@ async function pollDualRun(runId) {{
     const r = await fetch(`/api/dual-runs/${{runId}}`);
     const d = await r.json();
     if (d.state !== 'queued' && d.state !== 'running') {{
+      if (STATE.currentRunId !== runId) return;
       STATE.lastRun = d;
       renderTierDashboard(d);
+      if (typeof mountWizardBenchmarkDrawer === 'function') mountWizardBenchmarkDrawer(d);
       const report = d.rendered_html || `<p>已完成：<a href="/runs/${{escHtml(runId)}}">打开完整结果页</a></p>`;
       box.innerHTML = `<div class="actions"><a class="primary-link" href="/runs/${{escHtml(runId)}}/report?download=1">导出独立离线 HTML 审计报告</a><a class="secondary-link" href="/runs/${{escHtml(runId)}}/artifacts/bundle/estimates.json">导出 JSON 结果单</a></div><details><summary>方案 JSON、CIF 曲线与方法学说明</summary>${{report}}</details>`;
       return;
@@ -2201,6 +2302,7 @@ async function pollDualRun(runId) {{
 }}
 
 {ccw_script}
+{benchmark_script}
 initBootCards();
 </script>
 """
