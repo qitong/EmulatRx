@@ -35,6 +35,11 @@ from emulatrx_tte import (
 )
 from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES
 from emulatrx_tte.benchmarking import benchmarking_disabled_payload, interpretive_guardrail, is_benchmarking_enabled
+from emulatrx_tte.executive_dossier import (
+    EXECUTIVE_DOSSIER_FILENAME,
+    assert_executive_dossier_enabled,
+    render_executive_dossier_from_run_dir,
+)
 from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from .dualmode_views import render_dualmode_run_view, workbench_home_view
@@ -88,6 +93,8 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         status_http = 413
     elif exc.code == "BUSY":
         status_http = 429
+    elif exc.code in ("EXECUTIVE_DOSSIER_FEATURE_DISABLED", "PROTOCOL_DOC_FEATURE_DISABLED", "BENCHMARKING_FEATURE_DISABLED", "WIZARD_CCW_FEATURE_DISABLED"):
+        status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
         status_http = 404
     elif exc.code in ("RUN_NOT_FOUND", "INVALID_RUN_ID"):
@@ -1195,12 +1202,42 @@ async def download_artifact(request):
     try:
         path = runner.artifact_path(request.path_params["run_id"], request.path_params["name"])
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "EXECUTIVE_DOSSIER_FEATURE_DISABLED"):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)
     except (OSError, ValueError):
         return page("产物不存在或不可访问。", status=404)
     return FileResponse(path, filename=path.name, headers={"Cache-Control": "no-store"})
+
+
+async def show_executive_dossier(request):
+    try:
+        assert_executive_dossier_enabled()
+        run_id = request.path_params["run_id"]
+        result = runner.get(run_id)
+        if result["state"] not in ("completed", "blocked"):
+            return JSONResponse(
+                {"error": "HANDBACK_RUN_NOT_READY: 运行尚未结束，暂不可导出临床总报告。", "code": "HANDBACK_RUN_NOT_READY", "error_code": "HANDBACK_RUN_NOT_READY"},
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            path = runner.artifact_path(run_id, EXECUTIVE_DOSSIER_FILENAME)
+            html_text = path.read_text(encoding="utf-8")
+        except ContractError as inner_exc:
+            if inner_exc.code != "ARTIFACT_NOT_FOUND":
+                raise
+            rendered = render_executive_dossier_from_run_dir(runner._path(run_id), require_protocol=True)
+            assert rendered is not None
+            html_text = rendered["html"]
+        headers = {"Cache-Control": "no-store"}
+        if request.query_params.get("download") == "1":
+            headers["Content-Disposition"] = f'attachment; filename="clinician_executive_dossier-{run_id[:8]}.html"'
+        return HTMLResponse(html_text, headers=headers)
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except (OSError, ValueError):
+        return JSONResponse({"error": "运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"}, status_code=404)
 
 
 async def health(request):
@@ -1249,6 +1286,7 @@ inner = Starlette(
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),
+        Route("/api/v1/tte/runs/{run_id}/executive-dossier", show_executive_dossier, methods=["GET"]),
         Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
@@ -1259,6 +1297,7 @@ inner = Starlette(
         Route("/runs", create_run, methods=["POST"]),
         Route("/runs/{run_id}/cohort", show_cohort),
         Route("/runs/{run_id}/report", show_report),
+        Route("/runs/{run_id}/executive-dossier", show_executive_dossier),
         Route("/runs/{run_id}", show_run),
         Route("/runs/{run_id}/artifacts/{name:path}", download_artifact),
         Mount("/", app=mcp_app),

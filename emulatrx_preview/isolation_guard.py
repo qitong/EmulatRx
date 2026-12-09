@@ -510,6 +510,7 @@ def inspect_synthetic_run_dir(
             "run_manifest.json",
             "protocol_document.md",
             "protocol_document.html",
+            "clinician_executive_dossier.html",
             "audit_report.md",
             "estimates.json",
             "cif_curves.csv",

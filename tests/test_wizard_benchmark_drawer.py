@@ -1352,7 +1352,14 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertEqual(finished_u["state"], "completed")
         run_id = finished_u["run_id"]
 
-        # 1. Baseline without override: triggers NEGATIVE_CONTROL_BIAS_DETECTED and greys all 3 consistency badges
+        # 1. Baseline without override: triggers NEGATIVE_CONTROL_BIAS_DETECTED, greys all 3 consistency badges,
+        # AND atomically refreshes PR #43 clinician_executive_dossier.html + Scope-A manifest hash!
+        man_before_resp = self.client.get(f"/api/runs/{run_id}/manifest", headers=self.auth)
+        self.assertEqual(man_before_resp.status_code, 200, man_before_resp.text)
+        man_before = man_before_resp.json()
+        by_name_before = {item["name"]: item for item in man_before["artifacts"]}
+        self.assertIn("clinician_executive_dossier.html", by_name_before)
+
         base_resp = self.client.post(
             BENCHMARK_ENDPOINT,
             headers=self.auth,
@@ -1367,6 +1374,21 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertTrue(base_report["negative_control"]["residual_confounding_alert"])
         self.assertEqual(base_report["negative_control"]["alert_code"], "NEGATIVE_CONTROL_BIAS_DETECTED")
         self.assertFalse(base_report["consistency_conclusion_allowed"])
+
+        man_after_resp = self.client.get(f"/api/runs/{run_id}/manifest", headers=self.auth)
+        self.assertEqual(man_after_resp.status_code, 200, man_after_resp.text)
+        man_after = man_after_resp.json()
+        by_name_after = {item["name"]: item for item in man_after["artifacts"]}
+        self.assertIn("benchmark_result.json", by_name_after)
+        self.assertIn("clinician_executive_dossier.html", by_name_after)
+        self.assertNotEqual(man_before["manifest_sha256"], man_after["manifest_sha256"])
+        self.assertNotEqual(
+            by_name_before["clinician_executive_dossier.html"]["sha256"],
+            by_name_after["clinician_executive_dossier.html"]["sha256"],
+        )
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{run_id}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200, dossier_resp.text[:300])
+        self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", dossier_resp.text)
 
         # 2. Exact Round-2 audit probe: injecting treatment_col='female' (or any role/weight/cohort override)
         # alongside run_id MUST fail closed with HTTP 400 RUN_ROLE_OVERRIDE_PROHIBITED and zero green badges

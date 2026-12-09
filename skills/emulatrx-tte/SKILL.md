@@ -94,9 +94,9 @@ python -m emulatrx_tte estimate \
   --out /tmp/tte-step4-estimate
 ```
 
-**Completion criterion**: Process exits `0`, `run_manifest.json` exists in `--out`, and every file in `output_sha256` matches its on-disk SHA-256 digest. End-to-end pipelines (`run-synthetic`, `run-simulated`, `run-user-cohort`, `run-ccw-synthetic`) automatically emit `protocol_document.md` and offline self-contained `protocol_document.html` into the bundle — **including on `exit 3` diagnostic-gate-blocked runs** (while strictly omitting `estimates.json` / `ccw_estimates.json`).
+**Completion criterion**: Process exits `0`, `run_manifest.json` exists in `--out`, and every file in `output_sha256` matches its on-disk SHA-256 digest. End-to-end pipelines (`run-synthetic`, `run-simulated`, `run-user-cohort`, `run-ccw-synthetic`) automatically emit `protocol_document.md`, offline self-contained `protocol_document.html`, and the one-page merged offline clinician executive dossier `clinician_executive_dossier.html` into the bundle — **including on `exit 3` diagnostic-gate-blocked runs** (where `clinician_executive_dossier.html` displays a top red gate-blocked banner and 100% omits Tier-3 point estimates, while strictly omitting `estimates.json` / `ccw_estimates.json`).
 
-### Option D2: Standalone Deterministic Chinese Study Design Protocol Export (`render-protocol`)
+### Option D2: Standalone Deterministic Chinese Study Design Protocol Export (`render-protocol`) & One-Page Clinician Executive Dossier Export (`export-clinical-summary`)
 
 Render a 5-chapter Chinese《TTE 临床研究设计方案》(`protocol_document.md` + offline `protocol_document.html` + `normalized_protocol.json` + `run_manifest.json`) from either `tte-protocol-v1` or `tte-ccw-v1` without running survival estimation or reading row-level IPD (`ROW_LEVEL_DATA_PROHIBITED` fails closed on any row-level patient arrays):
 
@@ -106,6 +106,13 @@ python -m emulatrx_tte render-protocol \
   [--ingest-manifest /path/to/ingest_manifest.json] \
   [--target-rct /path/to/target_rct.json] \
   --out /tmp/tte-protocol-doc
+
+# Export or re-export a self-contained A4-printable one-page Chinese clinician executive dossier HTML
+# (alias: export-executive-dossier; controlled by EMULATRX_ENABLE_EXECUTIVE_DOSSIER, default 1)
+python -m emulatrx_tte export-clinical-summary \
+  --run-dir /tmp/tte-run-synthetic \
+  [--benchmark-json /tmp/tte-benchmark-demo/benchmark_report.json] \
+  --out /tmp/clinician_executive_dossier.html
 ```
 
 ### Option E: Bilateral Grace-Period Clone–Censor–Weight (`validate-ccw` / `synth-ccw` / `run-ccw-synthetic`)
@@ -188,7 +195,7 @@ Read-only resources (6): `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schem
 - **WorkBuddy multi-tenant `.xlsx`/`.csv`/`.tsv` single-use ticket upload**:
   1. Call `ingest_cohort_session(issue_upload_ticket=True, filename="cohort.xlsx")` with personal `Bearer <USER_TOKEN>` (bound via `EMULATRX_MCP_USER_TOKENS_FILE` to `users/<user_namespace>/` `0700`);
   2. Upload out-of-band within 600s: `curl -X POST "https://<MCP_HOST>/api/sessions/upload-ticket/<ticket_id>" -F "file=@./cohort.xlsx"` (never paste row-level patient records into chat);
-  3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion pull `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact`.
+  3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion (and optional `benchmark_rct_and_negative_control`, which atomically refreshes `clinician_executive_dossier.html` and the Scope-A manifest) pull `clinician_executive_dossier.html` (alias `clinical_summary_report.html`), `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact` and confirm via `acknowledge_tte_handback`.
 
 When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason` (while `protocol_document.md` and `protocol_document.html` remain exportable for protocol audit).
 

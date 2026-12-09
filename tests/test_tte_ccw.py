@@ -310,6 +310,7 @@ class TTEGracePeriodCCWTests(unittest.TestCase):
             "ccw_diagnostics.json",
             "ccw_estimates.json",
             "ccw_preview_report.html",
+            "clinician_executive_dossier.html",
             "cohort.csv",
             "curves/ccw_cif_curves.csv",
             "curves/naive_cif_curves.csv",

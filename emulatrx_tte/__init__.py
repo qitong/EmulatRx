@@ -49,6 +49,18 @@ from .competing_risks import (
 )
 from .diagnostics import diagnose_cohort
 from .evalue import compute_evalue
+from .executive_dossier import (
+    EXECUTIVE_DOSSIER_ALIASES,
+    EXECUTIVE_DOSSIER_ENV_FLAG,
+    EXECUTIVE_DOSSIER_FILENAME,
+    assert_executive_dossier_enabled,
+    assert_no_dossier_row_level_data,
+    attach_executive_dossier_to_bundle_dir,
+    export_clinical_summary_command,
+    is_executive_dossier_enabled,
+    render_executive_dossier,
+    render_executive_dossier_from_run_dir,
+)
 from .llm_assist import (
     assert_llm_payload_privacy_safe,
     get_llm_status,
@@ -168,6 +180,16 @@ __all__ = [
     "assert_no_row_level_data",
     "assert_protocol_doc_enabled",
     "attach_protocol_documents_to_bundle_dir",
+    "EXECUTIVE_DOSSIER_ALIASES",
+    "EXECUTIVE_DOSSIER_ENV_FLAG",
+    "EXECUTIVE_DOSSIER_FILENAME",
+    "assert_executive_dossier_enabled",
+    "assert_no_dossier_row_level_data",
+    "attach_executive_dossier_to_bundle_dir",
+    "export_clinical_summary_command",
+    "is_executive_dossier_enabled",
+    "render_executive_dossier",
+    "render_executive_dossier_from_run_dir",
     "builtin_syn_sample_digests",
     "is_blank_or_synthetic_volume_required",
     "is_protocol_doc_enabled",

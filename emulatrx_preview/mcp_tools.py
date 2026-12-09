@@ -27,6 +27,11 @@ from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES
 from emulatrx_tte.ccw import run_ccw_synthetic_pipeline, validate_ccw_protocol_dict
 from emulatrx_tte.cohort_ingest import detect_missing_clinical_semantics, ingest_user_cohort
 from emulatrx_tte.diagnostics import diagnose_cohort
+from emulatrx_tte.executive_dossier import (
+    EXECUTIVE_DOSSIER_ALIASES,
+    EXECUTIVE_DOSSIER_FILENAME,
+    assert_executive_dossier_enabled,
+)
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
@@ -1551,6 +1556,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "report.html": "ccw_preview_report.html",
             "estimates.json": "ccw_estimates.json",
             "cif_curves.csv": "curves/ccw_cif_curves.csv",
+            "clinical_summary_report.html": EXECUTIVE_DOSSIER_FILENAME,
         }
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
@@ -1562,12 +1568,15 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             or any(p in ("", ".", "..") for p in Path(artifact_name).parts)
         ):
             raise ContractError(err_code, "invalid artifact path")
+        if artifact_name in EXECUTIVE_DOSSIER_ALIASES:
+            assert_executive_dossier_enabled()
         if status.get("state") not in ("completed", "blocked"):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
-        name = artifact_name
+        name = EXECUTIVE_DOSSIER_FILENAME if artifact_name in EXECUTIVE_DOSSIER_ALIASES else artifact_name
         if status.get("kind") == "grace_period_ccw" and name in aliases and not (root / name).is_file():
             name = aliases[name]
         if status.get("kind") != "grace_period_ccw" and name in (
+            EXECUTIVE_DOSSIER_FILENAME,
             "report.html",
             "dualmode_report.html",
             "protocol_document.md",
@@ -1655,6 +1664,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "ROW_LEVEL_DATA_PROHIBITED: protocol document rendering rejects any row-level patient arrays (rows/records/patients/ipd).\n"
             "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: protocol document rendering rejects payloads exceeding nesting depth, node count, or byte scan caps.\n"
             "PROTOCOL_DOC_FEATURE_DISABLED: EMULATRX_ENABLE_PROTOCOL_DOC=0 disables render_tte_protocol_document.\n"
+            "EXECUTIVE_DOSSIER_FEATURE_DISABLED: EMULATRX_ENABLE_EXECUTIVE_DOSSIER=0 disables clinician_executive_dossier.html export.\n"
             "Exit 2: protocol contract violation. Fix the protocol and write to a new output directory.\n"
             "Exit 3 POSITIVITY_VIOLATION / ESS_RATIO_BELOW_MIN / SMD_EXCEEDS_MAX / POST_GRACE_SMD_EXCEEDS_MAX: diagnostic gate blocked. Do not report point estimates.\n"
             "PATH_TRAVERSAL_BLOCKED: HTTP file_path must stay inside EMULATRX_MCP_ALLOWED_INGEST_DIR.\n"
@@ -1684,11 +1694,11 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "3. **第 3 阶段 · 审阅锁定中文《研究设计方案》（必停硬检查点）**：调用 `draft_tte_protocol` + `render_tte_protocol_document`（及 `validate_tte_protocol` / `validate_ccw_protocol`）生成确定性中文五章七要素方案书（`.md` / `.html`），**必须请研究者确认时间零点 t0、地标/宽限期窗口、混杂控制变量与阻断门禁阈值后，才允许进入计算阶段**。\n"
             "4. **第 4 阶段 · 秒级纳排与均衡预检**：调用 `diagnose_tte_feasibility` 检查纳排漏斗、Kish ESS 与加权后 `|SMD|`；若 `gate_status == \"blocked\"`，必须退回第 3 阶段调整方案，严禁强行解读点估计。\n"
             "5. **第 5 阶段 · 正式模拟与三阶去偏梯队**：调用 `run_static_or_landmark_tte` 或合成 `run_grace_period_ccw`，轮询 `get_tte_run_status` 后通过 `get_tte_result_summary` 按「① 未校正粗分析 → ② 常规 1:1 PSM / 简单 IPTW → ③ 完整 TTE + 额外受控偏倚归因」三阶梯队汇报，并附 `RR_CIF` E-value 与四大识别假设边界。\n"
-            "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效）；最后调用 `export_tte_artifact` 将 `protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
+            "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效；对标完成后系统自动原子刷新一页式临床总报告 `clinician_executive_dossier.html` 与范围 A 回传清单）；最后调用 `export_tte_artifact` 将 `clinician_executive_dossier.html`（兼容别名 `clinical_summary_report.html`）、`protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档并执行 `acknowledge_tte_handback`，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
             "## 4. 关键失败关闭（Fail-Closed）与功能回滚开关\n"
-            "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html` 与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`。\n"
-            "- `ROW_LEVEL_DATA_PROHIBITED` / `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`：`render_tte_protocol_document` 全量扫描所有嵌套字段，严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷，超出复杂度上限立即失败关闭。\n"
-            "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
+            "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html`、`clinician_executive_dossier.html`（置顶红灯阻断横幅并隐藏全部第三阶点估计）与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`。\n"
+            "- `ROW_LEVEL_DATA_PROHIBITED` / `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`：`render_tte_protocol_document` 与 `executive_dossier` 全量扫描所有嵌套字段，严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷，超出复杂度上限立即失败关闭。\n"
+            "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_EXECUTIVE_DOSSIER=0` 关闭一页式总报告生成与导出（`EXECUTIVE_DOSSIER_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
         )
 
     register_benchmark_tools(mcp, runner)
