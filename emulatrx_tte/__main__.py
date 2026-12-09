@@ -1,4 +1,4 @@
-"""Command-line entry point for emulatrx_tte (validate-protocol, render-protocol, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
+"""Command-line entry point for emulatrx_tte (validate-protocol, render-protocol, export-clinical-summary, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from .pipeline import (
 )
 from .protocol import validate_protocol_command
 from .protocol_doc import attach_protocol_documents_to_bundle_dir, render_protocol_command
+from .executive_dossier import attach_executive_dossier_to_bundle_dir, export_clinical_summary_command
 from .synthetic import generate_synthetic_cohort
 from .weighting import ALLOWED_WEIGHT_METHODS
 
@@ -127,6 +128,15 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--ingest-manifest", type=Path, default=None)
     rp.add_argument("--target-rct", type=Path, default=None)
     rp.add_argument("--out", type=Path, required=True)
+
+    ecs = subparsers.add_parser(
+        "export-clinical-summary",
+        aliases=["export-executive-dossier"],
+        help="Deterministically export a one-page self-contained offline Chinese clinician executive dossier HTML from a run directory",
+    )
+    ecs.add_argument("--run-dir", type=Path, required=True)
+    ecs.add_argument("--benchmark-json", type=Path, default=None)
+    ecs.add_argument("--out", type=Path, required=True)
 
     sy = subparsers.add_parser(
         "synth",
@@ -345,6 +355,32 @@ def main(argv: list[str] | None = None) -> int:
                 target_rct_path=args.target_rct,
             )
             exit_code = 0
+        elif args.command in ("export-clinical-summary", "export-executive-dossier"):
+            if synth_only:
+                for rel_ing in ("ingest_manifest.json", "bundle/ingest_manifest.json"):
+                    ing_cand = args.run_dir / rel_ing
+                    if ing_cand.is_file() and not ing_cand.is_symlink():
+                        _assert_cli_ingest_manifest_syn(ing_cand)
+                for rel_csv in (
+                    "cohort.csv",
+                    "cohort/cohort.csv",
+                    "screen/eligible_cohort.csv",
+                    "standardized_cohort.csv",
+                    "bundle/standardized_cohort.csv",
+                    "bundle/cohort.csv",
+                    "weighted_cohort.csv",
+                    "diagnostics/weighted_cohort.csv",
+                    "bundle/weighted_cohort.csv",
+                ):
+                    csv_cand = args.run_dir / rel_csv
+                    if csv_cand.is_file() and not csv_cand.is_symlink():
+                        _assert_cli_cohort_syn_ids(csv_cand)
+            result = export_clinical_summary_command(
+                args.run_dir,
+                args.out,
+                benchmark_json_path=args.benchmark_json,
+            )
+            exit_code = 0
         elif args.command == "synth":
             result = generate_synthetic_cohort(
                 args.protocol,
@@ -517,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if exit_code in (0, 3):
                 attach_protocol_documents_to_bundle_dir(args.out)
+                attach_executive_dossier_to_bundle_dir(args.out)
         else:
             result, exit_code = run_synthetic_pipeline(
                 args.protocol,

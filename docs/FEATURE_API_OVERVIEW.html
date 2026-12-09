@@ -248,9 +248,9 @@
         </tr>
         <tr>
           <td><strong>CLI 与 Python SDK</strong></td>
-          <td><code>python -m emulatrx_tte validate-protocol | render-protocol | synth | diagnose | estimate | run-synthetic | run-simulated | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic | benchmark-rct | mcp-serve</code><br><code>from emulatrx_tte import render_protocol_documents, audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
-          <td>七要素协议 JSON / <code>tte-ccw-v1</code> 宽限期协议 JSON / 脱敏队列路径与映射 JSON / 显式 <code>--seed</code> / 新目录 <code>--out</code></td>
-          <td>原子目录发布规范化协议、<code>protocol_document.md</code>、<code>protocol_document.html</code>、诊断表、<code>estimates.json</code> / <code>ccw_estimates.json</code>、<code>audit_report.md</code>、<code>ccw_preview_report.html</code> 与全文件 SHA-256 <code>run_manifest.json</code></td>
+          <td><code>python -m emulatrx_tte validate-protocol | render-protocol | export-clinical-summary | export-executive-dossier | synth | diagnose | estimate | run-synthetic | run-simulated | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic | benchmark-rct | mcp-serve</code><br><code>from emulatrx_tte import render_protocol_documents, render_executive_dossier, audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
+          <td>七要素协议 JSON / <code>tte-ccw-v1</code> 宽限期协议 JSON / 脱敏队列路径与映射 JSON / <code>--run-dir</code> / 显式 <code>--seed</code> / 新目录或文件 <code>--out</code></td>
+          <td>原子目录发布规范化协议、<code>protocol_document.md</code>、<code>protocol_document.html</code>、一页式临床总报告 <code>clinician_executive_dossier.html</code>、诊断表、<code>estimates.json</code> / <code>ccw_estimates.json</code>、<code>audit_report.md</code>、<code>ccw_preview_report.html</code> 与全文件 SHA-256 <code>run_manifest.json</code></td>
         </tr>
       </tbody>
     </table>
@@ -421,6 +421,15 @@
     <tr><td><code>EMULATRX_DISABLE_STARTUP_PURGE</code>（默认 <code>"1"</code>）</td><td><code>TTERunner.__init__</code> 与 <code>cleanup(startup=True)</code> 仅将 <code>queued</code>/<code>running</code> 标记为 <code>interrupted</code>。</td><td>启动/重启/回滚阶段执行 <strong>0 次 <code>shutil.rmtree</code>、0 次 <code>unlink</code></strong>，绝不误删历史会话或运行目录。</td></tr>
     <tr><td>旧卷与环境隔离守卫</td><td>创建任何目录前只读拒绝 <code>/opt/emulatrx-preview</code> 重叠/软链、<code>users/*</code> 多租户残留、<code>EMULATRX_MCP_USER_TOKENS_FILE</code>、<code>EMULATRX_MCP_ALLOWED_INGEST_DIR</code>、<code>EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER=1</code> 及 <code>tte.medinc.cn</code> / <code>:8600</code> / <code>:8602</code>。</td><td>启动即抛 <code>RuntimeError("SYNTHETIC_ISOLATION_VIOLATION: ...")</code> 或 <code>SYNTHETIC_VOLUME_CONTAMINATION</code>，零写盘零删盘。</td></tr>
     <tr><td><code>compose.synthetic-isolated.yaml</code> &amp; <code>scripts/preflight_synthetic_isolated_preview.py</code></td><td>独立 <code>emulatrx-synth-8614</code> 编排模板与标准库只读预检（<code>--mode preflight</code>）、零漂移后验（<code>--mode postcheck</code>）及一键回滚输出（<code>--mode print-rollback</code>）。</td><td>端口冲突、路径重叠或旧卷 <code>lstat</code> 漂移一律返回退出码 <code>2</code>。详见 <code>docs/EmulatRx-Synthetic-Isolated-Preview-Hardlock-PRD-2026-12-04.md</code>；回归：<code>tests/test_synthetic_instance_hardlock.py</code>。</td></tr>
+  </tbody></table>
+</section>
+<section id="emulatrx-m1a-executive-dossier" aria-labelledby="m1a-title">
+  <h2 id="m1a-title">EmulatRx-M1a · 外部医生一页式合并离线临床总报告（Issue #29）</h2>
+  <p>面向临床组会单屏投屏、A4 纸质打印传阅与方法学归档复核，交付自包含零外链中文总报告 <code>clinician_executive_dossier.html</code>（兼容别名 <code>clinical_summary_report.html</code>）。详见 <code>docs/EmulatRx-M1a-Executive-Dossier-PRD-2026-12-09.md</code>。</p>
+  <table><thead><tr><th>模块 / 接口 / 开关</th><th>输入与行为</th><th>返回 / 安全边界</th></tr></thead><tbody>
+    <tr><td><code>emulatrx_tte/executive_dossier.py</code> &amp; CLI <code>export-clinical-summary</code>（别名 <code>export-executive-dossier</code>）</td><td>支持静态/地标（<code>user_cohort</code> / <code>simulated_cohort</code> / <code>synthetic_only</code>）与合成宽限期 CCW（<code>tte-ccw-v1</code>），固定四章呈现 7 要素方案 + 纳排漏斗 + 内联 Love Plot SVG、三阶去偏对比梯队 + 加权 CIF 曲线 SVG、目标 RCT 公开对标收据 + 阴性对照卡、可复现收据与 SHA-256 清单。</td><td><code>--out</code> 已存在报 <code>OUTPUT_EXISTS</code>（退出码 <code>2</code>）；上游门禁阻断（<code>exit 3</code>）置顶红灯横幅且 100% 隐藏第三阶点估计；阴性对照残余混杂告警置顶红灯警示条并撤销“对标一致”正向徽章；逐行数据键抛 <code>ROW_LEVEL_DATA_PROHIBITED</code>；HTML 与 SVG 全量转义。</td></tr>
+    <tr><td>对标后原子刷新、Web 下载与 MCP 范围 A 清单联动</td><td>运行落盘自动生成并登记入 <code>run_manifest.json</code> / <code>preview_manifest.json</code> 与范围 A 白名单；后续对同命名空间 <code>run_id</code> 执行公开对标后，自动落盘 <code>benchmark_result.json</code> 并原子刷新 <code>clinician_executive_dossier.html</code> 与清单摘要。</td><td>支持 <code>export_tte_artifact</code>（<code>text</code> / <code>base64_chunk</code>）拉取并重新执行 <code>acknowledge_tte_handback</code>；Web 产物下载与 <code>/api/v1/tte/runs/{run_id}/executive-dossier</code> 严格遵守 <code>X-EmulatRx-User</code> <code>404 RUN_NOT_FOUND</code> 隔离与纯合成硬锁核验。</td></tr>
+    <tr><td><code>EMULATRX_ENABLE_EXECUTIVE_DOSSIER</code></td><td>默认开启 <code>"1"</code>；设为 <code>0/false/off/no</code> 时运行包跳过写出总报告。</td><td>按需接口返回 <code>HTTP 503</code> / <code>ContractError("EXECUTIVE_DOSSIER_FEATURE_DISABLED")</code>。回归：<code>tests/test_executive_dossier.py</code>。</td></tr>
   </tbody></table>
 </section>
 </main>

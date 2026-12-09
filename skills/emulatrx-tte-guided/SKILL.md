@@ -139,9 +139,10 @@ description: Guide clinical researchers and medical trainees step by step throug
     2. **`numerical_proximity_proves_causality = false`**：观察性模拟点估计与公开 RCT 数值接近**绝不证明无残余未测混杂或因果有效性**；若阴性对照检出残余偏倚（`NEGATIVE_CONTROL_BIAS_DETECTED`）或效应尺度不一致（`BENCHMARK_SCALE_MISMATCH`），按失败关闭如实警示。
 - **必做收尾步骤 6B · 本地工作目录一体式全量归档与 SHA-256 核验**：
   - 契合临床研究者「20–30 分钟单次交互分析后全量回存本地归档、云端短留存即焚」的规范，通过 `export_tte_artifact`（或 Web `/runs/{run_id}/artifacts/<name>`）将本次运行的核心交付包完整拉回使用者本地工作目录（如 `./tte_deliverables_<run_id[:8]>/`）：
-    1. `protocol_document.md` 与 `protocol_document.html`（最终执行版中文《TTE 临床研究设计方案》，门禁通过与阻断运行均提供）；
-    2. `report.html`（或双轨模式下的 `dualmode_report.html`：离线自包含可视化总览报告，门禁通过时均统一开放 `report.html` 导出，无外链资源，含 CIF 阶梯图、Love Plot 与重叠分布）；
-    3. `audit_report.md`（三阶去偏对比与方法学边界文字审计报告，门禁通过时产出）；
-    4. `estimates.json`（静态/地标，或宽限期 CCW 下的 `ccw_estimates.json`）与 `cif_curves.csv`（累积发生率曲线数据表，仅门禁通过时产出；门禁阻断时严格不生成点估计文件）；
-    5. `run_manifest.json`（统一根级密码学哈希清单：门禁通过与阻断运行均产出，`output_sha256` 完整覆盖 `protocol_document.md`、`protocol_document.html` 及本次实际落盘的 `report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 等产物，逐字节核对本地 SHA-256 与清单 `output_sha256` 100% 一致后向使用者输出归档摘要）。
+    1. `clinician_executive_dossier.html`（兼容别名 `clinical_summary_report.html`：一页式合并离线中文临床总报告，A4 打印排版、零外链资源，整合「7 要素设计方案 + 纳排漏斗与均衡 Love Plot + 三阶去偏对比与加权 CIF 曲线 + 目标 RCT 公开结果对标与阴性对照体检卡 + SHA-256 审计收据」；门禁通过与阻断运行均提供，且在执行步骤 6A 公开对标后自动原子刷新并更新范围 A 回传清单）；
+    2. `protocol_document.md` 与 `protocol_document.html`（最终执行版中文《TTE 临床研究设计方案》，门禁通过与阻断运行均提供）；
+    3. `report.html`（或双轨模式下的 `dualmode_report.html`：离线自包含可视化总览报告，门禁通过时均统一开放 `report.html` 导出，无外链资源，含 CIF 阶梯图、Love Plot 与重叠分布）；
+    4. `audit_report.md`（三阶去偏对比与方法学边界文字审计报告，门禁通过时产出）；
+    5. `estimates.json`（静态/地标，或宽限期 CCW 下的 `ccw_estimates.json`）与 `cif_curves.csv`（累积发生率曲线数据表，仅门禁通过时产出；门禁阻断时严格不生成点估计文件）；
+    6. `run_manifest.json`（统一根级密码学哈希清单：门禁通过与阻断运行均产出，`output_sha256` 完整覆盖 `clinician_executive_dossier.html`、`protocol_document.md`、`protocol_document.html` 及本次实际落盘的 `report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 等产物，逐字节核对本地 SHA-256 与清单 `output_sha256` / `get_tte_artifact_manifest` 100% 一致后调用 `acknowledge_tte_handback` 并向使用者输出归档摘要）。
   - 确认本地文件落盘且 SHA-256 核验无误后，提醒使用者（或按使用者确认指令）调用 `delete_cohort_session(session_id=...)` 一键物理擦除云端隔离会话及全部派生运行目录。

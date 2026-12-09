@@ -475,6 +475,7 @@ class TTECompetingRisksBenchmarkTests(unittest.TestCase):
                 "normalized_protocol.json",
                 "protocol_document.md",
                 "protocol_document.html",
+                "clinician_executive_dossier.html",
                 "attrition_table.csv",
                 "balance_diagnostics.csv",
                 "diagnostics_summary.json",

@@ -44,6 +44,7 @@ from .competing_risks import (
     parse_horizons_arg,
 )
 from .diagnostics import diagnose_cohort
+from .executive_dossier import attach_executive_dossier_to_bundle_dir
 from .protocol import load_and_validate_protocol, validate_protocol_command, validate_protocol_dict
 from .protocol_doc import write_protocol_documents_to_dir
 from .synthetic import generate_synthetic_cohort
@@ -205,6 +206,7 @@ def run_synthetic_pipeline(
                     "run_at_utc": utc_now_iso(),
                 }
                 (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+                attach_executive_dossier_to_bundle_dir(stage)
 
             atomic_publish(out_dir, _populate_blocked)
             return (
@@ -285,6 +287,7 @@ def run_synthetic_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_executive_dossier_to_bundle_dir(stage)
 
         atomic_publish(out_dir, _populate_passed)
 
@@ -565,6 +568,11 @@ def run_simulated_cohort_pipeline(
                     "run_at_utc": utc_now_iso(),
                 }
                 (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+                attach_executive_dossier_to_bundle_dir(
+                    stage,
+                    confirm_arm_mismatch=confirm_arm_mismatch,
+                    confirm_protocol_mismatch=confirm_protocol_mismatch,
+                )
 
             atomic_publish(out_dir, _pop_blk)
             return (
@@ -690,6 +698,11 @@ def run_simulated_cohort_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_executive_dossier_to_bundle_dir(
+                stage,
+                confirm_arm_mismatch=confirm_arm_mismatch,
+                confirm_protocol_mismatch=confirm_protocol_mismatch,
+            )
 
         atomic_publish(out_dir, _pop_ok)
 
@@ -801,6 +814,11 @@ def run_user_cohort_pipeline(
                     "run_at_utc": utc_now_iso(),
                 }
                 (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+                attach_executive_dossier_to_bundle_dir(
+                    stage,
+                    confirm_arm_mismatch=confirm_arm_mismatch,
+                    confirm_protocol_mismatch=confirm_protocol_mismatch,
+                )
 
             atomic_publish(out_dir, _pop_user_blk)
             return (
@@ -873,6 +891,11 @@ def run_user_cohort_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_executive_dossier_to_bundle_dir(
+                stage,
+                confirm_arm_mismatch=confirm_arm_mismatch,
+                confirm_protocol_mismatch=confirm_protocol_mismatch,
+            )
 
         atomic_publish(out_dir, _pop_user_ok)
 
