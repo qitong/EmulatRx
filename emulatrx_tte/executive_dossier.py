@@ -1781,6 +1781,7 @@ def render_executive_dossier_from_run_dir(
     benchmark_result: dict[str, Any] | None = None,
     confirm_arm_mismatch: bool | None = None,
     confirm_protocol_mismatch: bool | None = None,
+    status_override: dict[str, Any] | None = None,
     require_protocol: bool = True,
 ) -> dict[str, Any] | None:
     """Inspect a completed or gate-blocked run directory (CLI flat bundle or TTERunner layout) and render the dossier."""
@@ -1808,6 +1809,8 @@ def render_executive_dossier_from_run_dir(
     status_obj: dict[str, Any] = {}
     if status_file is not None:
         _, status_obj = read_strict_json(status_file, max_bytes=256 * 1024, io_error_code="STATUS_IO_ERROR")
+    if isinstance(status_override, dict):
+        status_obj = {**status_obj, **status_override}
 
     eff_confirm_arm = (
         bool(confirm_arm_mismatch)
@@ -1953,6 +1956,7 @@ def attach_executive_dossier_to_bundle_dir(
     benchmark_result: dict[str, Any] | None = None,
     confirm_arm_mismatch: bool | None = None,
     confirm_protocol_mismatch: bool | None = None,
+    status_override: dict[str, Any] | None = None,
     compact_manifests: bool = False,
 ) -> dict[str, Any] | None:
     """Render/refresh ``clinician_executive_dossier.html`` in ``bundle_dir`` and atomically update manifest SHA-256 maps."""
@@ -1966,6 +1970,7 @@ def attach_executive_dossier_to_bundle_dir(
         benchmark_result=benchmark_result,
         confirm_arm_mismatch=confirm_arm_mismatch,
         confirm_protocol_mismatch=confirm_protocol_mismatch,
+        status_override=status_override,
         require_protocol=False,
     )
     if rendered is None:

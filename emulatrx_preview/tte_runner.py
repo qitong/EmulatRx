@@ -1802,8 +1802,7 @@ class TTERunner:
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
             if status["gate_status"] == "passed":
                 self._publish_synthetic_report(path, status)
-            self._write_status(path, status)
-            attach_executive_dossier_to_bundle_dir(path)
+            attach_executive_dossier_to_bundle_dir(path, status_override=status)
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -1902,11 +1901,11 @@ class TTERunner:
             self._publish_dualmode_report(path, status)
             if (path / "dualmode_report.html").is_file():
                 shutil.copyfile(path / "dualmode_report.html", path / "report.html")
-            self._write_status(path, status)
             attach_executive_dossier_to_bundle_dir(
                 path,
                 confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
                 confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
+                status_override=status,
             )
 
             files = sorted(
@@ -2012,11 +2011,11 @@ class TTERunner:
             self._publish_dualmode_report(path, status)
             if (path / "dualmode_report.html").is_file():
                 shutil.copyfile(path / "dualmode_report.html", path / "report.html")
-            self._write_status(path, status)
             attach_executive_dossier_to_bundle_dir(
                 path,
                 confirm_arm_mismatch=bool(status.get("confirm_arm_mismatch") is True),
                 confirm_protocol_mismatch=bool(status.get("confirm_protocol_mismatch") is True),
+                status_override=status,
             )
 
             files = sorted(
