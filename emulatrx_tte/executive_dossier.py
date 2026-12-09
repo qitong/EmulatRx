@@ -45,7 +45,6 @@ from .benchmarking import INTERPRETIVE_GUARDRAIL
 from .protocol_doc import (
     PROHIBITED_ROW_LEVEL_KEYS,
     _build_structured_sections,
-    _esc,
     _extract_safe_ingest_meta,
     _fmt_num,
     _merge_target_rct,
@@ -64,24 +63,46 @@ EXECUTIVE_DOSSIER_ALIASES = frozenset(
 )
 _DISABLED_ENV_VALUES = frozenset({"0", "false", "off", "no"})
 
-_EXTRA_PROHIBITED_ROW_KEYS = PROHIBITED_ROW_LEVEL_KEYS | frozenset(
-    {
-        "subject_rows",
-        "subjects",
-        "person_period_rows",
-    }
-)
 _ROW_SUBJECT_ID_KEYS = frozenset(
     {
         "subject_id",
+        "subject_ids",
         "__subject_id",
         "patient_id",
+        "patient_ids",
         "deid_patient_id",
         "synthetic_case_id",
         "case_no",
         "hospital_id",
     }
 )
+_EXTRA_PROHIBITED_ROW_KEYS = (
+    PROHIBITED_ROW_LEVEL_KEYS
+    | _ROW_SUBJECT_ID_KEYS
+    | frozenset(
+        {
+            "subject_rows",
+            "subjects",
+            "person_period_rows",
+        }
+    )
+)
+_ALLOWED_BASELINE_COMPARABILITY_ROW_KEYS = frozenset(
+    {
+        "covariate",
+        "kind",
+        "rwd_mean",
+        "rwd_sd",
+        "rct_mean",
+        "rct_sd",
+        "rwd_proportion",
+        "rct_proportion",
+        "smd_approx",
+        "transportability_shift_flag",
+    }
+)
+_SCALAR_DISPLAY_TYPES = (str, int, float, bool)
+_SAFE_SVG_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 MAX_DOSSIER_SCAN_DEPTH = 36
 MAX_DOSSIER_SCAN_NODES = 25_000
@@ -141,16 +162,86 @@ def assert_executive_dossier_enabled() -> None:
         )
 
 
-def _is_valid_aggregate_baseline_comparability_rows(val: Any) -> bool:
-    """Allow ``baseline_comparability.rows`` ONLY when it is a list of covariate summary dicts with zero subject IDs."""
+def _require_scalar_text(value: Any, field_name: str, *, default: str = "") -> str:
+    """Require a scalar display value (str | int | float | bool | None); fail closed on any container/object."""
+    if value is None:
+        return default
+    if not isinstance(value, _SCALAR_DISPLAY_TYPES):
+        raise ContractError(
+            "INVALID_DOSSIER_FIELD_TYPE",
+            f"INVALID_DOSSIER_FIELD_TYPE: display field '{field_name}' must be a scalar (str, int, float, bool, or None), got {type(value).__name__}.",
+        )
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    return str(value)
+
+
+def _pick_scalar_text(*pairs: tuple[Any, str], fallback: str = "—") -> str:
+    """Validate every candidate display field is scalar (rejecting any container), then return first non-empty text or fallback."""
+    chosen = ""
+    for val, fname in pairs:
+        txt = _require_scalar_text(val, fname, default="").strip()
+        if not chosen and txt:
+            chosen = txt
+    return chosen if chosen else fallback
+
+
+def _esc(val: Any, field_name: str = "display_value") -> str:
+    """HTML-escape strictly scalar display text; never serialize dict/list/tuple/set containers into HTML."""
+    txt = _require_scalar_text(val, field_name, default="")
+    return html.escape(txt, quote=True)
+
+
+def _safe_svg_color(color_value: Any, fallback: str = "#0f766e") -> str:
+    """Accept ONLY strict #RGB or #RRGGBB hex literals for inline SVG paint attributes; fail closed on url(...) or non-hex strings."""
+    if not isinstance(fallback, str) or not _SAFE_SVG_HEX_COLOR_RE.fullmatch(fallback):
+        fallback = "#0f766e"
+    if color_value is None or color_value == "":
+        return fallback.lower()
+    if not isinstance(color_value, str) or isinstance(color_value, bool):
+        raise ContractError(
+            "INVALID_SVG_COLOR",
+            f"INVALID_SVG_COLOR: inline SVG paint color must be a #RGB or #RRGGBB hex string, got {type(color_value).__name__}.",
+        )
+    cleaned = color_value.strip()
+    if not cleaned:
+        return fallback.lower()
+    if not _SAFE_SVG_HEX_COLOR_RE.fullmatch(cleaned):
+        raise ContractError(
+            "INVALID_SVG_COLOR",
+            "INVALID_SVG_COLOR: external SVG paint servers (url(...)) and non-hex color strings are strictly prohibited in offline clinician executive dossiers.",
+        )
+    return cleaned.lower()
+
+
+def _is_valid_aggregate_baseline_comparability_rows(val: Any, *, cur_ctx: str) -> bool:
+    """Allow ``baseline_comparability.rows`` ONLY under benchmark_result as scalar covariate summary dicts with zero subject IDs."""
+    allowed_ctxs = (
+        "baseline_comparability",
+        "payload.baseline_comparability",
+        "benchmark_result.baseline_comparability",
+        "payload.benchmark_result.baseline_comparability",
+        "render_executive_dossier.benchmark_result.baseline_comparability",
+    )
+    if cur_ctx not in allowed_ctxs:
+        return False
     if not isinstance(val, list) or len(val) > 256:
         return False
     for item in val:
         if not isinstance(item, dict) or "covariate" not in item:
             return False
-        lowered = {str(k).strip().lower() for k in item}
-        if lowered & _ROW_SUBJECT_ID_KEYS or lowered & _EXTRA_PROHIBITED_ROW_KEYS:
+        if not isinstance(item.get("covariate"), str):
             return False
+        for k, v in item.items():
+            if not isinstance(k, str):
+                return False
+            kl = k.strip().lower()
+            if kl in _ROW_SUBJECT_ID_KEYS or kl in _EXTRA_PROHIBITED_ROW_KEYS:
+                return False
+            if k not in _ALLOWED_BASELINE_COMPARABILITY_ROW_KEYS:
+                return False
+            if v is not None and not isinstance(v, _SCALAR_DISPLAY_TYPES):
+                return False
     return True
 
 
@@ -207,7 +298,7 @@ def assert_no_dossier_row_level_data(obj: Any, *, context: str = "payload") -> N
                     if (
                         key_l == "rows"
                         and parent_key == "baseline_comparability"
-                        and _is_valid_aggregate_baseline_comparability_rows(val)
+                        and _is_valid_aggregate_baseline_comparability_rows(val, cur_ctx=cur_ctx)
                     ):
                         continue
                     raise ContractError(
@@ -233,6 +324,11 @@ def assert_no_dossier_row_level_data(obj: Any, *, context: str = "payload") -> N
 def _finite_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool) or val == "":
         return None
+    if isinstance(val, (dict, list, tuple, set, frozenset)):
+        raise ContractError(
+            "INVALID_DOSSIER_FIELD_TYPE",
+            f"INVALID_DOSSIER_FIELD_TYPE: numeric display slot received non-scalar container {type(val).__name__}.",
+        )
     try:
         num = float(val)
     except (TypeError, ValueError):
@@ -280,17 +376,30 @@ def _detect_gate_passed(
     estimates: dict | None,
 ) -> tuple[bool, str, list[dict[str, str]]]:
     diag = diagnostics if isinstance(diagnostics, dict) else {}
-    raw_failures = diag.get("gate_failures") if isinstance(diag.get("gate_failures"), list) else []
+    raw_failures = diag.get("gate_failures")
+    if raw_failures is not None and not isinstance(raw_failures, list):
+        raise ContractError(
+            "INVALID_DOSSIER_FIELD_TYPE",
+            "INVALID_DOSSIER_FIELD_TYPE: diagnostics.gate_failures must be a list of failure dicts.",
+        )
     failures: list[dict[str, str]] = []
-    for item in raw_failures:
-        if isinstance(item, dict):
-            failures.append(
-                {
-                    "code": str(item.get("code") or "DIAGNOSTIC_GATE_BLOCKED"),
-                    "detail": str(item.get("detail") or "统计可行性或协变量均衡门禁未达标"),
-                }
+    for item in raw_failures or []:
+        if not isinstance(item, dict):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                "INVALID_DOSSIER_FIELD_TYPE: diagnostics.gate_failures[] must be a dict.",
             )
-    explicit_status = str(gate_status or diag.get("gate_status") or "").strip().lower()
+        failures.append(
+            {
+                "code": _pick_scalar_text((item.get("code"), "diagnostics.gate_failures[].code"), fallback="DIAGNOSTIC_GATE_BLOCKED"),
+                "detail": _pick_scalar_text((item.get("detail"), "diagnostics.gate_failures[].detail"), fallback="统计可行性或协变量均衡门禁未达标"),
+            }
+        )
+    explicit_status = _pick_scalar_text(
+        (gate_status, "gate_status"),
+        (diag.get("gate_status"), "diagnostics.gate_status"),
+        fallback="",
+    ).lower()
     if explicit_status in ("blocked", "gate_blocked", "failed") or failures:
         if not failures:
             failures.append(
@@ -317,17 +426,23 @@ def _detect_gate_passed(
 def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     if not isinstance(benchmark_result, dict):
         return False, ""
-    nco = benchmark_result.get("negative_control") if isinstance(benchmark_result.get("negative_control"), dict) else {}
+    nco_raw = benchmark_result.get("negative_control")
+    if nco_raw is not None and not isinstance(nco_raw, dict):
+        raise ContractError(
+            "INVALID_DOSSIER_FIELD_TYPE",
+            "INVALID_DOSSIER_FIELD_TYPE: benchmark_result.negative_control must be a dict or null.",
+        )
+    nco = nco_raw or {}
     codes = " ".join(
-        str(x or "")
-        for x in (
-            benchmark_result.get("gate_code"),
-            benchmark_result.get("error_code"),
-            benchmark_result.get("status"),
-            benchmark_result.get("overall_validity_flag"),
-            nco.get("gate_code"),
-            nco.get("alert_code"),
-            nco.get("status"),
+        _require_scalar_text(val, fname, default="")
+        for val, fname in (
+            (benchmark_result.get("gate_code"), "benchmark_result.gate_code"),
+            (benchmark_result.get("error_code"), "benchmark_result.error_code"),
+            (benchmark_result.get("status"), "benchmark_result.status"),
+            (benchmark_result.get("overall_validity_flag"), "benchmark_result.overall_validity_flag"),
+            (nco.get("gate_code"), "benchmark_result.negative_control.gate_code"),
+            (nco.get("alert_code"), "benchmark_result.negative_control.alert_code"),
+            (nco.get("status"), "benchmark_result.negative_control.status"),
         )
     )
     is_alert = bool(
@@ -338,11 +453,11 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     )
     if not is_alert:
         return False, ""
-    msg = str(
-        nco.get("message_zh")
-        or benchmark_result.get("message_zh")
-        or "预设阴性对照结局在倾向加权后仍检出具有统计学意义的非零偏移（NEGATIVE_CONTROL_BIAS_DETECTED），提示存在显著未测残余混杂风险，主要因果效应估计与目标 RCT 公开结果正向汇总结论均不可采信。"
-    ).strip()
+    msg = _pick_scalar_text(
+        (nco.get("message_zh"), "benchmark_result.negative_control.message_zh"),
+        (benchmark_result.get("message_zh"), "benchmark_result.message_zh"),
+        fallback="预设阴性对照结局在倾向加权后仍检出具有统计学意义的非零偏移（NEGATIVE_CONTROL_BIAS_DETECTED），提示存在显著未测残余混杂风险，主要因果效应估计与目标 RCT 公开结果正向汇总结论均不可采信。",
+    )
     return True, msg
 
 
@@ -357,17 +472,25 @@ def _render_love_plot_svg(
             '<div class="empty-chart">未采集到协变量标准化均数差（|SMD|）明细行（风险集为空或未声明协变量）。</div>'
         )
 
-    parsed: list[tuple[str, float | None, float | None]] = []
+    all_parsed: list[tuple[str, float | None, float | None]] = []
     max_val = max(0.25, smd_threshold * 1.6)
-    for row in balance_rows[:40]:
-        cov = str(row.get("covariate") or "—")
+    for row in balance_rows:
+        if not isinstance(row, dict):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: balance_rows[] must be a dict, got {type(row).__name__}.",
+            )
+        cov = _pick_scalar_text((row.get("covariate"), "balance_rows[].covariate"), fallback="—")
         u_val = _finite_float(row.get("abs_smd_unweighted"))
         w_val = _finite_float(row.get("abs_smd_weighted"))
-        if u_val is not None:
-            max_val = max(max_val, abs(u_val))
-        if w_val is not None:
-            max_val = max(max_val, abs(w_val))
-        parsed.append((cov, abs(u_val) if u_val is not None else None, abs(w_val) if w_val is not None else None))
+        all_parsed.append((cov, abs(u_val) if u_val is not None else None, abs(w_val) if w_val is not None else None))
+
+    parsed = all_parsed[:40]
+    for _cov, u_abs, w_abs in parsed:
+        if u_abs is not None:
+            max_val = max(max_val, u_abs)
+        if w_abs is not None:
+            max_val = max(max_val, w_abs)
 
     axis_max = min(max(round(max_val * 1.12, 2), 0.25), 3.0)
     width = 560
@@ -427,8 +550,8 @@ def _render_love_plot_svg(
                 f'<circle cx="{x_pos(u_val)}" cy="{cy}" r="4.2" fill="#f59e0b" stroke="#b45309" stroke-width="0.8"><title>{_esc(cov)} 加权前 |SMD|={u_val:.4f}</title></circle>'
             )
         if w_val is not None:
-            w_fill = "#dc2626" if w_val > smd_threshold + 1e-9 else "#0f766e"
-            w_stroke = "#991b1b" if w_val > smd_threshold + 1e-9 else "#115e59"
+            w_fill = _safe_svg_color("#dc2626" if w_val > smd_threshold + 1e-9 else "#0f766e")
+            w_stroke = _safe_svg_color("#991b1b" if w_val > smd_threshold + 1e-9 else "#115e59")
             elems.append(
                 f'<circle cx="{x_pos(w_val)}" cy="{cy}" r="4.5" fill="{w_fill}" stroke="{w_stroke}" stroke-width="0.9"><title>{_esc(cov)} 加权后 |SMD|={w_val:.4f}</title></circle>'
             )
@@ -467,19 +590,39 @@ def _render_cif_curves_svg(
     prepared: list[tuple[str, str, list[tuple[float, float]]]] = []
     palette = ("#0f766e", "#b45309", "#1d4ed8", "#7e22ce")
 
-    for idx, series in enumerate(curve_series[:4]):
-        label = str(series.get("label") or series.get("arm_id") or f"Arm {idx}")
-        pts_raw = series.get("points") or []
+    for idx, series in enumerate(curve_series):
+        if not isinstance(series, dict):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: curve_series[] must be a dict, got {type(series).__name__}.",
+            )
+        label = _pick_scalar_text(
+            (series.get("label"), "curve_series[].label"),
+            (series.get("arm_id"), "curve_series[].arm_id"),
+            fallback=f"Arm {idx}",
+        )
+        color = _safe_svg_color(series.get("color"), fallback=palette[idx % len(palette)])
+        pts_raw = series.get("points")
+        if pts_raw is not None and not isinstance(pts_raw, (list, tuple)):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: curve_series[].points must be a list, got {type(pts_raw).__name__}.",
+            )
         pts: list[tuple[float, float]] = []
-        for pt in pts_raw:
+        for pt in pts_raw or []:
+            if not isinstance(pt, dict):
+                raise ContractError(
+                    "INVALID_DOSSIER_FIELD_TYPE",
+                    f"INVALID_DOSSIER_FIELD_TYPE: curve_series[].points[] must be a dict, got {type(pt).__name__}.",
+                )
             t_v = _finite_float(pt.get("t"))
             y_v = _finite_float(pt.get("cif1"))
             if t_v is not None and y_v is not None:
                 pts.append((t_v, max(0.0, min(1.0, y_v))))
-                all_t.append(t_v)
-                max_y = max(max_y, y_v)
-        if pts:
-            color = str(series.get("color") or palette[idx % len(palette)])
+                if idx < 4:
+                    all_t.append(t_v)
+                    max_y = max(max_y, y_v)
+        if pts and idx < 4:
             prepared.append((label, color, pts))
 
     if not prepared:
@@ -613,10 +756,31 @@ def _render_attrition_html(
 
     trs: list[str] = []
     for row in attrition_rows:
-        step_id = str(row.get("step_id") or row.get("stage") or "step")
-        desc = str(row.get("description") or row.get("reason") or step_id)
-        rem = row.get("remaining_n", row.get("retained_n", "—"))
-        excl = row.get("excluded_n", row.get("dropped_n", "0"))
+        if not isinstance(row, dict):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: attrition_rows[] must be a dict, got {type(row).__name__}.",
+            )
+        step_id = _pick_scalar_text(
+            (row.get("step_id"), "attrition_rows[].step_id"),
+            (row.get("stage"), "attrition_rows[].stage"),
+            fallback="step",
+        )
+        desc = _pick_scalar_text(
+            (row.get("description"), "attrition_rows[].description"),
+            (row.get("reason"), "attrition_rows[].reason"),
+            fallback=step_id,
+        )
+        rem = _pick_scalar_text(
+            (row.get("remaining_n"), "attrition_rows[].remaining_n"),
+            (row.get("retained_n"), "attrition_rows[].retained_n"),
+            fallback="—",
+        )
+        excl = _pick_scalar_text(
+            (row.get("excluded_n"), "attrition_rows[].excluded_n"),
+            (row.get("dropped_n"), "attrition_rows[].dropped_n"),
+            fallback="0",
+        )
         trs.append(
             f"<tr><td><code>{_esc(step_id)}</code><br><span class=\"small-muted\">{_esc(desc)}</span></td>"
             f"<td><code>{_esc(rem)}</code></td><td><code>{_esc(excl)}</code></td></tr>"
@@ -691,10 +855,12 @@ def _render_chapter2_html(
     ladder_html = ""
     if t1 or t2 or t3:
         psm_discard_pct = _finite_float(psm.get("discarded_subjects_pct"))
+        psm_status = _require_scalar_text(psm.get("status"), "psm_1to1.status", default="—") or "—"
+        psm_pairs = _require_scalar_text(psm.get("matched_pairs"), "psm_1to1.matched_pairs", default="0") or "0"
         psm_note = (
-            f"匹配 {psm.get('matched_pairs', 0)} 对（折损 {psm_discard_pct * 100:.1f}%）"
-            if psm.get("status") == "matched" and psm_discard_pct is not None
-            else f"状态：{psm.get('status', '—')}"
+            f"匹配 {psm_pairs} 对（折损 {psm_discard_pct * 100:.1f}%）"
+            if psm_status == "matched" and psm_discard_pct is not None
+            else f"状态：{psm_status}"
         )
         ladder_html = f"""
         <h3>2.1 三阶去偏效应递进对比梯队{_esc(h_tag)}</h3>
@@ -775,7 +941,8 @@ def _render_chapter2_html(
             if not isinstance(row, dict):
                 continue
             h_day = row.get("horizon_day")
-            h_key = f"{float(h_day):g}" if _finite_float(h_day) is not None else str(h_day)
+            h_day_scalar = _require_scalar_text(h_day, "horizon_estimates[].horizon_day", default="0")
+            h_key = f"{float(h_day):g}" if _finite_float(h_day) is not None else h_day_scalar
             s1_b = row.get("strategy_1_initiate_within_grace") or {}
             s0_b = row.get("strategy_0_never_initiate") or {}
             ev_b = row.get("evalue_rr_cif_event1") if isinstance(row.get("evalue_rr_cif_event1"), dict) else {}
@@ -807,8 +974,8 @@ def _render_chapter2_html(
         for row in co_rows:
             if not isinstance(row, dict):
                 continue
-            act_id = str(row.get("active_arm_id") or "")
-            ref_id = str(row.get("reference_arm_id") or "")
+            act_id = _require_scalar_text(row.get("active_arm_id"), "co_presented_comparison_table[].active_arm_id", default="")
+            ref_id = _require_scalar_text(row.get("reference_arm_id"), "co_presented_comparison_table[].reference_arm_id", default="")
             contrast_lbl = f"{arm_labels.get(act_id, act_id)} vs {arm_labels.get(ref_id, ref_id)}"
             trs.append(
                 "<tr>"
@@ -837,10 +1004,36 @@ def _render_chapter2_html(
     mw = estimates.get("methodological_warnings") if isinstance(estimates.get("methodological_warnings"), dict) else {}
     warn_alerts: list[str] = []
     div_alerts = mw.get("competing_mortality_divergence_alert")
-    if isinstance(div_alerts, list):
-        warn_alerts.extend(str(x) for x in div_alerts if str(x).strip())
-    elif isinstance(div_alerts, str) and div_alerts.strip():
-        warn_alerts.append(div_alerts.strip())
+    if isinstance(div_alerts, dict):
+        if not set(div_alerts.keys()).issubset({"triggered", "detail"}):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                "INVALID_DOSSIER_FIELD_TYPE: competing_mortality_divergence_alert dict only permits {'triggered', 'detail'}.",
+            )
+        txt_alert = _require_scalar_text(
+            div_alerts.get("detail"),
+            "methodological_warnings.competing_mortality_divergence_alert.detail",
+            default="",
+        ).strip()
+        if div_alerts.get("triggered") and txt_alert:
+            warn_alerts.append(txt_alert)
+    elif isinstance(div_alerts, list):
+        for item_alert in div_alerts:
+            txt_alert = _require_scalar_text(
+                item_alert,
+                "methodological_warnings.competing_mortality_divergence_alert[]",
+                default="",
+            ).strip()
+            if txt_alert:
+                warn_alerts.append(txt_alert)
+    elif div_alerts is not None:
+        txt_alert = _require_scalar_text(
+            div_alerts,
+            "methodological_warnings.competing_mortality_divergence_alert",
+            default="",
+        ).strip()
+        if txt_alert:
+            warn_alerts.append(txt_alert)
     mw_html = ""
     if warn_alerts:
         mw_html = (
@@ -875,9 +1068,16 @@ def _render_chapter3_benchmark_html(
         """
 
     guard = benchmark_result.get("interpretive_guardrail") if isinstance(benchmark_result.get("interpretive_guardrail"), dict) else INTERPRETIVE_GUARDRAIL
-    guard_zh = str(guard.get("summary_zh") or INTERPRETIVE_GUARDRAIL["summary_zh"])
-    status_str = str(benchmark_result.get("status") or "unknown")
-    ipd_flag = "false" if benchmark_result.get("ipd_used") is False else str(benchmark_result.get("ipd_used"))
+    guard_zh = _pick_scalar_text(
+        (guard.get("summary_zh"), "benchmark_result.interpretive_guardrail.summary_zh"),
+        fallback=INTERPRETIVE_GUARDRAIL["summary_zh"],
+    )
+    status_str = _pick_scalar_text(
+        (benchmark_result.get("status"), "benchmark_result.status"),
+        fallback="unknown",
+    )
+    raw_ipd = benchmark_result.get("ipd_used")
+    ipd_flag = "false" if raw_ipd is False else _require_scalar_text(raw_ipd, "benchmark_result.ipd_used", default="false")
 
     allow_positive_badge = bool(
         gate_passed
@@ -904,8 +1104,10 @@ def _render_chapter3_benchmark_html(
 
     # 1. Source Receipt
     receipt = benchmark_result.get("source_receipt") if isinstance(benchmark_result.get("source_receipt"), dict) else {}
-    rec_nct = str(receipt.get("nct_id") or "").strip()
-    safe_ctgov = _safe_https_url(receipt.get("source_url"), fallback_nct=rec_nct)
+    rec_nct = _require_scalar_text(receipt.get("nct_id"), "benchmark_result.source_receipt.nct_id", default="").strip()
+    rec_url_raw = _require_scalar_text(receipt.get("source_url"), "benchmark_result.source_receipt.source_url", default="").strip()
+    safe_ctgov = _safe_https_url(rec_url_raw, fallback_nct=rec_nct)
+    rec_ipd_txt = _require_scalar_text(receipt.get("ipd_used", False), "benchmark_result.source_receipt.ipd_used", default="false").lower()
     nct_cell = (
         f'<a href="{_esc(safe_ctgov)}" rel="noopener noreferrer">{_esc(rec_nct)}</a>'
         if safe_ctgov and rec_nct
@@ -916,7 +1118,7 @@ def _render_chapter3_benchmark_html(
       <h3>3.1 公开研究级汇总结果来源收据（<code>resultsSection</code> Source Receipt）</h3>
       <table>
         <tbody>
-          <tr><th style="width:28%">目标试验 NCT 编号</th><td>{nct_cell}（<code>ipd_used = {_esc(str(receipt.get("ipd_used", False)).lower())}</code>）</td></tr>
+          <tr><th style="width:28%">目标试验 NCT 编号</th><td>{nct_cell}（<code>ipd_used = {_esc(rec_ipd_txt)}</code>）</td></tr>
           <tr><th>公开数据源模式与文献出处</th><td>模式：<code>{_esc(receipt.get("source_mode", "—"))}</code> · 引用/URL：<code>{_esc(receipt.get("source_citation") or receipt.get("source_url") or "—")}</code></td></tr>
           <tr><th>官方标题与主要终点</th><td>{_esc(receipt.get("official_title") or "—")}<br><span class="small-muted">终点：{_esc(receipt.get("primary_outcome_title") or "—")}（时间窗：{_esc(receipt.get("primary_outcome_timeframe") or "—")}）</span></td></tr>
           <tr><th>公开载荷 SHA-256 收据指纹</th><td><code>payload_sha256 = {_esc(receipt.get("payload_sha256") or "—")}</code></td></tr>
@@ -932,8 +1134,11 @@ def _render_chapter3_benchmark_html(
         bar_trs: list[str] = []
         for row in base_rows:
             if not isinstance(row, dict):
-                continue
-            cov = str(row.get("covariate") or "—")
+                raise ContractError(
+                    "INVALID_DOSSIER_FIELD_TYPE",
+                    f"INVALID_DOSSIER_FIELD_TYPE: baseline_comparability.rows[] must be a dict, got {type(row).__name__}.",
+                )
+            cov = _pick_scalar_text((row.get("covariate"), "baseline_comparability.rows[].covariate"), fallback="—")
             smd_ap = _finite_float(row.get("smd_approx"))
             abs_s = abs(smd_ap) if smd_ap is not None else 0.0
             pct_w = min(100.0, round((abs_s / 0.50) * 100.0, 1))
@@ -972,9 +1177,10 @@ def _render_chapter3_benchmark_html(
         rwd_b = comp.get("rwd") if isinstance(comp.get("rwd"), dict) else {}
         rct_b = comp.get("rct") if isinstance(comp.get("rct"), dict) else {}
         reg_dir = comp.get("regulatory_direction_agreement") if isinstance(comp.get("regulatory_direction_agreement"), dict) else {}
+        eff_scale_txt = _require_scalar_text(comp.get("effect_scale"), "effect_comparison.effect_scale", default="").upper()
         dup_html = f"""
         <div class="subcard">
-          <h3>3.3 RCT-DUPLICATE 三项统计对标指标卡（效应尺度：<code>{_esc(str(comp.get("effect_scale") or "").upper())}</code>）</h3>
+          <h3>3.3 RCT-DUPLICATE 三项统计对标指标卡（效应尺度：<code>{_esc(eff_scale_txt)}</code>）</h3>
           <table>
             <thead>
               <tr><th>指标维度</th><th>观察性 TTE / 公开 RCT 数值</th><th>判定结果（仅反映分布接近度）</th></tr>
@@ -1006,7 +1212,11 @@ def _render_chapter3_benchmark_html(
         </div>
         """
     else:
-        block_reason = str(benchmark_result.get("message_zh") or benchmark_result.get("gate_code") or "未产出效应对比指标（前置门禁或尺度校验阻断）。")
+        block_reason = _pick_scalar_text(
+            (benchmark_result.get("message_zh"), "benchmark_result.message_zh"),
+            (benchmark_result.get("gate_code"), "benchmark_result.gate_code"),
+            fallback="未产出效应对比指标（前置门禁或尺度校验阻断）。",
+        )
         dup_html = f"""
         <div class="subcard">
           <h3>3.3 RCT-DUPLICATE 统计对标指标卡</h3>
@@ -1040,6 +1250,121 @@ def _render_chapter3_benchmark_html(
     return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}"
 
 
+def _validate_ingest_and_rct_display_scalars(
+    ingest_manifest: dict[str, Any] | None,
+    proto_rct: Any,
+    target_rct: dict[str, Any] | None,
+) -> None:
+    if isinstance(ingest_manifest, dict):
+        for scalar_k in ("source_mode", "input_filename", "input_sha256", "raw_row_count", "eligible_row_count", "zero_competing_events_notice"):
+            if scalar_k in ingest_manifest:
+                _require_scalar_text(ingest_manifest.get(scalar_k), f"ingest_manifest.{scalar_k}")
+        for map_k in ("covariate_display_labels", "arm_counts", "event_counts"):
+            sub = ingest_manifest.get(map_k)
+            if sub is not None:
+                if not isinstance(sub, dict):
+                    raise ContractError("INVALID_DOSSIER_FIELD_TYPE", f"INVALID_DOSSIER_FIELD_TYPE: ingest_manifest.{map_k} must be a dict.")
+                for mk, mv in sub.items():
+                    _require_scalar_text(mk, f"ingest_manifest.{map_k}.key")
+                    _require_scalar_text(mv, f"ingest_manifest.{map_k}.{mk}")
+        dropped = ingest_manifest.get("dropped_constant_or_collinear_covariates")
+        if dropped is not None:
+            if not isinstance(dropped, list):
+                raise ContractError(
+                    "INVALID_DOSSIER_FIELD_TYPE",
+                    "INVALID_DOSSIER_FIELD_TYPE: ingest_manifest.dropped_constant_or_collinear_covariates must be a list.",
+                )
+            for item in dropped:
+                if isinstance(item, dict):
+                    if not set(item.keys()).issubset({"column", "reason"}):
+                        raise ContractError(
+                            "INVALID_DOSSIER_FIELD_TYPE",
+                            "INVALID_DOSSIER_FIELD_TYPE: dropped_constant_or_collinear_covariates[] dict only permits {'column', 'reason'}.",
+                        )
+                    _require_scalar_text(item.get("column"), "ingest_manifest.dropped_constant_or_collinear_covariates[].column")
+                    _require_scalar_text(item.get("reason"), "ingest_manifest.dropped_constant_or_collinear_covariates[].reason")
+                else:
+                    _require_scalar_text(item, "ingest_manifest.dropped_constant_or_collinear_covariates[]")
+
+    for rct_ctx, rct_d in (("protocol.target_rct", proto_rct), ("target_rct", target_rct)):
+        if rct_d is None:
+            continue
+        if not isinstance(rct_d, dict):
+            raise ContractError("INVALID_DOSSIER_FIELD_TYPE", f"INVALID_DOSSIER_FIELD_TYPE: {rct_ctx} must be a dict.")
+        for rk in (
+            "nct_id",
+            "brief_title",
+            "official_title",
+            "record_url",
+            "arm_alignment_status",
+            "overall_alignment_status",
+            "arm_alignment_warning",
+            "protocol_alignment_warning",
+        ):
+            if rk in rct_d:
+                _require_scalar_text(rct_d.get(rk), f"{rct_ctx}.{rk}")
+
+
+def _prevalidate_sequence_display_slots(
+    *,
+    attrition_rows: Any,
+    balance_rows: Any,
+    curve_series: Any,
+) -> None:
+    """Validate sequence arguments, scalar display fields, and SVG colors upfront (even when upstream gate is blocked)."""
+    for seq_name, seq_val in (
+        ("attrition_rows", attrition_rows),
+        ("balance_rows", balance_rows),
+        ("curve_series", curve_series),
+    ):
+        if seq_val is None:
+            continue
+        if not isinstance(seq_val, (list, tuple)):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: '{seq_name}' must be a list of dicts when provided, got {type(seq_val).__name__}.",
+            )
+        for idx, item in enumerate(seq_val):
+            if not isinstance(item, dict):
+                raise ContractError(
+                    "INVALID_DOSSIER_FIELD_TYPE",
+                    f"INVALID_DOSSIER_FIELD_TYPE: '{seq_name}[{idx}]' must be a dict, got {type(item).__name__}.",
+                )
+
+    for idx, row in enumerate(attrition_rows or []):
+        for k in ("step_id", "stage", "description", "reason", "remaining_n", "retained_n", "excluded_n", "dropped_n"):
+            if k in row:
+                _require_scalar_text(row.get(k), f"attrition_rows[{idx}].{k}")
+
+    for idx, row in enumerate(balance_rows or []):
+        if "covariate" in row:
+            _require_scalar_text(row.get("covariate"), f"balance_rows[{idx}].covariate")
+        _finite_float(row.get("abs_smd_unweighted"))
+        _finite_float(row.get("abs_smd_weighted"))
+
+    palette = ("#0f766e", "#b45309", "#1d4ed8", "#7e22ce")
+    for idx, series in enumerate(curve_series or []):
+        for k in ("label", "arm_id"):
+            if k in series:
+                _require_scalar_text(series.get(k), f"curve_series[{idx}].{k}")
+        _safe_svg_color(series.get("color"), fallback=palette[idx % len(palette)])
+        pts_raw = series.get("points")
+        if pts_raw is not None:
+            if not isinstance(pts_raw, (list, tuple)):
+                raise ContractError(
+                    "INVALID_DOSSIER_FIELD_TYPE",
+                    f"INVALID_DOSSIER_FIELD_TYPE: 'curve_series[{idx}].points' must be a list, got {type(pts_raw).__name__}.",
+                )
+            for p_idx, pt in enumerate(pts_raw):
+                if not isinstance(pt, dict):
+                    raise ContractError(
+                        "INVALID_DOSSIER_FIELD_TYPE",
+                        f"INVALID_DOSSIER_FIELD_TYPE: 'curve_series[{idx}].points[{p_idx}]' must be a dict, got {type(pt).__name__}.",
+                    )
+                _finite_float(pt.get("t"))
+                _finite_float(pt.get("cif1"))
+
+
 def render_executive_dossier(
     protocol: dict[str, Any],
     *,
@@ -1064,19 +1389,66 @@ def render_executive_dossier(
     """Deterministically render the self-contained Chinese clinician executive dossier HTML."""
     assert_executive_dossier_enabled()
 
+    all_inputs = {
+        "protocol": protocol,
+        "run_id": run_id,
+        "gate_status": gate_status,
+        "ingest_manifest": ingest_manifest,
+        "target_rct": target_rct,
+        "diagnostics": diagnostics,
+        "attrition_rows": attrition_rows,
+        "ccw_attrition": ccw_attrition,
+        "balance_rows": balance_rows,
+        "estimates": estimates,
+        "curve_series": curve_series,
+        "benchmark_result": benchmark_result,
+        "artifact_sha256_map": artifact_sha256_map,
+        "code_commit": code_commit,
+        "code_dirty": code_dirty,
+        "dep_versions": dep_versions,
+        "confirm_arm_mismatch": confirm_arm_mismatch,
+        "confirm_protocol_mismatch": confirm_protocol_mismatch,
+    }
+    assert_no_dossier_row_level_data(all_inputs, context="render_executive_dossier")
+
+    if not isinstance(protocol, dict):
+        raise ContractError("INVALID_TYPE", "protocol must be a JSON object")
     for ctx_name, payload in (
-        ("protocol", protocol),
         ("ingest_manifest", ingest_manifest),
         ("target_rct", target_rct),
         ("diagnostics", diagnostics),
         ("ccw_attrition", ccw_attrition),
         ("estimates", estimates),
         ("benchmark_result", benchmark_result),
+        ("artifact_sha256_map", artifact_sha256_map),
+        ("dep_versions", dep_versions),
     ):
-        if payload is not None:
-            if not isinstance(payload, dict):
-                raise ContractError("INVALID_TYPE", f"{ctx_name} must be a JSON object when provided")
-            assert_no_dossier_row_level_data(payload, context=ctx_name)
+        if payload is not None and not isinstance(payload, dict):
+            raise ContractError("INVALID_TYPE", f"{ctx_name} must be a JSON object when provided")
+
+    for str_name, str_val in (("run_id", run_id), ("gate_status", gate_status), ("code_commit", code_commit)):
+        if str_val is not None and (not isinstance(str_val, str) or isinstance(str_val, bool)):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: '{str_name}' must be a string or None, got {type(str_val).__name__}.",
+            )
+    for bool_name, bool_val in (
+        ("code_dirty", code_dirty),
+        ("confirm_arm_mismatch", confirm_arm_mismatch),
+        ("confirm_protocol_mismatch", confirm_protocol_mismatch),
+    ):
+        if bool_val is not None and not isinstance(bool_val, bool):
+            raise ContractError(
+                "INVALID_DOSSIER_FIELD_TYPE",
+                f"INVALID_DOSSIER_FIELD_TYPE: '{bool_name}' must be a bool, got {type(bool_val).__name__}.",
+            )
+
+    _prevalidate_sequence_display_slots(
+        attrition_rows=attrition_rows,
+        balance_rows=balance_rows,
+        curve_series=curve_series,
+    )
+    _validate_ingest_and_rct_display_scalars(ingest_manifest, protocol.get("target_rct"), target_rct)
 
     schema, design_mode, proto_source_mode, normalized = _normalize_any_protocol(protocol)
     ingest_meta = _extract_safe_ingest_meta(ingest_manifest)
@@ -1246,8 +1618,17 @@ def render_executive_dossier(
     claims_lis = "".join(f"<li>{_esc(c)}</li>" for c in sec["claims"])
     assump_lis = "".join(f"<li>{_esc(a)}</li>" for a in sec["assumptions"])
     ext_pkgs = eff_deps.get("external_packages") if isinstance(eff_deps.get("external_packages"), dict) else {}
-    deps_summary = ", ".join(f"{k}={v}" for k, v in sorted(ext_pkgs.items()) if v) or "standard"
+    deps_parts: list[str] = []
+    for k, v in sorted(ext_pkgs.items()):
+        k_txt = _require_scalar_text(k, "dep_versions.external_packages.key", default="")
+        v_txt = _require_scalar_text(v, f"dep_versions.external_packages.{k_txt}", default="")
+        if k_txt and v_txt:
+            deps_parts.append(f"{k_txt}={v_txt}")
+    deps_summary = ", ".join(deps_parts) or "standard"
     sha_map = dict(artifact_sha256_map or {})
+    for rel_k, dig in sha_map.items():
+        _require_scalar_text(rel_k, "artifact_sha256_map.key")
+        _require_scalar_text(dig, f"artifact_sha256_map[{rel_k}]")
     sha_trs = "".join(
         f"<tr><td><code>{_esc(rel_k)}</code></td><td><code>{_esc(dig)}</code></td></tr>"
         for rel_k, dig in sorted(sha_map.items())
@@ -1889,7 +2270,12 @@ def render_executive_dossier_from_run_dir(
     man_file = _first_existing_file(run_dir, ("run_manifest.json", "preview_manifest.json", "bundle/run_manifest.json"))
     man_obj = read_strict_json(man_file, max_bytes=512 * 1024)[1] if man_file is not None else {}
 
-    gate_status = str(status_obj.get("gate_status") or man_obj.get("gate_status") or (diag_obj or {}).get("gate_status") or "")
+    gate_status = _pick_scalar_text(
+        (status_obj.get("gate_status"), "status.gate_status"),
+        (man_obj.get("gate_status"), "run_manifest.gate_status"),
+        ((diag_obj or {}).get("gate_status") if isinstance(diag_obj, dict) else None, "diagnostics.gate_status"),
+        fallback="",
+    )
     schema_tmp, _, _, norm_proto_tmp = _normalize_any_protocol(proto_obj)
     curves = _load_curves_from_run_dir(run_dir, schema=schema_tmp, normalized_protocol=norm_proto_tmp)
 
@@ -1910,8 +2296,8 @@ def render_executive_dossier_from_run_dir(
                         rel_p = cf.resolve().relative_to(resolved_run_dir).as_posix()
                         artifact_shas[rel_p] = sha256_file(cf)
 
-    run_id_val = str(status_obj.get("run_id") or "").strip() or None
-    code_commit = str(man_obj.get("code_commit") or "").strip() or None
+    run_id_val = _require_scalar_text(status_obj.get("run_id"), "status.run_id", default="").strip() or None
+    code_commit = _require_scalar_text(man_obj.get("code_commit"), "run_manifest.code_commit", default="").strip() or None
     code_dirty = man_obj.get("code_dirty") if isinstance(man_obj.get("code_dirty"), bool) else None
     dep_versions = man_obj.get("dependency_versions") if isinstance(man_obj.get("dependency_versions"), dict) else None
 

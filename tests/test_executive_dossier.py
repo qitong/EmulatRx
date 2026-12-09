@@ -139,6 +139,7 @@ class ClinicianExecutiveDossierTests(unittest.TestCase):
         self.assertNotRegex(lower, r"<img\b[^>]+src=")
         self.assertNotIn("@import", lower)
         self.assertNotIn("http://", lower)
+        self.assertNotRegex(lower, r'(?:stroke|fill|style)\s*=\s*"[^"]*url\s*\(')
         for href in re.findall(r'href="([^"]+)"', html_text):
             if href.startswith("#"):
                 continue
@@ -955,6 +956,150 @@ class ClinicianExecutiveDossierTests(unittest.TestCase):
             self.assertEqual(r_dis_cli.returncode, 2)
             self.assertIn("EXECUTIVE_DOSSIER_FEATURE_DISABLED", r_dis_cli.stderr)
             self.assertFalse((self.base / "should_not_exist.html").exists())
+
+    def test_09_counterexample_codex_blocking1_all_params_ipd_scan_and_scalar_display_guard(self) -> None:
+        """Probe A (Codex Blocking 1): All list/container params reject nested IPD with ROW_LEVEL_DATA_PROHIBITED, and non-scalar display fields fail closed with INVALID_DOSSIER_FIELD_TYPE."""
+        ipd_probes = [
+            {
+                "balance_rows": [
+                    {
+                        "covariate": {"patients": [{"patient_id": "P123_PRIVATE", "age": 64}]},
+                        "abs_smd_unweighted": 0.2,
+                        "abs_smd_weighted": 0.1,
+                    }
+                ]
+            },
+            {
+                "curve_series": [
+                    {
+                        "label": "Arm 0",
+                        "rows": [{"patient_id": "P123_PRIVATE", "time": 12}],
+                        "points": [{"t": 0.0, "cif1": 0.0}, {"t": 90.0, "cif1": 0.1}],
+                    }
+                ]
+            },
+            {
+                "attrition_rows": [
+                    {
+                        "step_id": "eligible",
+                        "ipd": [{"patient_id": "P123_PRIVATE"}],
+                        "remaining_n": 120,
+                        "excluded_n": 5,
+                    }
+                ]
+            },
+            {
+                "balance_rows": [
+                    {
+                        "covariate": "x_age_std",
+                        "patient_id": "P123_PRIVATE",
+                        "abs_smd_unweighted": 0.2,
+                        "abs_smd_weighted": 0.05,
+                    }
+                ]
+            },
+            {
+                "curve_series": [
+                    {
+                        "label": "Arm 0",
+                        "baseline_comparability": {"rows": [{"covariate": "P123_PRIVATE"}]},
+                        "points": [{"t": 0.0, "cif1": 0.0}],
+                    }
+                ]
+            },
+            {"artifact_sha256_map": {"patients": "P123_PRIVATE"}},
+            {"dep_versions": {"patients": [{"patient_id": "P123_PRIVATE"}]}},
+        ]
+        for kwargs in ipd_probes:
+            rendered = None
+            with self.assertRaises(ContractError, msg=f"Expected ROW_LEVEL_DATA_PROHIBITED for {kwargs}") as ctx_err:
+                rendered = render_executive_dossier(
+                    PREVIEW_PROTOCOL,
+                    gate_status="passed",
+                    diagnostics={"gate_status": "passed"},
+                    estimates={"co_presented_comparison_table": []},
+                    **kwargs,
+                )
+            self.assertIsNone(rendered)
+            self.assertEqual(ctx_err.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+            self.assertNotIn("P123_PRIVATE", str(ctx_err.exception))
+
+        non_scalar_probes = [
+            {"balance_rows": [{"covariate": {"foo": "bar"}, "abs_smd_unweighted": 0.2, "abs_smd_weighted": 0.1}]},
+            {"balance_rows": [{"covariate": {}, "abs_smd_unweighted": 0.2, "abs_smd_weighted": 0.1}]},
+            {"balance_rows": [{"covariate": ["x_age_std"], "abs_smd_unweighted": 0.2, "abs_smd_weighted": 0.1}]},
+            {"attrition_rows": [{"step_id": {"foo": "bar"}, "remaining_n": 100, "excluded_n": 0}]},
+            {"attrition_rows": [{"step_id": "s1", "remaining_n": {"count": 100}, "excluded_n": 0}]},
+            {"curve_series": [{"label": {"foo": "bar"}, "points": [{"t": 0.0, "cif1": 0.0}]}]},
+            {"target_rct": {"nct_id": "NCT01243424", "brief_title": {"foo": "bar"}}},
+            {"ingest_manifest": {"covariate_display_labels": {"x_age_std": {"foo": "bar"}}}},
+            {"run_id": {"bad": "dict"}},  # type: ignore[dict-item]
+        ]
+        for kwargs in non_scalar_probes:
+            with self.assertRaises(ContractError, msg=f"Expected INVALID_DOSSIER_FIELD_TYPE for {kwargs}") as type_err:
+                render_executive_dossier(
+                    PREVIEW_PROTOCOL,
+                    gate_status="passed",
+                    diagnostics={"gate_status": "passed"},
+                    estimates={"co_presented_comparison_table": []},
+                    **kwargs,
+                )
+            self.assertEqual(type_err.exception.code, "INVALID_DOSSIER_FIELD_TYPE")
+
+    def test_10_counterexample_codex_blocking2_inline_svg_paint_url_prohibition(self) -> None:
+        """Probe B (Codex Blocking 2): Inline SVG color attributes reject url(...) paint servers and CSS injections fail-closed."""
+        bad_colors = [
+            "url(https://tracker.example/paint.svg)",
+            "url(//tracker.example/paint.svg#grad)",
+            "red; background:url(//evil)",
+            "rgb(15, 118, 110)",
+            {"color": "#0f766e"},
+        ]
+        for bad_color in bad_colors:
+            for gate_kw in (
+                {"gate_status": "passed", "diagnostics": {"gate_status": "passed"}, "estimates": {"co_presented_comparison_table": []}},
+                {"gate_status": "blocked"},
+            ):
+                with self.assertRaises(ContractError, msg=f"Expected INVALID_SVG_COLOR for {bad_color!r}") as col_err:
+                    render_executive_dossier(
+                        PREVIEW_PROTOCOL,
+                        curve_series=[
+                            {
+                                "arm_id": "a0",
+                                "label": "Arm 0",
+                                "color": bad_color,  # type: ignore[dict-item]
+                                "points": [{"t": 0.0, "cif1": 0.0}, {"t": 180.0, "cif1": 0.12}],
+                            }
+                        ],
+                        **gate_kw,
+                    )
+                self.assertEqual(col_err.exception.code, "INVALID_SVG_COLOR")
+
+        safe_doc = render_executive_dossier(
+            PREVIEW_PROTOCOL,
+            gate_status="passed",
+            diagnostics={"gate_status": "passed"},
+            estimates={"co_presented_comparison_table": []},
+            curve_series=[
+                {
+                    "arm_id": "a0",
+                    "label": "Arm 0",
+                    "color": "#1D4ED8",
+                    "points": [{"t": 0.0, "cif1": 0.0}, {"t": 180.0, "cif1": 0.12}],
+                },
+                {
+                    "arm_id": "a1",
+                    "label": "Arm 1",
+                    "color": None,
+                    "points": [{"t": 0.0, "cif1": 0.0}, {"t": 180.0, "cif1": 0.08}],
+                },
+            ],
+        )["html"]
+        self.assert_strictly_offline_self_contained_a4_html(safe_doc)
+        self.assertIn('stroke="#1d4ed8"', safe_doc)
+        self.assertIn('stroke="#b45309"', safe_doc)
+        self.assertNotIn("url(", safe_doc.lower())
+        self.assertNotIn("tracker.example", safe_doc.lower())
 
 
 if __name__ == "__main__":
