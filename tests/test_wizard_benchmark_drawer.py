@@ -94,7 +94,8 @@ class WizardBenchmarkDrawerTests(unittest.TestCase):
     def _run_node_vm(self, script: str, payload: dict | None = None) -> dict:
         self.assertTrue(BENCHMARK_JS.is_file(), f"Missing frontend script: {BENCHMARK_JS}")
         proc = subprocess.run(
-            [self.node, "-e", script, str(BENCHMARK_JS), json.dumps(payload or {}, ensure_ascii=False)],
+            [self.node, "-e", script, str(BENCHMARK_JS)],
+            input=json.dumps(payload or {}, ensure_ascii=False),
             capture_output=True,
             text=True,
             check=False,
@@ -106,7 +107,7 @@ class WizardBenchmarkDrawerTests(unittest.TestCase):
         vm_code = r"""
 const fs = require('fs'), vm = require('vm');
 const jsSource = fs.readFileSync(process.argv[1], 'utf8');
-const input = JSON.parse(process.argv[2]);
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const context = {
   BOOT: { benchmarking_enabled: true, wizard_ccw_enabled: true },
   STATE: { mode: 'user_cohort', simDesignMode: 'static', currentRunId: 'run-1', lastRun: { run_id: 'run-1' } },
@@ -232,7 +233,7 @@ process.stdout.write(JSON.stringify({ html }));
         cand_vm = r"""
 const fs = require('fs'), vm = require('vm');
 const jsSource = fs.readFileSync(process.argv[1], 'utf8');
-const input = JSON.parse(process.argv[2]);
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const context = {
   BOOT: { benchmarking_enabled: true },
   STATE: { mode: 'user_cohort', simDesignMode: 'static', profile: input.profile, lastRun: input.run },
