@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import errno
+import functools
 import hashlib
 import json
 import math
@@ -23,7 +25,7 @@ import re
 import secrets
 import stat
 import sys
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn, TypeVar
 
 from .user_context import USER_NAMESPACE_RE
 
@@ -232,15 +234,59 @@ STATIC_ERROR_DETAILS: dict[str, str] = {
     "AUDIT_SALT_INVALID": (
         "AUDIT_SALT_INVALID: configured audit salt file must be a non-symlink regular file with mode 0400 or 0600 and 32..256 printable ASCII characters."
     ),
+    "CONTROL_FILE_PATH_INVALID": (
+        "CONTROL_FILE_PATH_INVALID: retention control file path must be a non-symlink regular file outside frozen legacy directories."
+    ),
+    "ZERO_PII_REPORT_VIOLATION": (
+        "ZERO_PII_REPORT_VIOLATION: serialized dry-run report contains a prohibited path or subject identifier token."
+    ),
     "INTERNAL_DRYRUN_ERROR": (
         "INTERNAL_DRYRUN_ERROR: unexpected failure during read-only retention dry-run inspection."
     ),
 }
 
 
+class RetentionDryRunError(ContractError):
+    """Static Zero-PII / Zero-path contract exception for retention dry-run API and CLI."""
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
 def _raise_contract_error(code: str) -> NoReturn:
     static_code = code if code in STATIC_ERROR_DETAILS else "INTERNAL_DRYRUN_ERROR"
-    raise ContractError(static_code, STATIC_ERROR_DETAILS[static_code])
+    raise RetentionDryRunError(static_code, STATIC_ERROR_DETAILS[static_code]) from None
+
+
+def _guard_public_api_zero_leak(fn: _F) -> _F:
+    """Ensure every public Python API function only ever raises unchained static ``RetentionDryRunError``."""
+
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        caught_code: str | None = None
+        try:
+            return fn(*args, **kwargs)
+        except RetentionDryRunError as exc:
+            if (
+                isinstance(exc.code, str)
+                and exc.code in STATIC_ERROR_DETAILS
+                and exc.args == (STATIC_ERROR_DETAILS[exc.code],)
+                and exc.__cause__ is None
+                and exc.__context__ is None
+            ):
+                raise
+            caught_code = (
+                exc.code if isinstance(exc.code, str) and exc.code in STATIC_ERROR_DETAILS else "INTERNAL_DRYRUN_ERROR"
+            )
+        except ContractError as exc:
+            caught_code = (
+                exc.code if isinstance(exc.code, str) and exc.code in STATIC_ERROR_DETAILS else "INTERNAL_DRYRUN_ERROR"
+            )
+        except Exception:
+            caught_code = "INTERNAL_DRYRUN_ERROR"
+        _raise_contract_error(caught_code)
+
+    return _wrapped  # type: ignore[return-value]
 
 
 def _safe_lstat_optional(path: Path) -> tuple[os.stat_result | None, bool]:
@@ -249,13 +295,13 @@ def _safe_lstat_optional(path: Path) -> tuple[os.stat_result | None, bool]:
     Returns ``(stat_result, has_io_error)``:
     - ``(st, False)`` when ``lstat`` succeeds.
     - ``(None, False)`` ONLY when ``FileNotFoundError`` (``ENOENT``) proves the optional child is absent.
-    - ``(None, True)`` on ``PermissionError`` / ``EACCES`` / ``ENOTDIR`` / any other ``OSError``.
+    - ``(None, True)`` on ``PermissionError`` / ``EACCES`` / ``ENOTDIR`` / ``ELOOP`` / ``ValueError`` / any other error.
     """
     try:
         return os.lstat(path), False
     except FileNotFoundError:
         return None, False
-    except OSError:
+    except (OSError, ValueError, RuntimeError, TypeError):
         return None, True
 
 
@@ -313,26 +359,117 @@ def _resolve_now_utc(now_utc: datetime | str | None) -> tuple[datetime, str]:
     _raise_contract_error("INVALID_NOW_UTC")
 
 
-def _expanded_candidate_paths(raw_str: str) -> set[Path]:
-    """Collect lexical, intermediate-symlink-mapped, and resolved representations without mutating disk."""
-    lexical = Path(os.path.abspath(os.path.expanduser(raw_str)))
-    candidates: set[Path] = {lexical, lexical.resolve(strict=False)}
+def _safe_lexical_abspath(raw_path: object, *, error_code: str) -> Path:
+    """Convert ``raw_path`` to an expanded lexical absolute ``Path`` or raise unchained static ``error_code``."""
+    if not isinstance(raw_path, (str, Path)):
+        _raise_contract_error(error_code)
+    raw_s = str(raw_path)
+    if raw_s.strip() == "" or "\x00" in raw_s:
+        _raise_contract_error(error_code)
+    lexical: Path | None = None
+    failed = False
+    try:
+        lexical = Path(os.path.abspath(os.path.expanduser(raw_s)))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        failed = True
+    if failed or lexical is None or "\x00" in str(lexical):
+        _raise_contract_error(error_code)
+    return lexical
+
+
+def _has_symlink_cycle_lstat(lexical_path: Path, *, max_hops: int = 40) -> bool:
+    """Detect symlink loops along ``lexical_path`` using pure ``os.lstat`` + ``os.readlink`` (never calls ``resolve``)."""
+    visited: set[str] = set()
+    current = lexical_path
+    for _hop in range(max_hops):
+        key = str(current)
+        if key in visited:
+            return True
+        visited.add(key)
+        parts = current.parts
+        if not parts:
+            return False
+        cursor = Path(parts[0])
+        advanced = False
+        for idx in range(1, len(parts)):
+            cursor = cursor / parts[idx]
+            is_strict_ancestor = idx < len(parts) - 1
+            if is_strict_ancestor and cursor in _OS_ROOT_ANCESTOR_SYMLINKS:
+                continue
+            try:
+                st = os.lstat(cursor)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return True
+                return False
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    link_raw = os.readlink(cursor)
+                    if "\x00" in link_raw:
+                        return True
+                    target = Path(os.path.abspath(os.path.join(str(cursor.parent), link_raw)))
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    return True
+                remainder = Path(*parts[idx + 1 :]) if idx + 1 < len(parts) else Path()
+                current = target / remainder if remainder.parts else target
+                advanced = True
+                break
+        if not advanced:
+            return False
+    return True
+
+
+def _safe_resolve_non_strict(path_obj: Path, *, error_code: str) -> Path:
+    """Resolve ``path_obj`` with ``strict=False``, converting symlink loops or path errors into static ``error_code``."""
+    resolved: Path | None = None
+    failed = False
+    try:
+        resolved = path_obj.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        failed = True
+    if failed or resolved is None:
+        _raise_contract_error(error_code)
+    return resolved
+
+
+def _expanded_candidate_paths(
+    raw_str: str | Path,
+    *,
+    error_code: str = "FORBIDDEN_LEGACY_ROOT_OVERLAP",
+) -> set[Path]:
+    """Collect lexical, intermediate-symlink-mapped, and resolved representations without leaking path exceptions."""
+    lexical = _safe_lexical_abspath(raw_str, error_code=error_code)
+    if _has_symlink_cycle_lstat(lexical):
+        _raise_contract_error(error_code)
+    candidates: set[Path] = {lexical, _safe_resolve_non_strict(lexical, error_code=error_code)}
     parts = lexical.parts
     if not parts:
         return candidates
     cursor = Path(parts[0])
     for idx in range(1, len(parts)):
         cursor = cursor / parts[idx]
-        if os.path.islink(cursor):
+        st, io_err = _safe_lstat_optional(cursor)
+        if io_err or st is None:
+            continue
+        if stat.S_ISLNK(st.st_mode):
             try:
                 link_raw = os.readlink(cursor)
-            except OSError:
-                continue
-            target = Path(os.path.abspath(os.path.join(str(cursor.parent), link_raw)))
+                if "\x00" in link_raw:
+                    link_target: Path | None = None
+                else:
+                    link_target = Path(os.path.abspath(os.path.join(str(cursor.parent), link_raw)))
+            except (OSError, RuntimeError, ValueError, TypeError):
+                link_target = None
+            if link_target is None:
+                _raise_contract_error(error_code)
             remainder = Path(*parts[idx + 1 :]) if idx + 1 < len(parts) else Path()
-            mapped = target / remainder if remainder.parts else target
+            mapped = link_target / remainder if remainder.parts else link_target
+            if _has_symlink_cycle_lstat(mapped):
+                _raise_contract_error(error_code)
             candidates.add(mapped)
-            candidates.add(mapped.resolve(strict=False))
+            candidates.add(_safe_resolve_non_strict(mapped, error_code=error_code))
     return candidates
 
 
@@ -340,9 +477,13 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left == right or right in left.parents or left in right.parents
 
 
-def _find_symlink_component(raw_path: str | Path) -> Path | None:
-    """Return the first non-OS-root symlink component along ``raw_path`` (including leaf symlinks)."""
-    lexical = Path(os.path.abspath(os.path.expanduser(str(raw_path))))
+def _find_symlink_component(
+    raw_path: str | Path,
+    *,
+    error_code: str = "INTERNAL_DRYRUN_ERROR",
+) -> Path | None:
+    """Return the first non-OS-root symlink component along ``raw_path`` via pure per-segment ``os.lstat``."""
+    lexical = _safe_lexical_abspath(raw_path, error_code=error_code)
     parts = lexical.parts
     if not parts:
         return None
@@ -352,7 +493,17 @@ def _find_symlink_component(raw_path: str | Path) -> Path | None:
         is_strict_ancestor = idx < len(parts) - 1
         if is_strict_ancestor and cursor in _OS_ROOT_ANCESTOR_SYMLINKS:
             continue
-        if os.path.islink(cursor):
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return cursor
+            continue
+        except (ValueError, RuntimeError, TypeError):
+            _raise_contract_error(error_code)
+        if stat.S_ISLNK(st.st_mode):
             return cursor
     return None
 
@@ -360,18 +511,16 @@ def _find_symlink_component(raw_path: str | Path) -> Path | None:
 def _collect_root_inodes(candidates: set[Path]) -> set[tuple[int, int]]:
     inodes: set[tuple[int, int]] = set()
     for cp in candidates:
-        if os.path.lexists(cp):
-            try:
-                lst = os.lstat(cp)
-                inodes.add((int(lst.st_dev), int(lst.st_ino)))
-            except OSError:
-                pass
-            if os.path.exists(cp):
-                try:
-                    st = os.stat(cp)
-                    inodes.add((int(st.st_dev), int(st.st_ino)))
-                except OSError:
-                    pass
+        try:
+            lst = os.lstat(cp)
+            inodes.add((int(lst.st_dev), int(lst.st_ino)))
+        except (OSError, ValueError, RuntimeError, TypeError):
+            pass
+        try:
+            st = os.stat(cp)
+            inodes.add((int(st.st_dev), int(st.st_ino)))
+        except (OSError, ValueError, RuntimeError, TypeError):
+            pass
     return inodes
 
 
@@ -380,18 +529,16 @@ def _collect_self_and_ancestor_inodes(candidates: set[Path]) -> set[tuple[int, i
     for cp in candidates:
         chain = [cp, *cp.parents]
         for node in chain:
-            if os.path.lexists(node):
-                try:
-                    lst = os.lstat(node)
-                    inodes.add((int(lst.st_dev), int(lst.st_ino)))
-                except OSError:
-                    pass
-                if os.path.exists(node):
-                    try:
-                        st = os.stat(node)
-                        inodes.add((int(st.st_dev), int(st.st_ino)))
-                    except OSError:
-                        pass
+            try:
+                lst = os.lstat(node)
+                inodes.add((int(lst.st_dev), int(lst.st_ino)))
+            except (OSError, ValueError, RuntimeError, TypeError):
+                pass
+            try:
+                st = os.stat(node)
+                inodes.add((int(st.st_dev), int(st.st_ino)))
+            except (OSError, ValueError, RuntimeError, TypeError):
+                pass
     return inodes
 
 
@@ -399,14 +546,17 @@ def _assert_not_overlapping_legacy_roots(
     target_path: str | Path,
     *,
     env: dict[str, str] | None = None,
+    target_error_code: str = "FORBIDDEN_LEGACY_ROOT_OVERLAP",
 ) -> None:
     """Reject any path overlapping ``/opt/emulatrx-preview`` or ``EMULATRX_FORBIDDEN_LEGACY_ROOTS``."""
-    target_cands = _expanded_candidate_paths(str(target_path))
+    target_cands = _expanded_candidate_paths(target_path, error_code=target_error_code)
     target_root_inodes = _collect_root_inodes(target_cands)
     target_ancestor_inodes = _collect_self_and_ancestor_inodes(target_cands)
 
     for forb_str in forbidden_legacy_roots(env=env):
-        forb_cands = _expanded_candidate_paths(forb_str)
+        if "\x00" in forb_str:
+            _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
+        forb_cands = _expanded_candidate_paths(forb_str, error_code="FORBIDDEN_LEGACY_ROOT_OVERLAP")
         for tc in target_cands:
             for fc in forb_cands:
                 if _paths_overlap(tc, fc):
@@ -419,6 +569,7 @@ def _assert_not_overlapping_legacy_roots(
             _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
 
 
+@_guard_public_api_zero_leak
 def validate_runs_dir_readonly(
     runs_dir: str | Path | None,
     *,
@@ -426,16 +577,25 @@ def validate_runs_dir_readonly(
 ) -> Path:
     """Validate ``runs_dir`` unconditionally against legacy roots and symlinks with zero disk writes."""
     src = env if env is not None else os.environ
+    if runs_dir is not None and not isinstance(runs_dir, (str, Path)):
+        _raise_contract_error("RUNS_DIR_INVALID")
     raw_val = str(runs_dir) if runs_dir is not None else src.get("EMULATRX_RUNS_DIR", "")
     if not isinstance(raw_val, str) or raw_val.strip() == "":
         _raise_contract_error("MISSING_RUNS_DIR")
     if "\x00" in raw_val:
         _raise_contract_error("RUNS_DIR_INVALID")
 
-    _assert_not_overlapping_legacy_roots(raw_val, env=src)
+    lexical = _safe_lexical_abspath(raw_val, error_code="RUNS_DIR_INVALID")
+    if _has_symlink_cycle_lstat(lexical):
+        _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
 
-    lexical = Path(os.path.abspath(os.path.expanduser(raw_val)))
-    if os.path.islink(lexical) or _find_symlink_component(lexical) is not None:
+    _assert_not_overlapping_legacy_roots(
+        lexical,
+        env=src,
+        target_error_code="RUNS_DIR_SYMLINK_BLOCKED",
+    )
+
+    if _find_symlink_component(lexical, error_code="RUNS_DIR_SYMLINK_BLOCKED") is not None:
         _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
 
     st, io_err = _safe_lstat_optional(lexical)
@@ -450,6 +610,7 @@ def validate_runs_dir_readonly(
     return lexical
 
 
+@_guard_public_api_zero_leak
 def validate_report_out_path(
     report_out: str | Path,
     *,
@@ -458,19 +619,24 @@ def validate_report_out_path(
 ) -> Path:
     """Enforce 4-step path containment and non-overwrite guard on ``--report-out`` before scanning."""
     src = env if env is not None else os.environ
+    if not isinstance(report_out, (str, Path)):
+        _raise_contract_error("REPORT_OUT_INVALID")
     raw_str = str(report_out)
     if raw_str.strip() == "" or "\x00" in raw_str:
         _raise_contract_error("REPORT_OUT_INVALID")
 
-    lexical_out = Path(os.path.abspath(os.path.expanduser(raw_str)))
+    lexical_out = _safe_lexical_abspath(raw_str, error_code="REPORT_OUT_INVALID")
 
-    # Step (a): per-segment symlink refusal (exempting OS root ancestor aliases like /var and /tmp).
-    if _find_symlink_component(lexical_out) is not None:
+    # Step (a): per-segment os.lstat symlink refusal FIRST (immediately catches leaf/ancestor/cyclic symlinks).
+    if _find_symlink_component(lexical_out, error_code="REPORT_OUT_SYMLINK_BLOCKED") is not None:
+        _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
+    if _has_symlink_cycle_lstat(lexical_out):
         _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
 
     # Step (b): bidirectional disjointness against runs_dir (lexical, symlink-mapped, realpath, and inode).
-    out_cands = _expanded_candidate_paths(raw_str)
-    runs_cands = _expanded_candidate_paths(str(runs_dir))
+    validated_runs = validate_runs_dir_readonly(runs_dir, env=src)
+    out_cands = _expanded_candidate_paths(lexical_out, error_code="REPORT_OUT_SYMLINK_BLOCKED")
+    runs_cands = _expanded_candidate_paths(validated_runs, error_code="RUNS_DIR_SYMLINK_BLOCKED")
     for oc in out_cands:
         for rc in runs_cands:
             if _paths_overlap(oc, rc):
@@ -483,7 +649,11 @@ def validate_report_out_path(
         _raise_contract_error("REPORT_OUT_OVERLAPS_RUNS_DIR")
 
     # Step (c): bidirectional disjointness against /opt/emulatrx-preview and EMULATRX_FORBIDDEN_LEGACY_ROOTS.
-    _assert_not_overlapping_legacy_roots(lexical_out, env=src)
+    _assert_not_overlapping_legacy_roots(
+        lexical_out,
+        env=src,
+        target_error_code="REPORT_OUT_SYMLINK_BLOCKED",
+    )
 
     # Step (d): parent must already exist as a regular directory; target must not exist.
     parent = lexical_out.parent
@@ -501,44 +671,104 @@ def validate_report_out_path(
     if out_io_err:
         _raise_contract_error("REPORT_WRITE_FAILED")
     if out_st is not None:
+        if stat.S_ISLNK(out_st.st_mode):
+            _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
         _raise_contract_error("OUTPUT_EXISTS")
     return lexical_out
 
 
-def write_exclusive_0600_report(out_path: Path, payload_bytes: bytes) -> None:
+@_guard_public_api_zero_leak
+def write_exclusive_0600_report(
+    out_path: str | Path,
+    payload_bytes: bytes,
+    *,
+    runs_dir: str | Path | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
     """Create ``out_path`` exclusively with ``0600`` permissions and ``fsync`` (zero temp files / unlinks)."""
-    out_st, out_io_err = _safe_lstat_optional(out_path)
+    src = env if env is not None else os.environ
+    if not isinstance(out_path, (str, Path)):
+        _raise_contract_error("REPORT_OUT_INVALID")
+    raw_out = str(out_path)
+    if raw_out.strip() == "" or "\x00" in raw_out:
+        _raise_contract_error("REPORT_OUT_INVALID")
+    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
+        _raise_contract_error("REPORT_WRITE_FAILED")
+
+    lexical_out = _safe_lexical_abspath(raw_out, error_code="REPORT_OUT_INVALID")
+    if _find_symlink_component(lexical_out, error_code="REPORT_OUT_SYMLINK_BLOCKED") is not None:
+        _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
+    if _has_symlink_cycle_lstat(lexical_out):
+        _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
+
+    if runs_dir is not None:
+        validated_runs = validate_runs_dir_readonly(runs_dir, env=src)
+        validate_report_out_path(lexical_out, runs_dir=validated_runs, env=src)
+    else:
+        _assert_not_overlapping_legacy_roots(
+            lexical_out,
+            env=src,
+            target_error_code="REPORT_OUT_SYMLINK_BLOCKED",
+        )
+
+    parent = lexical_out.parent
+    parent_st, parent_io_err = _safe_lstat_optional(parent)
+    if parent_io_err:
+        _raise_contract_error("REPORT_WRITE_FAILED")
+    if parent_st is None or not os.path.isdir(parent):
+        _raise_contract_error("OUTPUT_PARENT_MISSING")
+
+    out_st, out_io_err = _safe_lstat_optional(lexical_out)
     if out_io_err:
         _raise_contract_error("REPORT_WRITE_FAILED")
     if out_st is not None:
+        if stat.S_ISLNK(out_st.st_mode):
+            _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
         _raise_contract_error("OUTPUT_EXISTS")
+
+    raw_bytes = bytes(payload_bytes)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    open_err_code: str | None = None
+    fd = -1
     try:
-        fd = os.open(out_path, flags, 0o600)
+        fd = os.open(lexical_out, flags, 0o600)
     except FileExistsError:
-        _raise_contract_error("OUTPUT_EXISTS")
-    except OSError:
-        _raise_contract_error("REPORT_WRITE_FAILED")
+        open_err_code = "OUTPUT_EXISTS"
+    except OSError as exc:
+        open_err_code = "REPORT_OUT_SYMLINK_BLOCKED" if exc.errno == errno.ELOOP else "REPORT_WRITE_FAILED"
+    if open_err_code is not None:
+        _raise_contract_error(open_err_code)
+
+    write_err_code: str | None = None
     try:
         try:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            view = memoryview(payload_bytes)
+            view = memoryview(raw_bytes)
             written = 0
-            while written < len(payload_bytes):
+            while written < len(raw_bytes):
                 n = os.write(fd, view[written:])
                 if n <= 0:
-                    _raise_contract_error("REPORT_WRITE_FAILED")
+                    write_err_code = "REPORT_WRITE_FAILED"
+                    break
                 written += n
-            os.fsync(fd)
-        except ContractError:
-            raise
+            if write_err_code is None:
+                os.fsync(fd)
         except OSError:
-            _raise_contract_error("REPORT_WRITE_FAILED")
+            write_err_code = "REPORT_WRITE_FAILED"
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            write_err_code = write_err_code or "REPORT_WRITE_FAILED"
+    if write_err_code is not None:
+        _raise_contract_error(write_err_code)
 
 
+write_dryrun_report_exclusive = write_exclusive_0600_report
+
+
+@_guard_public_api_zero_leak
 def validate_strict_cli_namespace(
     raw_ns: object,
     *,
@@ -554,6 +784,7 @@ def validate_strict_cli_namespace(
     return raw_ns
 
 
+@_guard_public_api_zero_leak
 def resolve_audit_salt(
     *,
     audit_salt_file: str | Path | None = None,
@@ -563,11 +794,18 @@ def resolve_audit_salt(
     src = env if env is not None else os.environ
     raw_path: str | None
     if audit_salt_file is not None:
+        if not isinstance(audit_salt_file, (str, Path)):
+            _raise_contract_error("AUDIT_SALT_INVALID")
         raw_path = str(audit_salt_file)
     else:
         raw_path = src.get("EMULATRX_AUDIT_SALT_FILE")
 
     if raw_path is None or raw_path == "":
+        # Still validate EMULATRX_FORBIDDEN_LEGACY_ROOTS if configured so malformed/cyclic legacy roots fail closed.
+        for forb_str in forbidden_legacy_roots(env=src):
+            if "\x00" in forb_str:
+                _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
+            _expanded_candidate_paths(forb_str, error_code="FORBIDDEN_LEGACY_ROOT_OVERLAP")
         ephemeral = secrets.token_hex(32)
         fp = hashlib.sha256(b"emulatrx-salt-fp:" + ephemeral.encode("utf-8")).hexdigest()[:16]
         return ephemeral, "ephemeral_dry_run", fp
@@ -575,10 +813,18 @@ def resolve_audit_salt(
     if raw_path.strip() == "" or "\x00" in raw_path:
         _raise_contract_error("AUDIT_SALT_INVALID")
 
-    _assert_not_overlapping_legacy_roots(raw_path, env=src)
-    lexical = Path(os.path.abspath(os.path.expanduser(raw_path)))
-    if os.path.islink(lexical) or _find_symlink_component(lexical) is not None:
+    lexical = _safe_lexical_abspath(raw_path, error_code="AUDIT_SALT_INVALID")
+    # Per-segment os.lstat symlink refusal FIRST (immediately catches cyclic symlinks before resolve()).
+    if _find_symlink_component(lexical, error_code="AUDIT_SALT_INVALID") is not None:
         _raise_contract_error("AUDIT_SALT_INVALID")
+    if _has_symlink_cycle_lstat(lexical):
+        _raise_contract_error("AUDIT_SALT_INVALID")
+
+    _assert_not_overlapping_legacy_roots(
+        lexical,
+        env=src,
+        target_error_code="AUDIT_SALT_INVALID",
+    )
 
     st, io_err = _safe_lstat_optional(lexical)
     if io_err or st is None:
@@ -590,16 +836,21 @@ def resolve_audit_salt(
     if imode not in (0o400, 0o600) or (imode & 0o177) != 0:
         _raise_contract_error("AUDIT_SALT_INVALID")
 
+    raw_bytes: bytes | None = None
     try:
         with lexical.open("rb") as stream:
             raw_bytes = stream.read(1025)
     except OSError:
+        raw_bytes = None
+    if raw_bytes is None or len(raw_bytes) > 1024:
         _raise_contract_error("AUDIT_SALT_INVALID")
-    if len(raw_bytes) > 1024:
-        _raise_contract_error("AUDIT_SALT_INVALID")
+
+    decoded: str | None = None
     try:
         decoded = raw_bytes.decode("ascii")
     except UnicodeDecodeError:
+        decoded = None
+    if decoded is None:
         _raise_contract_error("AUDIT_SALT_INVALID")
 
     if decoded.endswith("\r\n"):
@@ -621,7 +872,10 @@ def resolve_audit_salt(
 
     salt_inode = (int(st.st_dev), int(st.st_ino))
     for other_file_env in ("EMULATRX_WEB_PASSWORD_FILE", "EMULATRX_MCP_TOKEN_FILE"):
-        other_fpath = src.get(other_file_env, "").strip()
+        raw_other = src.get(other_file_env, "")
+        if "\x00" in str(raw_other):
+            _raise_contract_error("AUDIT_SALT_INVALID")
+        other_fpath = str(raw_other).strip()
         if other_fpath:
             ost, o_err = _safe_lstat_optional(Path(other_fpath))
             if not o_err and ost is not None and (int(ost.st_dev), int(ost.st_ino)) == salt_inode:
@@ -666,6 +920,7 @@ def _parse_strict_json_object_text(text: str) -> dict[str, Any] | None:
     return parsed
 
 
+@_guard_public_api_zero_leak
 def resolve_retention_pause_state(env: dict[str, str] | None = None) -> tuple[bool, bool, list[str]]:
     """Hot-read ``EMULATRX_RETENTION_PAUSED`` and ``EMULATRX_RETENTION_CONTROL_FILE`` (fail-closed -> True)."""
     src = env if env is not None else os.environ
@@ -689,61 +944,71 @@ def resolve_retention_pause_state(env: dict[str, str] | None = None) -> tuple[bo
 
     raw_ctrl_path = src.get("EMULATRX_RETENTION_CONTROL_FILE")
     if raw_ctrl_path is not None and str(raw_ctrl_path) != "":
-        if str(raw_ctrl_path).strip() == "" or "\x00" in str(raw_ctrl_path):
+        ctrl_raw_s = str(raw_ctrl_path)
+        if ctrl_raw_s.strip() == "" or "\x00" in ctrl_raw_s:
+            _raise_contract_error("CONTROL_FILE_PATH_INVALID")
+        ctrl_lex = _safe_lexical_abspath(ctrl_raw_s, error_code="CONTROL_FILE_PATH_INVALID")
+        if _find_symlink_component(ctrl_lex, error_code="CONTROL_FILE_PATH_INVALID") is not None:
+            _raise_contract_error("CONTROL_FILE_PATH_INVALID")
+        if _has_symlink_cycle_lstat(ctrl_lex):
+            _raise_contract_error("CONTROL_FILE_PATH_INVALID")
+        _assert_not_overlapping_legacy_roots(
+            ctrl_lex,
+            env=src,
+            target_error_code="CONTROL_FILE_PATH_INVALID",
+        )
+        cst, c_io_err = _safe_lstat_optional(ctrl_lex)
+        if cst is not None and stat.S_ISLNK(cst.st_mode):
+            _raise_contract_error("CONTROL_FILE_PATH_INVALID")
+        if c_io_err or cst is None:
             paused = True
             invalid_fail_closed = True
             reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
         else:
-            ctrl_lex = Path(os.path.abspath(os.path.expanduser(str(raw_ctrl_path))))
-            cst, c_io_err = _safe_lstat_optional(ctrl_lex)
-            if _find_symlink_component(ctrl_lex) is not None or c_io_err or cst is None:
+            ctrl_obj: dict[str, Any] | None = None
+            if stat.S_ISREG(cst.st_mode) and cst.st_size <= 65536:
+                try:
+                    ctrl_obj = _parse_strict_json_object_text(ctrl_lex.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError):
+                    ctrl_obj = None
+            if ctrl_obj is None:
                 paused = True
                 invalid_fail_closed = True
                 reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
             else:
-                ctrl_obj: dict[str, Any] | None = None
-                if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode) and cst.st_size <= 65536:
-                    try:
-                        ctrl_obj = _parse_strict_json_object_text(ctrl_lex.read_text(encoding="utf-8"))
-                    except (OSError, UnicodeError):
-                        ctrl_obj = None
-                if ctrl_obj is None:
-                    paused = True
-                    invalid_fail_closed = True
-                    reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
-                else:
-                    if "paused" in ctrl_obj and ctrl_obj["paused"] is not None:
-                        pval = ctrl_obj["paused"]
-                        if pval is True:
-                            paused = True
-                            if "RETENTION_PAUSED" not in reasons:
-                                reasons.append("RETENTION_PAUSED")
-                        elif pval is False:
-                            pass
-                        elif isinstance(pval, str) and pval.strip().lower() in _STRICT_BOOL_TRUE:
-                            paused = True
-                            if "RETENTION_PAUSED" not in reasons:
-                                reasons.append("RETENTION_PAUSED")
-                        elif isinstance(pval, str) and pval.strip().lower() in _STRICT_BOOL_FALSE:
-                            pass
-                        else:
-                            paused = True
-                            invalid_fail_closed = True
-                            reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
-                    if "dry_run" in ctrl_obj and ctrl_obj["dry_run"] is not None:
-                        dval = ctrl_obj["dry_run"]
-                        valid_dry = isinstance(dval, bool) or (
-                            isinstance(dval, str)
-                            and dval.strip().lower() in (_STRICT_BOOL_TRUE | _STRICT_BOOL_FALSE)
-                        )
-                        if not valid_dry:
-                            paused = True
-                            invalid_fail_closed = True
-                            reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
+                if "paused" in ctrl_obj and ctrl_obj["paused"] is not None:
+                    pval = ctrl_obj["paused"]
+                    if pval is True:
+                        paused = True
+                        if "RETENTION_PAUSED" not in reasons:
+                            reasons.append("RETENTION_PAUSED")
+                    elif pval is False:
+                        pass
+                    elif isinstance(pval, str) and pval.strip().lower() in _STRICT_BOOL_TRUE:
+                        paused = True
+                        if "RETENTION_PAUSED" not in reasons:
+                            reasons.append("RETENTION_PAUSED")
+                    elif isinstance(pval, str) and pval.strip().lower() in _STRICT_BOOL_FALSE:
+                        pass
+                    else:
+                        paused = True
+                        invalid_fail_closed = True
+                        reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
+                if "dry_run" in ctrl_obj and ctrl_obj["dry_run"] is not None:
+                    dval = ctrl_obj["dry_run"]
+                    valid_dry = isinstance(dval, bool) or (
+                        isinstance(dval, str)
+                        and dval.strip().lower() in (_STRICT_BOOL_TRUE | _STRICT_BOOL_FALSE)
+                    )
+                    if not valid_dry:
+                        paused = True
+                        invalid_fail_closed = True
+                        reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
 
     return paused, invalid_fail_closed, reasons
 
 
+@_guard_public_api_zero_leak
 def is_retention_paused(env: dict[str, str] | None = None) -> bool:
     """Return True whenever retention is hot-paused or fails closed due to malformed pause configuration."""
     paused, _invalid, _reasons = resolve_retention_pause_state(env=env)
@@ -831,9 +1096,12 @@ def _compute_tree_manifest_with_io_state(root_dir: Path) -> tuple[str, int, bool
     return digest.hexdigest(), total_bytes, has_symlink, has_io_error
 
 
-def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, bool]:
+@_guard_public_api_zero_leak
+def compute_tree_manifest_sha256_readonly(root_dir: str | Path) -> tuple[str, int, bool]:
     """Compute deterministic read-only ``(tree_manifest_sha256, total_regular_bytes, has_symlink)``."""
-    sha, total_bytes, has_sym, _has_io = _compute_tree_manifest_with_io_state(root_dir)
+    if not isinstance(root_dir, (str, Path)) or "\x00" in str(root_dir):
+        _raise_contract_error("RUNS_DIR_INVALID")
+    sha, total_bytes, has_sym, _has_io = _compute_tree_manifest_with_io_state(Path(root_dir))
     return sha, total_bytes, has_sym
 
 
@@ -1002,8 +1270,9 @@ def _approved_artifact_names_readonly(
     return [name for name in candidates if _is_contained_regular_file_readonly(run_dir, name)]
 
 
+@_guard_public_api_zero_leak
 def compute_scope_a_handback_state_readonly(
-    run_dir: Path,
+    run_dir: str | Path,
     run_id: str,
     namespace: str,
     status: dict[str, Any],
@@ -1011,6 +1280,14 @@ def compute_scope_a_handback_state_readonly(
     env: dict[str, str] | None = None,
 ) -> tuple[str, str | None]:
     """Compute ``(handback_state, current_manifest_sha256)`` matching ``TTERunner.get_handback_status``."""
+    lexical_run_dir = _safe_lexical_abspath(run_dir, error_code="RUNS_DIR_INVALID")
+    if _find_symlink_component(lexical_run_dir, error_code="RUNS_DIR_SYMLINK_BLOCKED") is not None:
+        _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
+    if _has_symlink_cycle_lstat(lexical_run_dir):
+        _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
+    run_dir = lexical_run_dir
+    if not isinstance(status, dict):
+        _raise_contract_error("INTERNAL_DRYRUN_ERROR")
     state = status.get("state")
     if state in INFLIGHT_STATES:
         return "not_ready", None
@@ -2951,12 +3228,11 @@ def _discover_namespaces_readonly(
 
 def _assert_report_zero_pii_and_zero_paths(serialized_utf8: bytes) -> None:
     """Hard output invariant: report JSON must contain zero '/' path separators and zero 'SYN-' tokens."""
-    if b"/" in serialized_utf8:
-        raise RuntimeError("ZERO_PII_REPORT_VIOLATION: output JSON contains forbidden path character")
-    if b"SYN-" in serialized_utf8:
-        raise RuntimeError("ZERO_PII_REPORT_VIOLATION: output JSON contains forbidden subject token prefix")
+    if b"/" in serialized_utf8 or b"SYN-" in serialized_utf8:
+        _raise_contract_error("ZERO_PII_REPORT_VIOLATION")
 
 
+@_guard_public_api_zero_leak
 def serialize_dryrun_report(report: dict[str, Any]) -> bytes:
     """Serialize an ``emulatrx-retention-dryrun-report-v1`` dictionary and assert Zero-PII / Zero-path rules."""
     encoded = (json.dumps(report, ensure_ascii=False, sort_keys=False, indent=2, allow_nan=False) + "\n").encode(
@@ -2966,6 +3242,7 @@ def serialize_dryrun_report(report: dict[str, Any]) -> bytes:
     return encoded
 
 
+@_guard_public_api_zero_leak
 def evaluate_retention_dryrun(
     runs_dir: str | Path | None = None,
     *,
@@ -2978,11 +3255,16 @@ def evaluate_retention_dryrun(
     """Run a strictly read-only, zero-write 4-hour retention dry-run evaluation."""
     src = env if env is not None else os.environ
 
+    synth_invalid = False
+    synth_only = False
+    startup_purge_off = True
     try:
         validate_synthetic_instance_env(env=src)
         synth_only = is_synthetic_instance_only(env=src)
         startup_purge_off = is_startup_purge_disabled(env=src)
     except RuntimeError:
+        synth_invalid = True
+    if synth_invalid:
         _raise_contract_error("SYNTHETIC_ISOLATION_VIOLATION")
 
     has_ns = namespace is not None
@@ -3388,7 +3670,7 @@ def main(
         )
         payload_bytes = serialize_dryrun_report(report)
         if validated_out_path is not None:
-            write_exclusive_0600_report(validated_out_path, payload_bytes)
+            write_exclusive_0600_report(validated_out_path, payload_bytes, runs_dir=validated_runs_dir, env=src)
     except ContractError as exc:
         _emit_static_blocked_stderr(exc.code)
         return 2
@@ -3414,6 +3696,7 @@ __all__ = [
     "PENDING_ACK_PROTECT_SECONDS",
     "POLICY_VERSION",
     "RESERVED_ROOT_NAMES",
+    "RetentionDryRunError",
     "SCHEMA_VERSION",
     "SOFT_MAX_RUNS_PER_USER",
     "SOFT_MAX_SESSIONS_PER_USER",
@@ -3434,6 +3717,7 @@ __all__ = [
     "validate_report_out_path",
     "validate_runs_dir_readonly",
     "validate_strict_cli_namespace",
+    "write_dryrun_report_exclusive",
     "write_exclusive_0600_report",
 ]
 

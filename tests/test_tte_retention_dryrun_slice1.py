@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import unittest
 from unittest import mock
 
@@ -29,11 +30,20 @@ from emulatrx_preview.retention_dryrun import (
     ALLOWED_DECISIONS,
     ALLOWED_REASON_CODES,
     POLICY_VERSION,
+    RetentionDryRunError,
     SCHEMA_VERSION,
+    STATIC_ERROR_DETAILS,
+    compute_scope_a_handback_state_readonly,
     evaluate_retention_dryrun,
     hash_object,
     hash_tenant,
+    is_retention_paused,
     main as dryrun_cli_main,
+    resolve_audit_salt,
+    resolve_retention_pause_state,
+    validate_report_out_path,
+    validate_runs_dir_readonly,
+    write_dryrun_report_exclusive,
 )
 from emulatrx_preview.tte_runner import MCP_CHUNK_BYTES, TTERunner
 from emulatrx_preview.user_context import CURRENT_USER_NAMESPACE
@@ -1888,6 +1898,209 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 self.assertEqual(rep_b6_no_ns["summary"]["cross_tenant_candidates"], 0)
                 self.assertEqual(rep_b6_no_ns["objects"][0]["decision"], "FAIL_CLOSED_SKIP")
                 self.assertEqual(rep_b6_no_ns["objects"][0]["reason_code"], "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY")
+
+    def test_syn_neg_6_codex_round2_python_api_cyclic_symlink_and_nul_zero_leak(self) -> None:
+        """Round-2 B3 regression: cyclic symlinks & embedded-NUL paths via Python API raise static unchained errors."""
+        sentinel = "SYN-PATIENT-SECRET-999"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            valid_runs_dir = base / "valid_runs"
+            valid_runs_dir.mkdir(mode=0o700)
+            valid_out_dir = base / "valid_out"
+            valid_out_dir.mkdir(mode=0o700)
+            valid_salt_file = _write_salt_file(base)
+            valid_out_candidate = valid_out_dir / "never_created_report.json"
+
+            snap_before = _snapshot_tree_identity(valid_runs_dir)
+
+            # 1. Self-pointing cyclic symlink containing sentinel.
+            loop_self = base / f"{sentinel}-SELF"
+            os.symlink(str(loop_self), str(loop_self))
+
+            # 2. Two-node mutual symlink cycle containing sentinel.
+            loop_a = base / f"{sentinel}-LOOP-A"
+            loop_b = base / f"{sentinel}-LOOP-B"
+            os.symlink(str(loop_b), str(loop_a))
+            os.symlink(str(loop_a), str(loop_b))
+
+            # 3. Nested child underneath a cyclic symlink containing sentinel.
+            loop_child = loop_self / f"nested-{sentinel}.json"
+
+            # 4. Embedded NUL byte path containing sentinel.
+            nul_path = f"{base}/{sentinel}\x00/secret.json"
+
+            def _assert_zero_leak_static_error(
+                call: object,
+                expected_codes: set[str],
+            ) -> None:
+                assert callable(call)
+                with self.assertRaises(RetentionDryRunError) as ctx:
+                    call()
+                exc = ctx.exception
+                self.assertIsInstance(exc, ContractError)
+                self.assertIn(exc.code, expected_codes)
+                self.assertEqual(exc.args, (STATIC_ERROR_DETAILS[exc.code],))
+                self.assertIsNone(exc.__cause__)
+                self.assertIsNone(exc.__context__)
+                formatted_tb = "".join(traceback.format_exception(exc))
+                for surface in (str(exc), repr(exc), repr(exc.args), formatted_tb):
+                    self.assertEqual(surface.count(sentinel), 0, msg=f"Sentinel leaked in: {surface}")
+                    self.assertEqual(surface.count("SYN-"), 0, msg=f"SYN- prefix leaked in: {surface}")
+                    self.assertEqual(surface.count(str(base)), 0, msg=f"Temp path leaked in: {surface}")
+                    self.assertEqual(surface.count("\x00"), 0, msg=f"NUL byte leaked in: {surface}")
+
+            for bad_input, is_nul in (
+                (loop_self, False),
+                (loop_a, False),
+                (loop_child, False),
+                (nul_path, True),
+            ):
+                expected_runs_codes = {"RUNS_DIR_INVALID"} if is_nul else {"RUNS_DIR_SYMLINK_BLOCKED"}
+                expected_report_codes = {"REPORT_OUT_INVALID"} if is_nul else {"REPORT_OUT_SYMLINK_BLOCKED"}
+
+                # (a) runs_dir via evaluate_retention_dryrun, validate_runs_dir_readonly, write_dryrun_report_exclusive
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: evaluate_retention_dryrun(b, all_namespaces=True, env={}),
+                    expected_runs_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: evaluate_retention_dryrun(
+                        None,
+                        all_namespaces=True,
+                        env={"EMULATRX_RUNS_DIR": str(b)},
+                    ),
+                    expected_runs_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: validate_runs_dir_readonly(b, env={}),
+                    expected_runs_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: write_dryrun_report_exclusive(
+                        valid_out_candidate,
+                        b"{}\n",
+                        runs_dir=b,
+                        env={},
+                    ),
+                    expected_runs_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: compute_scope_a_handback_state_readonly(
+                        b,
+                        _hex32(1, "6"),
+                        "default",
+                        {"state": "completed"},
+                        env={},
+                    ),
+                    expected_runs_codes,
+                )
+
+                # (b) audit_salt_file via resolve_audit_salt & evaluate_retention_dryrun
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: resolve_audit_salt(audit_salt_file=b, env={}),
+                    {"AUDIT_SALT_INVALID"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: resolve_audit_salt(env={"EMULATRX_AUDIT_SALT_FILE": str(b)}),
+                    {"AUDIT_SALT_INVALID"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: evaluate_retention_dryrun(
+                        valid_runs_dir,
+                        all_namespaces=True,
+                        audit_salt_file=b,
+                        env={},
+                    ),
+                    {"AUDIT_SALT_INVALID"},
+                )
+
+                # (c) report_out via write_dryrun_report_exclusive & validate_report_out_path
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: write_dryrun_report_exclusive(
+                        b,
+                        b"{}\n",
+                        runs_dir=valid_runs_dir,
+                        env={},
+                    ),
+                    expected_report_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: write_dryrun_report_exclusive(b, b"{}\n", env={}),
+                    expected_report_codes,
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: validate_report_out_path(b, runs_dir=valid_runs_dir, env={}),
+                    expected_report_codes,
+                )
+
+                # (d) EMULATRX_FORBIDDEN_LEGACY_ROOTS via evaluate_retention_dryrun, resolve_audit_salt, write_dryrun_report_exclusive
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: evaluate_retention_dryrun(
+                        valid_runs_dir,
+                        all_namespaces=True,
+                        env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(b)},
+                    ),
+                    {"FORBIDDEN_LEGACY_ROOT_OVERLAP"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: resolve_audit_salt(
+                        env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(b)},
+                    ),
+                    {"FORBIDDEN_LEGACY_ROOT_OVERLAP"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: resolve_audit_salt(
+                        audit_salt_file=valid_salt_file,
+                        env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(b)},
+                    ),
+                    {"FORBIDDEN_LEGACY_ROOT_OVERLAP"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: write_dryrun_report_exclusive(
+                        valid_out_candidate,
+                        b"{}\n",
+                        runs_dir=valid_runs_dir,
+                        env={"EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(b)},
+                    ),
+                    {"FORBIDDEN_LEGACY_ROOT_OVERLAP"},
+                )
+
+                # (e) EMULATRX_RETENTION_CONTROL_FILE via evaluate_retention_dryrun & resolve_retention_pause_state
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: evaluate_retention_dryrun(
+                        valid_runs_dir,
+                        all_namespaces=True,
+                        env={"EMULATRX_RETENTION_CONTROL_FILE": str(b)},
+                    ),
+                    {"CONTROL_FILE_PATH_INVALID"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: resolve_retention_pause_state(
+                        env={"EMULATRX_RETENTION_CONTROL_FILE": str(b)},
+                    ),
+                    {"CONTROL_FILE_PATH_INVALID"},
+                )
+                _assert_zero_leak_static_error(
+                    lambda b=bad_input: is_retention_paused(
+                        env={"EMULATRX_RETENTION_CONTROL_FILE": str(b)},
+                    ),
+                    {"CONTROL_FILE_PATH_INVALID"},
+                )
+
+            # (f) Outer public-API catch-all guard: even an unexpected internal RuntimeError with sentinel text is scrubbed
+            # and unchained (`__cause__ is None` and `__context__ is None`).
+            with mock.patch(
+                "emulatrx_preview.retention_dryrun._discover_namespaces_readonly",
+                side_effect=RuntimeError(f"Symlink loop from '{base}/{sentinel}'"),
+            ):
+                _assert_zero_leak_static_error(
+                    lambda: evaluate_retention_dryrun(valid_runs_dir, all_namespaces=True, env={}),
+                    {"INTERNAL_DRYRUN_ERROR"},
+                )
+
+            self.assertFalse(valid_out_candidate.exists())
+            self.assertEqual(snap_before, _snapshot_tree_identity(valid_runs_dir))
 
 
 if __name__ == "__main__":
