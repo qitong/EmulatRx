@@ -31,6 +31,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v
       - name: Test clinician one-page executive dossier export, benchmark refresh, and MCP handback
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_executive_dossier.py' -v
+      - name: Test model-free analytical 2D Ding & VanderWeele tipping-point contour (S1-Slice 1)
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tipping_point_contour.py' -v
   arm64-image:
     runs-on: ubuntu-24.04-arm
     steps:

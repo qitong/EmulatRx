@@ -25,15 +25,21 @@ from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte import (
     EXECUTIVE_DOSSIER_ALIASES,
     EXECUTIVE_DOSSIER_FILENAME,
+    TIPPING_CONTOUR_ARTIFACTS,
+    TIPPING_CONTOUR_JSON_FILENAME,
+    TIPPING_CONTOUR_SVG_FILENAME,
     assert_executive_dossier_enabled,
+    assert_tipping_contour_enabled,
     attach_executive_dossier_to_bundle_dir,
     attach_protocol_documents_to_bundle_dir,
+    attach_tipping_contour_to_bundle_dir,
     build_simulated_protocol_and_dgp,
     diagnose_cohort,
     generate_synthetic_cohort,
     ingest_user_cohort,
     interpret_cohort_profile,
     is_executive_dossier_enabled,
+    is_tipping_contour_enabled,
     profile_cohort_dataframe,
     read_tabular_cohort_bytes,
     recommend_column_mapping,
@@ -917,6 +923,7 @@ class TTERunner:
                     shutil.copyfile(item, target)
             attach_protocol_documents_to_bundle_dir(staging)
             if gate_status == "passed":
+                attach_tipping_contour_to_bundle_dir(staging, compact_manifests=True)
                 if (staging / "ccw_preview_report.html").is_file():
                     shutil.copyfile(staging / "ccw_preview_report.html", staging / "report.html")
                 if (staging / "curves" / "ccw_cif_curves.csv").is_file():
@@ -1801,6 +1808,7 @@ class TTERunner:
             }
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
             if status["gate_status"] == "passed":
+                attach_tipping_contour_to_bundle_dir(path, status_override=status)
                 self._publish_synthetic_report(path, status)
             attach_executive_dossier_to_bundle_dir(path, status_override=status)
 
@@ -1879,6 +1887,9 @@ class TTERunner:
                     shutil.copyfile(bundle_dir / "audit_report.md", path / "audit_report.md")
                 if (bundle_dir / "estimates.json").is_file():
                     shutil.copyfile(bundle_dir / "estimates.json", path / "estimates.json")
+                for tip_name in (TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME):
+                    if (bundle_dir / tip_name).is_file():
+                        shutil.copyfile(bundle_dir / tip_name, path / tip_name)
                 self._write_combined_cif_curves_csv(bundle_dir / "curves", path / "cif_curves.csv")
 
             finished_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1988,6 +1999,9 @@ class TTERunner:
                     shutil.copyfile(bundle_dir / "audit_report.md", path / "audit_report.md")
                 if (bundle_dir / "estimates.json").is_file():
                     shutil.copyfile(bundle_dir / "estimates.json", path / "estimates.json")
+                for tip_name in (TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME):
+                    if (bundle_dir / tip_name).is_file():
+                        shutil.copyfile(bundle_dir / tip_name, path / tip_name)
                 self._write_combined_cif_curves_csv(bundle_dir / "curves", path / "cif_curves.csv")
 
             finished_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -2167,7 +2181,12 @@ class TTERunner:
 
         kind = status.get("kind", "synthetic_tte")
         if kind == "grace_period_ccw":
-            return {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
+            ccw_out = {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
+            if status.get("gate_status") == "passed" and is_tipping_contour_enabled() and (path / "ccw_estimates.json").is_file():
+                ccw_est = json.loads((path / "ccw_estimates.json").read_text(encoding="utf-8"))
+                if ccw_est.get("tipping_point_sensitivity") is not None:
+                    ccw_out["tipping_point_sensitivity"] = ccw_est["tipping_point_sensitivity"]
+            return ccw_out
         if kind == "synthetic_tte":
             diagnostic = json.loads((path / "diagnostics" / "diagnostics_summary.json").read_text(encoding="utf-8"))
             _, screening_attrition = _csv_rows(path / "screen" / "eligibility_attrition.csv", limit=30)
@@ -2187,11 +2206,15 @@ class TTERunner:
             }
             if status["gate_status"] == "passed":
                 estimates = json.loads((path / "estimates" / "estimates.json").read_text(encoding="utf-8"))
-                result["estimates"] = {
+                est_summary = {
                     "co_presented_comparison_table": estimates["co_presented_comparison_table"],
                     "arm_cif_summaries": estimates["arm_cif_summaries"],
                     "methodological_warnings": estimates["methodological_warnings"],
                 }
+                if is_tipping_contour_enabled() and estimates.get("tipping_point_sensitivity") is not None:
+                    est_summary["tipping_point_sensitivity"] = estimates["tipping_point_sensitivity"]
+                    result["tipping_point_sensitivity"] = estimates["tipping_point_sensitivity"]
+                result["estimates"] = est_summary
             return result
 
         # Dual-mode bundle (`simulated_cohort_tte` or `user_cohort_tte`)
@@ -2232,7 +2255,11 @@ class TTERunner:
         }
         if status["gate_status"] == "passed":
             estimates = json.loads((bdir / "estimates.json").read_text(encoding="utf-8"))
+            if not is_tipping_contour_enabled() and "tipping_point_sensitivity" in estimates:
+                estimates = {k: v for k, v in estimates.items() if k != "tipping_point_sensitivity"}
             result["estimates"] = estimates
+            if is_tipping_contour_enabled() and estimates.get("tipping_point_sensitivity") is not None:
+                result["tipping_point_sensitivity"] = estimates["tipping_point_sensitivity"]
             result["curve_series"] = _read_curve_series(bdir / "curves")
             result["audit_report_markdown"] = (bdir / "audit_report.md").read_text(encoding="utf-8")
         return result
@@ -2248,6 +2275,7 @@ class TTERunner:
             return []
         kind = status.get("kind", "synthetic_tte")
         dossier_on = is_executive_dossier_enabled()
+        tipping_on = is_tipping_contour_enabled()
         if kind == "grace_period_ccw":
             names = [
                 "status.json",
@@ -2255,6 +2283,7 @@ class TTERunner:
                 "protocol_document.md",
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
+                *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
                 "report.html",
                 "ccw_estimates.json",
                 "ccw_preview_report.html",
@@ -2275,6 +2304,7 @@ class TTERunner:
                 "protocol_document.md",
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
+                *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
                 "report.html",
                 "audit_report.md",
                 "estimates.json",
@@ -2315,6 +2345,7 @@ class TTERunner:
         candidates = [
             "benchmark_result.json",
             *(["clinician_executive_dossier.html"] if dossier_on else []),
+            *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
             "dualmode_report.html",
             "report.html",
             "protocol_document.md",
@@ -2330,6 +2361,14 @@ class TTERunner:
             "bundle/protocol_document.md",
             "bundle/protocol_document.html",
             *(["bundle/clinician_executive_dossier.html"] if dossier_on else []),
+            *(
+                [
+                    f"bundle/{TIPPING_CONTOUR_JSON_FILENAME}",
+                    f"bundle/{TIPPING_CONTOUR_SVG_FILENAME}",
+                ]
+                if tipping_on
+                else []
+            ),
             "bundle/ingest_manifest.json",
             "bundle/ingest_attrition.csv",
             "bundle/dgp_truth.json",
@@ -2496,6 +2535,8 @@ class TTERunner:
         if name in EXECUTIVE_DOSSIER_ALIASES:
             assert_executive_dossier_enabled()
             name = EXECUTIVE_DOSSIER_FILENAME
+        if name in TIPPING_CONTOUR_ARTIFACTS:
+            assert_tipping_contour_enabled()
         candidate = run_dir / name
         resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):

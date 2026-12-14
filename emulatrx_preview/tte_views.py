@@ -6,6 +6,11 @@ from itertools import islice
 import json
 from pathlib import Path
 
+from emulatrx_tte.tipping_point import (
+    extract_tipping_contour_from_estimates,
+    is_tipping_contour_enabled,
+    render_tipping_point_contour_html_card,
+)
 from .web_protocol import default_fields, FIELD_NAMES, OPERATORS, VARIABLE_LABELS
 
 
@@ -361,6 +366,13 @@ def report_view(result, root):
                       "<h2>五、各时点对比估计</h2>", comparison_table(result),
                       "<p>RD 为指定时点累计发生率差，RR(CIF) 为累计发生率比；sHR 和 csHR 使用不同风险集，"
                       "必须与目标和竞争事件 CIF 一起阅读。</p>"])
+        if is_tipping_contour_enabled():
+            tip_contour = extract_tipping_contour_from_estimates(result["estimates"], strict=False)
+            if tip_contour is not None:
+                parts.append(
+                    "<h3>未测混杂二维临界翻转等高线矩阵（纯解析 Ding &amp; VanderWeele · S1-Slice 1）</h3>"
+                    + render_tipping_point_contour_html_card(tip_contour)
+                )
     else:
         parts.append("<div class='error'><strong>诊断门禁未通过，不生成估计。</strong>"
                      + gate_failure_view(diagnostic, result["normalized_protocol"]) + "</div>")
@@ -460,6 +472,13 @@ def result_view(result, root):
         parts.append("<h2 id='estimates'>6 · 指定时点对比估计</h2>")
         parts.append(comparison_table(result))
         parts.append("<p>sHR 与 csHR 描述不同的风险集；所有数值仅来自合成基准，不能解释为真实治疗效果。Bootstrap 区间固定已估计的基线倾向权重，不包含重新拟合倾向模型的不确定性。</p>")
+        if is_tipping_contour_enabled():
+            tip_contour = extract_tipping_contour_from_estimates(result["estimates"], strict=False)
+            if tip_contour is not None:
+                parts.append(
+                    "<h3>未测混杂二维临界翻转等高线矩阵（纯解析 Ding &amp; VanderWeele · S1-Slice 1）</h3>"
+                    + render_tipping_point_contour_html_card(tip_contour)
+                )
         warnings = result["estimates"]["methodological_warnings"]
         parts.append("<h3>方法限制与警示</h3>" + warning_view(
             warnings, result["estimates"]["co_presented_comparison_table"]))

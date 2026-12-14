@@ -511,6 +511,8 @@ def inspect_synthetic_run_dir(
             "protocol_document.md",
             "protocol_document.html",
             "clinician_executive_dossier.html",
+            "tipping_point_contour.json",
+            "tipping_point_contour.svg",
             "audit_report.md",
             "estimates.json",
             "cif_curves.csv",

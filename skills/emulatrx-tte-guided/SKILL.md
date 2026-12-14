@@ -126,7 +126,7 @@ description: Guide clinical researchers and medical trainees step by step throug
   3. **第三阶 · 完整目标试验模拟（`tier_3_target_trial_emulation`）+ 额外受控偏倚白话归因（`what_tte_controlled_beyond_psm`）**：
      - 并列汇报核心评估时点绝对风险差 `RD_1(t)`、相对风险比 `RR_CIF_1(t)` [95% CI]、Fine–Gray `sHR`、主要事件与竞争事件原因特异 `csHR_1` / `csHR_2` 及竞争事件累积发生率 `CIF_2(t)`（警惕竞争死亡升高导致 `sHR < 1` 的假象）；
      - 用 `what_tte_controlled_beyond_psm` 向临床研究者白话解释完整 TTE 相比常规 1:1 PSM 额外消除了哪些偏倚；
-     - 报告基于 `RR_CIF` 的未测混杂敏感性 **E-value**（点估计与近零界置信限）与 **模式分级证据边界声明**（`evidence_boundary_notice`）。
+     - 报告基于 `RR_CIF` 的未测混杂敏感性 **E-value**（点估计与近零界置信限）、**纯解析 Ding & VanderWeele 二维临界翻转等高线摘要**（`tipping_point_sensitivity`，强调高 E-value 绝不证明无未测混杂、不含已测协变量经验标尺 `S1-Slice 1` 边界，若 `ci_crosses_null == true` 明确说明 95% CI 已包含无效值 1.0）与 **模式分级证据边界声明**（`evidence_boundary_notice`）。
 
 ---
 
@@ -143,6 +143,6 @@ description: Guide clinical researchers and medical trainees step by step throug
     2. `protocol_document.md` 与 `protocol_document.html`（最终执行版中文《TTE 临床研究设计方案》，门禁通过与阻断运行均提供）；
     3. `report.html`（或双轨模式下的 `dualmode_report.html`：离线自包含可视化总览报告，门禁通过时均统一开放 `report.html` 导出，无外链资源，含 CIF 阶梯图、Love Plot 与重叠分布）；
     4. `audit_report.md`（三阶去偏对比与方法学边界文字审计报告，门禁通过时产出）；
-    5. `estimates.json`（静态/地标，或宽限期 CCW 下的 `ccw_estimates.json`）与 `cif_curves.csv`（累积发生率曲线数据表，仅门禁通过时产出；门禁阻断时严格不生成点估计文件）；
-    6. `run_manifest.json`（统一根级密码学哈希清单：门禁通过与阻断运行均产出，`output_sha256` 完整覆盖 `clinician_executive_dossier.html`、`protocol_document.md`、`protocol_document.html` 及本次实际落盘的 `report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 等产物，逐字节核对本地 SHA-256 与清单 `output_sha256` / `get_tte_artifact_manifest` 100% 一致后调用 `acknowledge_tte_handback` 并向使用者输出归档摘要）。
+    5. `estimates.json`（静态/地标，或宽限期 CCW 下的 `ccw_estimates.json`）、`cif_curves.csv` 以及 `tipping_point_contour.json` / `tipping_point_contour.svg`（无模型假设纯解析二维 `(RR_UD, RR_UY)` 临界翻转等高线数据与矢量图，仅在门禁通过且具备正比率估计时产出；门禁阻断 `exit 3` 时严格零渲染、不生成点估计与翻转等高线文件）；
+    6. `run_manifest.json`（统一根级密码学哈希清单：门禁通过与阻断运行均产出，`output_sha256` 完整覆盖 `clinician_executive_dossier.html`、`protocol_document.md`、`protocol_document.html` 及本次实际落盘的 `report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv`、`tipping_point_contour.json`、`tipping_point_contour.svg` 等产物，逐字节核对本地 SHA-256 与清单 `output_sha256` / `get_tte_artifact_manifest` 100% 一致后调用 `acknowledge_tte_handback` 并向使用者输出归档摘要）。
   - 确认本地文件落盘且 SHA-256 核验无误后，提醒使用者（或按使用者确认指令）调用 `delete_cohort_session(session_id=...)` 一键物理擦除云端隔离会话及全部派生运行目录。

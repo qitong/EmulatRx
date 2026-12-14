@@ -136,6 +136,10 @@ _AGGREGATE_AUDIT_ARTIFACTS = (
     "estimates/estimates.json",
     "bundle/estimates.json",
     "ccw_estimates.json",
+    "tipping_point_contour.json",
+    "tipping_point_contour.svg",
+    "bundle/tipping_point_contour.json",
+    "bundle/tipping_point_contour.svg",
     "audit_report.md",
     "cif_curves.csv",
     "curves/ccw_cif_curves.csv",
@@ -1049,7 +1053,22 @@ def _render_chapter2_html(
     )
     cif_svg_html = f'<figure class="chart-card">{_render_cif_curves_svg(curve_series, title_zh=svg_title)}</figure>'
 
-    return f"{ladder_html}{attribution_html}{horizon_html}{mw_html}<h3>2.3 加权累计发生率（CIF）双臂阶梯曲线</h3>{cif_svg_html}"
+    tipping_html = ""
+    from .tipping_point import (
+        extract_tipping_contour_from_estimates,
+        is_tipping_contour_enabled,
+        render_tipping_point_contour_html_card,
+    )
+
+    if is_tipping_contour_enabled():
+        tip_contour = extract_tipping_contour_from_estimates(estimates, strict=False)
+        if tip_contour is not None:
+            tipping_html = render_tipping_point_contour_html_card(
+                tip_contour,
+                heading_zh="2.4 未测混杂敏感性分析：纯解析 Ding & VanderWeele 二维临界翻转等高线矩阵（S1-Slice 1）",
+            )
+
+    return f"{ladder_html}{attribution_html}{horizon_html}{mw_html}<h3>2.3 加权累计发生率（CIF）双臂阶梯曲线</h3>{cif_svg_html}{tipping_html}"
 
 
 def _render_chapter3_benchmark_html(
