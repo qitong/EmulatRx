@@ -1540,6 +1540,355 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
 
             self.assertEqual(snap_before, _snapshot_tree_identity(runs_dir))
 
+    def test_syn_neg_5_codex_round1_blocking_regressions(self) -> None:
+        """Regression suite covering all 6 Codex Round-1 Blocking findings (B1..B6)."""
+        # B1: Single-namespace & all-namespace intermediate symlink traversal refusal + _root_has_sym consumption.
+        with tempfile.TemporaryDirectory() as tmp_b1:
+            base = Path(tmp_b1)
+            runs_dir = base / "runs"
+            runs_dir.mkdir(mode=0o700)
+            outside_users = base / "outside_users"
+            outside_run_dir = outside_users / "syn_tenant_a" / "runs" / _hex32(1, "5")
+            outside_run_dir.mkdir(mode=0o700, parents=True)
+            (outside_run_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": _hex32(1, "5"),
+                        "user_namespace": "syn_tenant_a",
+                        "state": "completed",
+                        "started_utc": _iso_z(T0_UTC),
+                        "finished_utc": _iso_z(T0_UTC),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.symlink(outside_users, runs_dir / "users")
+
+            rep_b1_single = evaluate_retention_dryrun(
+                runs_dir,
+                namespace="syn_tenant_a",
+                now_utc=_iso_z(T0_UTC + timedelta(hours=5)),
+                env={},
+            )
+            self.assertEqual(rep_b1_single["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            self.assertEqual(rep_b1_single["summary"]["runs_scanned"], 0)
+            self.assertEqual(rep_b1_single["summary"]["would_evict_ttl_count"], 0)
+            self.assertGreaterEqual(rep_b1_single["summary"]["fail_closed_anomalies"], 1)
+            self.assertEqual(rep_b1_single["summary"]["cross_tenant_candidates"], 0)
+            self.assertIn(
+                "SYMLINK_DETECTED_FAIL_CLOSED",
+                [o["reason_code"] for o in rep_b1_single["objects"]],
+            )
+
+            # Also verify _root_has_sym blocks single-namespace scan even when symlink sits elsewhere in runs_dir.
+            runs_dir_root_sym = base / "runs_root_sym"
+            runs_dir_root_sym.mkdir(mode=0o700)
+            _make_synthetic_run(
+                runs_dir_root_sym,
+                "syn_tenant_a",
+                _hex32(2, "5"),
+                state="completed",
+                started_utc=_iso_z(T0_UTC),
+                finished_utc=_iso_z(T0_UTC),
+            )
+            os.symlink(outside_users, runs_dir_root_sym / "sessions")
+            rep_b1_rootsym = evaluate_retention_dryrun(
+                runs_dir_root_sym,
+                namespace="syn_tenant_a",
+                now_utc=_iso_z(T0_UTC + timedelta(hours=1)),
+                env={},
+            )
+            self.assertEqual(rep_b1_rootsym["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            self.assertGreaterEqual(rep_b1_rootsym["summary"]["fail_closed_anomalies"], 1)
+            self.assertEqual(rep_b1_rootsym["summary"]["cross_tenant_candidates"], 0)
+            self.assertIn(
+                "SYMLINK_DETECTED_FAIL_CLOSED",
+                [o["reason_code"] for o in rep_b1_rootsym["objects"]],
+            )
+
+        # B2: Unreadable runs_dir / subdirectory OSError (chmod 000 + simulated scandir PermissionError) -> FAIL_CLOSED_BLOCKED.
+        with tempfile.TemporaryDirectory() as tmp_b2:
+            base = Path(tmp_b2)
+            unreadable_runs = base / "runs_chmod000"
+            unreadable_runs.mkdir(mode=0o700)
+            _make_synthetic_run(
+                unreadable_runs,
+                "syn_tenant_a",
+                _hex32(10, "5"),
+                state="completed",
+                started_utc=_iso_z(T0_UTC),
+                finished_utc=_iso_z(T0_UTC),
+            )
+            try:
+                os.chmod(unreadable_runs, 0o000)
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    for kwargs in ({"all_namespaces": True}, {"namespace": "syn_tenant_a"}):
+                        rep_perm = evaluate_retention_dryrun(
+                            unreadable_runs,
+                            now_utc=_iso_z(T0_UTC + timedelta(hours=5)),
+                            env={},
+                            **kwargs,
+                        )
+                        self.assertEqual(rep_perm["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+                        self.assertGreaterEqual(rep_perm["summary"]["fail_closed_anomalies"], 1)
+                        self.assertNotEqual(rep_perm["gate_verdict"], "PASS_READY_FOR_OBSERVATION")
+            finally:
+                os.chmod(unreadable_runs, 0o700)
+
+            with mock.patch("os.scandir", side_effect=PermissionError(13, "Permission denied")):
+                rep_mock_perm = evaluate_retention_dryrun(
+                    unreadable_runs,
+                    all_namespaces=True,
+                    now_utc=_iso_z(T0_UTC + timedelta(hours=5)),
+                    env={},
+                )
+                self.assertEqual(rep_mock_perm["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+                self.assertGreaterEqual(rep_mock_perm["summary"]["fail_closed_anomalies"], 1)
+
+        # B3: Zero path, zero OS strerror, and zero user-input sentinel leakage in CLI stderr/stdout & Python exceptions.
+        with tempfile.TemporaryDirectory() as tmp_b3:
+            base = Path(tmp_b3)
+            runs_dir = base / "runs_b3"
+            runs_dir.mkdir(mode=0o700)
+            sentinel_dir = base / "SYN-PATIENT-SECRET-DIR"
+            sentinel_dir.mkdir(mode=0o700)
+            ro_report_target = sentinel_dir / "SYN-PATIENT-SECRET-OUT.json"
+            script_path = REPO_ROOT / "scripts" / "retention_dryrun.py"
+
+            try:
+                os.chmod(sentinel_dir, 0o500)
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    proc_ro = subprocess.run(
+                        [
+                            sys.executable,
+                            str(script_path),
+                            "--dry-run",
+                            "--runs-dir",
+                            str(runs_dir),
+                            "--all-namespaces",
+                            "--report-out",
+                            str(ro_report_target),
+                        ],
+                        cwd=REPO_ROOT,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc_ro.returncode, 2)
+                    self.assertEqual(json.loads(proc_ro.stderr)["error_code"], "REPORT_WRITE_FAILED")
+                    for leaked in ("SYN-PATIENT-SECRET", "SYN-", str(base), "/"):
+                        self.assertNotIn(leaked, proc_ro.stdout)
+                        self.assertNotIn(leaked, proc_ro.stderr)
+            finally:
+                os.chmod(sentinel_dir, 0o700)
+
+            # Also verify mocked OSError containing sentinel filename on os.open never leaks into stderr or ContractError.
+            with mock.patch(
+                "os.open",
+                side_effect=PermissionError(13, "Permission denied", "/Users/SYN-PATIENT-SECRET/report.json"),
+            ):
+                rc_mock_ro, out_ro, err_ro = self._run_cli(
+                    [
+                        "--dry-run",
+                        "--runs-dir",
+                        str(runs_dir),
+                        "--all-namespaces",
+                        "--report-out",
+                        str(sentinel_dir / "fresh_out.json"),
+                    ],
+                    env={},
+                )
+                self.assertEqual(rc_mock_ro, 2)
+                self.assertEqual(json.loads(err_ro)["error_code"], "REPORT_WRITE_FAILED")
+                for leaked in ("SYN-PATIENT-SECRET", "SYN-", "Users", "/"):
+                    self.assertNotIn(leaked, out_ro)
+                    self.assertNotIn(leaked, err_ro)
+
+            # Unknown CLI flags & bad env/path arguments containing sentinels MUST NOT echo back in stderr or stdout.
+            hostile_cli_cases = [
+                (
+                    ["--dry-run", "--unknown-SYN-PATIENT-SECRET=/Users/alice/secret.csv"],
+                    {},
+                    "INVALID_CLI_ARGUMENTS",
+                ),
+                (
+                    ["--dry-run", "--runs-dir", str(sentinel_dir / "missing-SYN-PATIENT-SECRET"), "--all-namespaces"],
+                    {},
+                    "RUNS_DIR_NOT_FOUND",
+                ),
+                (
+                    ["--dry-run", "--runs-dir", str(runs_dir), "--all-namespaces", "--now-utc", "SYN-PATIENT-SECRET"],
+                    {},
+                    "INVALID_NOW_UTC",
+                ),
+                (
+                    ["--dry-run", "--runs-dir", str(runs_dir), "--all-namespaces"],
+                    {"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "SYN-PATIENT-SECRET"},
+                    "SYNTHETIC_ISOLATION_VIOLATION",
+                ),
+                (
+                    ["--dry-run", "--runs-dir", str(runs_dir), "--all-namespaces"],
+                    {"EMULATRX_AUDIT_SALT_FILE": str(sentinel_dir / "SYN-PATIENT-SECRET.salt")},
+                    "AUDIT_SALT_INVALID",
+                ),
+            ]
+            for argv_case, env_case, expected_err in hostile_cli_cases:
+                rc_h, out_h, err_h = self._run_cli(argv_case, env=env_case)
+                self.assertEqual(rc_h, 2)
+                self.assertEqual(json.loads(err_h)["error_code"], expected_err)
+                for leaked in ("SYN-PATIENT-SECRET", "SYN-", "alice", "/"):
+                    self.assertNotIn(leaked, out_h)
+                    self.assertNotIn(leaked, err_h)
+
+        # B4: In-flight started_utc future skew (+10m > 60s) & all present status/session timestamps validated.
+        with tempfile.TemporaryDirectory() as tmp_b4:
+            base = Path(tmp_b4)
+            runs_dir = base / "runs_b4"
+            runs_dir.mkdir(mode=0o700)
+            salt_file = _write_salt_file(base)
+
+            rid_future_start = _hex32(21, "5")
+            _make_synthetic_run(
+                runs_dir,
+                "syn_tenant_a",
+                rid_future_start,
+                state="running",
+                queued_utc="2026-12-10T00:00:00Z",
+                started_utc="2026-12-10T00:20:00Z",
+            )
+            sid_future_ref = _hex32(22, "5")
+            _make_synthetic_session(
+                runs_dir,
+                "syn_tenant_a",
+                sid_future_ref,
+                created_utc="2026-12-10T00:00:00Z",
+                updated_utc="2026-12-10T00:05:00Z",
+                last_referenced_utc="2026-12-10T00:25:00Z",
+            )
+            sid_inverted_ref = _hex32(23, "5")
+            _make_synthetic_session(
+                runs_dir,
+                "syn_tenant_a",
+                sid_inverted_ref,
+                created_utc="2026-12-10T00:08:00Z",
+                last_referenced_utc="2026-12-10T00:02:00Z",
+            )
+
+            rep_b4 = evaluate_retention_dryrun(
+                runs_dir,
+                namespace="syn_tenant_a",
+                now_utc="2026-12-10T00:10:00Z",
+                audit_salt_file=salt_file,
+                env={},
+            )
+            self.assertEqual(rep_b4["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            self.assertEqual(rep_b4["summary"]["fail_closed_anomalies"], 3)
+            idx_b4 = self._index_objects(rep_b4)
+            for obj_t, obj_id in (
+                ("run", rid_future_start),
+                ("session", sid_future_ref),
+                ("session", sid_inverted_ref),
+            ):
+                entry = idx_b4[hash_object(FIXED_TEST_SALT, "syn_tenant_a", obj_t, obj_id)]
+                self.assertEqual(entry["decision"], "FAIL_CLOSED_SKIP")
+                self.assertEqual(entry["reason_code"], "TIMESTAMP_CLOCK_SKEW_OR_FUTURE")
+
+        # B5: Active <30m running run referencing an empty session without session_meta.json MUST emit FAIL_CLOSED_SKIP.
+        with tempfile.TemporaryDirectory() as tmp_b5:
+            base = Path(tmp_b5)
+            runs_dir = base / "runs_b5"
+            runs_dir.mkdir(mode=0o700)
+            salt_file = _write_salt_file(base)
+
+            sid_empty_ref = _hex32(31, "5")
+            rid_active_ref = _hex32(32, "5")
+            _make_synthetic_session(runs_dir, "syn_tenant_a", sid_empty_ref, write_meta=False)
+            _make_synthetic_run(
+                runs_dir,
+                "syn_tenant_a",
+                rid_active_ref,
+                state="running",
+                queued_utc=_iso_z(T0_UTC),
+                session_id=sid_empty_ref,
+            )
+
+            rep_b5 = evaluate_retention_dryrun(
+                runs_dir,
+                namespace="syn_tenant_a",
+                now_utc=_iso_z(T0_UTC + timedelta(minutes=10)),
+                audit_salt_file=salt_file,
+                env={},
+            )
+            self.assertEqual(rep_b5["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            self.assertEqual(rep_b5["summary"]["fail_closed_anomalies"], 1)
+            self.assertEqual(rep_b5["summary"]["would_evict_ttl_count"], 0)
+            self.assertEqual(rep_b5["summary"]["would_evict_soft_quota_count"], 0)
+
+            idx_b5 = self._index_objects(rep_b5)
+            run_entry_b5 = idx_b5[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "run", rid_active_ref)]
+            self.assertEqual(run_entry_b5["decision"], "KEEP_PROTECTED")
+
+            sess_entry_b5 = idx_b5[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "session", sid_empty_ref)]
+            self.assertEqual(sess_entry_b5["decision"], "FAIL_CLOSED_SKIP")
+            self.assertEqual(sess_entry_b5["reason_code"], "MISSING_OR_INVALID_SESSION_TIMESTAMP")
+            self.assertEqual(sess_entry_b5["referenced_by_protected_run_count"], 1)
+            self.assertEqual(rep_b5["namespace_summaries"][0]["sessions_protected"], 1)
+
+        # B6: Corrupt upload ticket JSON & missing user_namespace ticket fail closed in BOTH single and all namespaces.
+        with tempfile.TemporaryDirectory() as tmp_b6a:
+            base = Path(tmp_b6a)
+            runs_dir = base / "runs_b6a"
+            runs_dir.mkdir(mode=0o700)
+            (runs_dir / "upload_tickets").mkdir(mode=0o700)
+            (runs_dir / "upload_tickets" / "corrupt_ticket_0001.json").write_text("{corrupt-json", encoding="utf-8")
+
+            rep_b6_corrupt_single = evaluate_retention_dryrun(
+                runs_dir,
+                namespace="syn_tenant_a",
+                now_utc=_iso_z(T0_UTC + timedelta(hours=1)),
+                env={},
+            )
+            self.assertEqual(rep_b6_corrupt_single["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            self.assertEqual(rep_b6_corrupt_single["summary"]["fail_closed_anomalies"], 1)
+            self.assertEqual(rep_b6_corrupt_single["summary"]["cross_tenant_candidates"], 0)
+            self.assertEqual(rep_b6_corrupt_single["objects"][0]["decision"], "FAIL_CLOSED_SKIP")
+            self.assertEqual(rep_b6_corrupt_single["objects"][0]["reason_code"], "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY")
+
+        with tempfile.TemporaryDirectory() as tmp_b6b:
+            base = Path(tmp_b6b)
+            runs_dir = base / "runs_b6b"
+            runs_dir.mkdir(mode=0o700)
+            (runs_dir / "upload_tickets").mkdir(mode=0o700)
+            (runs_dir / "upload_tickets" / "missing_ns_ticket_0002.json").write_text(
+                json.dumps(
+                    {
+                        "ticket_id": "missing_ns_ticket_0002",
+                        "expires_at": T0_UTC.timestamp(),
+                        "used": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for kwargs in (
+                {"all_namespaces": True},
+                {"namespace": "default"},
+                {"namespace": "syn_tenant_a"},
+            ):
+                rep_b6_no_ns = evaluate_retention_dryrun(
+                    runs_dir,
+                    now_utc=_iso_z(T0_UTC + timedelta(hours=1)),
+                    env={},
+                    **kwargs,
+                )
+                self.assertEqual(rep_b6_no_ns["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+                self.assertEqual(rep_b6_no_ns["summary"]["would_evict_ttl_count"], 0)
+                self.assertEqual(rep_b6_no_ns["summary"]["fail_closed_anomalies"], 1)
+                self.assertEqual(rep_b6_no_ns["summary"]["cross_tenant_candidates"], 0)
+                self.assertEqual(rep_b6_no_ns["objects"][0]["decision"], "FAIL_CLOSED_SKIP")
+                self.assertEqual(rep_b6_no_ns["objects"][0]["reason_code"], "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY")
+
 
 if __name__ == "__main__":
     unittest.main()

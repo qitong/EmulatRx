@@ -62,5 +62,5 @@
 2. **热读取 `EMULATRX_RETENTION_PAUSED` 与 `EMULATRX_RETENTION_CONTROL_FILE`**：
    - 每次评估入口实时读取环境变量与可选热控 JSON 文件（无需重启进程）；任一来源置真，或出现非法布尔值（如 `"maybe"`）/ 损坏 JSON 时**失败关闭视为 `retention_paused = true`**，立即停止扫描候选生成（`status="paused"`、`actual_deleted_count == 0`）。
 
-### F4. 10 组 `SYN-*` 完全合成离线假时钟验收套件（`tests/test_tte_retention_dryrun_slice1.py`）
-- 完整覆盖 `SYN-POS-1..3`、`SYN-BND-1..3`、`SYN-NEG-1..4` 共 10 组确定性假时钟正反场景（含 PR #43/#44 对标原子刷新清单致旧 ACK 回退 `pending_ack`、101/61 软配额保护豁免与 120/80 硬上限标记、5 类缺/坏/漂移时间戳零 `st_mtime` 回退、零 PII 哨兵与路径/软链/`--apply` 阻断、热止血与纯合成卷零污染、多线程+多子进程只读并发及 AST 零物理删除静态断言），并由 `tte-foundation` CI（`test_tte_*.py`）自动发现执行。
+### F4. `SYN-*` 完全合成离线假时钟验收套件（`tests/test_tte_retention_dryrun_slice1.py`）
+- 完整覆盖 `SYN-POS-1..3`、`SYN-BND-1..3`、`SYN-NEG-1..5` 共 11 组确定性假时钟正反测试（含 PR #43/#44/#45 对标与二维翻转等高线工件清单联动致旧 ACK 回退 `pending_ack`、101/61 软配额保护豁免与 120/80 硬上限标记、全量已存在持久化 UTC 时间戳格式/未来漂移/倒序校验与零 `st_mtime` 回退、被受保护运行引用的缺元数据会话失败关闭阻断、逐段中间目录软链与不可读权限 `OSError` 失败关闭阻断、上传票据显式 `user_namespace` 校验、静态常量错误响应零路径/零输入回显、热止血与纯合成卷零污染、多线程+多子进程只读并发及 AST 零物理删除静态断言），并由 `tte-foundation` CI（`test_tte_*.py`）自动发现执行。

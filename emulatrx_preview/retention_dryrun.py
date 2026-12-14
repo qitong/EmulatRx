@@ -4,10 +4,10 @@ Implements the ``emulatrx-retention-dryrun-report-v1`` contract for ``qitong/Emu
 - Zero physical deletion calls (``0`` occurrences of ``rmtree`` / ``unlink`` / ``remove`` / ``rmdir``).
 - Zero mutations on ``EMULATRX_RUNS_DIR`` (``0`` ``mkdir``, ``0`` ``chmod``, ``0`` ``utime``, ``0`` lockfiles or ``_audit`` dirs).
 - Unconditional legacy-root disjointness guard against ``/opt/emulatrx-preview`` and ``EMULATRX_FORBIDDEN_LEGACY_ROOTS``.
-- Fail-closed symlink detection, deterministic persisted UTC timestamp anchoring (zero ``st_mtime`` fallback),
-  Scope-A ``manifest_sha256`` / ``handback_ack.json`` verification, 100/60 soft-quota protection exemption,
-  120/80 protected hard-cap reporting, hot-reloaded ``EMULATRX_RETENTION_PAUSED`` control, and full 64-hex salted
-  Zero-PII / Zero-path JSON output.
+- Fail-closed per-segment symlink & permission/IO error detection, deterministic persisted UTC timestamp validation
+  across all present timestamp fields (zero ``st_mtime`` fallback), Scope-A ``manifest_sha256`` / ``handback_ack.json``
+  verification, 100/60 soft-quota protection exemption, 120/80 protected hard-cap reporting, hot-reloaded
+  ``EMULATRX_RETENTION_PAUSED`` control, and full 64-hex salted Zero-PII / Zero-path output on both stdout and stderr.
 """
 
 from __future__ import annotations
@@ -16,13 +16,14 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import stat
 import sys
-from typing import Any
+from typing import Any, NoReturn
 
 from .user_context import USER_NAMESPACE_RE
 
@@ -66,10 +67,7 @@ except Exception:  # pragma: no cover - pure-stdlib fallback when scientific sta
             return True
         if normalized in _STRICT_BOOL_FALSE_FALLBACK:
             return False
-        raise RuntimeError(
-            f"SYNTHETIC_ISOLATION_VIOLATION: invalid boolean value {raw!r} for {name} "
-            "(expected one of 1/true/yes/on or 0/false/no/off)"
-        )
+        raise RuntimeError("SYNTHETIC_ISOLATION_VIOLATION: invalid boolean environment flag")
 
     def is_synthetic_instance_only(env: dict[str, str] | None = None) -> bool:
         return parse_strict_bool_env("EMULATRX_SYNTHETIC_INSTANCE_ONLY", default=False, env=env)
@@ -134,6 +132,8 @@ _STRICT_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
 INFLIGHT_STATES = frozenset({"queued", "running", "adopting"})
 TERMINAL_STATES = frozenset({"completed", "blocked", "failed", "interrupted"})
 ALL_KNOWN_RUN_STATES = INFLIGHT_STATES | TERMINAL_STATES
+RUN_STATUS_TIMESTAMP_KEYS = ("queued_utc", "started_utc", "finished_utc", "interrupted_utc")
+SESSION_META_TIMESTAMP_KEYS = ("last_referenced_utc", "updated_utc", "created_utc")
 
 ALLOWED_DECISIONS = frozenset(
     {
@@ -176,6 +176,88 @@ ALLOWED_REASON_CODES = frozenset(
     }
 )
 
+# Pure static Zero-PII / Zero-path error catalog: never interpolates paths, OS strerror, or user arguments.
+STATIC_ERROR_DETAILS: dict[str, str] = {
+    "INVALID_CLI_ARGUMENTS": (
+        "INVALID_CLI_ARGUMENTS: invalid or unsupported command-line arguments; only --dry-run inspection flags are accepted."
+    ),
+    "APPLY_MODE_NOT_ENABLED_IN_SLICE1": (
+        "APPLY_MODE_NOT_ENABLED_IN_SLICE1: physical deletion (--apply) is disabled in M1b-Slice 1; pass --dry-run explicitly."
+    ),
+    "SYNTHETIC_ISOLATION_VIOLATION": (
+        "SYNTHETIC_ISOLATION_VIOLATION: synthetic instance isolation environment flags are invalid or conflicting."
+    ),
+    "SYNTHETIC_INSTANCE_ONLY": (
+        "SYNTHETIC_INSTANCE_ONLY: pure synthetic isolated instance permits scanning only the default namespace."
+    ),
+    "INVALID_USER_NAMESPACE": (
+        "INVALID_USER_NAMESPACE: specify exactly one valid non-reserved user namespace slug or --all-namespaces."
+    ),
+    "INVALID_NOW_UTC": (
+        "INVALID_NOW_UTC: clock override must be a strict timezone-aware UTC ISO-8601 timestamp."
+    ),
+    "MISSING_RUNS_DIR": (
+        "MISSING_RUNS_DIR: --runs-dir or EMULATRX_RUNS_DIR must be provided."
+    ),
+    "FORBIDDEN_LEGACY_ROOT_OVERLAP": (
+        "FORBIDDEN_LEGACY_ROOT_OVERLAP: target path overlaps or shares an inode with a frozen legacy root."
+    ),
+    "RUNS_DIR_SYMLINK_BLOCKED": (
+        "RUNS_DIR_SYMLINK_BLOCKED: runs directory must not be or traverse a non-system symlink."
+    ),
+    "RUNS_DIR_NOT_FOUND": (
+        "RUNS_DIR_NOT_FOUND: runs directory does not exist."
+    ),
+    "RUNS_DIR_INVALID": (
+        "RUNS_DIR_INVALID: runs directory is unreadable or is not a regular directory."
+    ),
+    "REPORT_OUT_INVALID": (
+        "REPORT_OUT_INVALID: report output destination must not be blank."
+    ),
+    "REPORT_OUT_SYMLINK_BLOCKED": (
+        "REPORT_OUT_SYMLINK_BLOCKED: report output destination must not be or traverse a symlink."
+    ),
+    "REPORT_OUT_OVERLAPS_RUNS_DIR": (
+        "REPORT_OUT_OVERLAPS_RUNS_DIR: report output destination must lie strictly outside runs directory."
+    ),
+    "OUTPUT_PARENT_MISSING": (
+        "OUTPUT_PARENT_MISSING: report output parent directory does not exist or is not a regular directory."
+    ),
+    "OUTPUT_EXISTS": (
+        "OUTPUT_EXISTS: report output destination already exists."
+    ),
+    "REPORT_WRITE_FAILED": (
+        "REPORT_WRITE_FAILED: failed to create report output file exclusively with mode 0600 outside runs and legacy directories."
+    ),
+    "AUDIT_SALT_INVALID": (
+        "AUDIT_SALT_INVALID: configured audit salt file must be a non-symlink regular file with mode 0400 or 0600 and 32..256 printable ASCII characters."
+    ),
+    "INTERNAL_DRYRUN_ERROR": (
+        "INTERNAL_DRYRUN_ERROR: unexpected failure during read-only retention dry-run inspection."
+    ),
+}
+
+
+def _raise_contract_error(code: str) -> NoReturn:
+    static_code = code if code in STATIC_ERROR_DETAILS else "INTERNAL_DRYRUN_ERROR"
+    raise ContractError(static_code, STATIC_ERROR_DETAILS[static_code])
+
+
+def _safe_lstat_optional(path: Path) -> tuple[os.stat_result | None, bool]:
+    """Perform ``os.lstat(path)`` distinguishing ``FileNotFoundError`` from permission or I/O errors.
+
+    Returns ``(stat_result, has_io_error)``:
+    - ``(st, False)`` when ``lstat`` succeeds.
+    - ``(None, False)`` ONLY when ``FileNotFoundError`` (``ENOENT``) proves the optional child is absent.
+    - ``(None, True)`` on ``PermissionError`` / ``EACCES`` / ``ENOTDIR`` / any other ``OSError``.
+    """
+    try:
+        return os.lstat(path), False
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+
 
 def _sha256_file_readonly(path: Path) -> str:
     digest = hashlib.sha256()
@@ -200,7 +282,6 @@ def parse_strict_utc_iso(raw: object) -> datetime | None:
     if not isinstance(raw, str) or not STRICT_UTC_ISO_RE.fullmatch(raw):
         return None
     normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    # Python 3.11 fromisoformat handles up to 6 fractional digits reliably; normalize 7..9 digits if present.
     dot_idx = normalized.find(".")
     if dot_idx != -1:
         tz_idx = max(normalized.rfind("+"), normalized.rfind("-"))
@@ -222,20 +303,14 @@ def _resolve_now_utc(now_utc: datetime | str | None) -> tuple[datetime, str]:
         return datetime.now(timezone.utc), "system_utc"
     if isinstance(now_utc, datetime):
         if now_utc.tzinfo is None or now_utc.utcoffset() != timedelta(0):
-            raise ContractError(
-                "INVALID_NOW_UTC",
-                "INVALID_NOW_UTC: injected datetime must be timezone-aware UTC (offset +00:00)",
-            )
+            _raise_contract_error("INVALID_NOW_UTC")
         return now_utc.astimezone(timezone.utc), "injected_fake_clock"
     if isinstance(now_utc, str):
         parsed = parse_strict_utc_iso(now_utc)
         if parsed is None:
-            raise ContractError(
-                "INVALID_NOW_UTC",
-                "INVALID_NOW_UTC: --now-utc must be a strict ISO-8601 UTC timestamp (e.g. 2026-12-10T04:01:00Z)",
-            )
+            _raise_contract_error("INVALID_NOW_UTC")
         return parsed, "injected_fake_clock"
-    raise ContractError("INVALID_NOW_UTC", "INVALID_NOW_UTC: unsupported now_utc type")
+    _raise_contract_error("INVALID_NOW_UTC")
 
 
 def _expanded_candidate_paths(raw_str: str) -> set[Path]:
@@ -335,22 +410,13 @@ def _assert_not_overlapping_legacy_roots(
         for tc in target_cands:
             for fc in forb_cands:
                 if _paths_overlap(tc, fc):
-                    raise ContractError(
-                        "FORBIDDEN_LEGACY_ROOT_OVERLAP",
-                        "FORBIDDEN_LEGACY_ROOT_OVERLAP: target path overlaps a frozen legacy root",
-                    )
+                    _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
         forb_root_inodes = _collect_root_inodes(forb_cands)
         if forb_root_inodes & target_ancestor_inodes:
-            raise ContractError(
-                "FORBIDDEN_LEGACY_ROOT_OVERLAP",
-                "FORBIDDEN_LEGACY_ROOT_OVERLAP: target path resides inside or shares inode with a frozen legacy root",
-            )
+            _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
         forb_ancestor_inodes = _collect_self_and_ancestor_inodes(forb_cands)
         if target_root_inodes & forb_ancestor_inodes:
-            raise ContractError(
-                "FORBIDDEN_LEGACY_ROOT_OVERLAP",
-                "FORBIDDEN_LEGACY_ROOT_OVERLAP: target path encloses or shares inode with a frozen legacy root",
-            )
+            _raise_contract_error("FORBIDDEN_LEGACY_ROOT_OVERLAP")
 
 
 def validate_runs_dir_readonly(
@@ -362,32 +428,25 @@ def validate_runs_dir_readonly(
     src = env if env is not None else os.environ
     raw_val = str(runs_dir) if runs_dir is not None else src.get("EMULATRX_RUNS_DIR", "")
     if not isinstance(raw_val, str) or raw_val.strip() == "":
-        raise ContractError(
-            "MISSING_RUNS_DIR",
-            "MISSING_RUNS_DIR: --runs-dir or EMULATRX_RUNS_DIR must be provided",
-        )
+        _raise_contract_error("MISSING_RUNS_DIR")
+    if "\x00" in raw_val:
+        _raise_contract_error("RUNS_DIR_INVALID")
 
     _assert_not_overlapping_legacy_roots(raw_val, env=src)
 
     lexical = Path(os.path.abspath(os.path.expanduser(raw_val)))
     if os.path.islink(lexical) or _find_symlink_component(lexical) is not None:
-        raise ContractError(
-            "RUNS_DIR_SYMLINK_BLOCKED",
-            "RUNS_DIR_SYMLINK_BLOCKED: runs_dir must not be or traverse a non-system symlink",
-        )
-    if not os.path.lexists(lexical):
-        raise ContractError(
-            "RUNS_DIR_NOT_FOUND",
-            "RUNS_DIR_NOT_FOUND: runs_dir does not exist",
-        )
-    try:
-        st = os.lstat(lexical)
-    except OSError as exc:
-        raise ContractError("RUNS_DIR_INVALID", f"RUNS_DIR_INVALID: cannot lstat runs_dir ({exc})") from exc
+        _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
+
+    st, io_err = _safe_lstat_optional(lexical)
+    if io_err:
+        _raise_contract_error("RUNS_DIR_INVALID")
+    if st is None:
+        _raise_contract_error("RUNS_DIR_NOT_FOUND")
     if stat.S_ISLNK(st.st_mode):
-        raise ContractError("RUNS_DIR_SYMLINK_BLOCKED", "RUNS_DIR_SYMLINK_BLOCKED: runs_dir is a symlink")
+        _raise_contract_error("RUNS_DIR_SYMLINK_BLOCKED")
     if not stat.S_ISDIR(st.st_mode):
-        raise ContractError("RUNS_DIR_INVALID", "RUNS_DIR_INVALID: runs_dir is not a directory")
+        _raise_contract_error("RUNS_DIR_INVALID")
     return lexical
 
 
@@ -400,17 +459,14 @@ def validate_report_out_path(
     """Enforce 4-step path containment and non-overwrite guard on ``--report-out`` before scanning."""
     src = env if env is not None else os.environ
     raw_str = str(report_out)
-    if raw_str.strip() == "":
-        raise ContractError("REPORT_OUT_INVALID", "REPORT_OUT_INVALID: --report-out must not be blank")
+    if raw_str.strip() == "" or "\x00" in raw_str:
+        _raise_contract_error("REPORT_OUT_INVALID")
 
     lexical_out = Path(os.path.abspath(os.path.expanduser(raw_str)))
 
     # Step (a): per-segment symlink refusal (exempting OS root ancestor aliases like /var and /tmp).
     if _find_symlink_component(lexical_out) is not None:
-        raise ContractError(
-            "REPORT_OUT_SYMLINK_BLOCKED",
-            "REPORT_OUT_SYMLINK_BLOCKED: --report-out must not be or traverse a symlink",
-        )
+        _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
 
     # Step (b): bidirectional disjointness against runs_dir (lexical, symlink-mapped, realpath, and inode).
     out_cands = _expanded_candidate_paths(raw_str)
@@ -418,70 +474,67 @@ def validate_report_out_path(
     for oc in out_cands:
         for rc in runs_cands:
             if _paths_overlap(oc, rc):
-                raise ContractError(
-                    "REPORT_OUT_OVERLAPS_RUNS_DIR",
-                    "REPORT_OUT_OVERLAPS_RUNS_DIR: --report-out must lie strictly outside runs_dir",
-                )
+                _raise_contract_error("REPORT_OUT_OVERLAPS_RUNS_DIR")
     runs_inodes = _collect_root_inodes(runs_cands)
     out_ancestor_inodes = _collect_self_and_ancestor_inodes(out_cands)
     out_root_inodes = _collect_root_inodes(out_cands)
     runs_ancestor_inodes = _collect_self_and_ancestor_inodes(runs_cands)
     if (runs_inodes & out_ancestor_inodes) or (out_root_inodes & runs_ancestor_inodes):
-        raise ContractError(
-            "REPORT_OUT_OVERLAPS_RUNS_DIR",
-            "REPORT_OUT_OVERLAPS_RUNS_DIR: --report-out shares inode hierarchy with runs_dir",
-        )
+        _raise_contract_error("REPORT_OUT_OVERLAPS_RUNS_DIR")
 
     # Step (c): bidirectional disjointness against /opt/emulatrx-preview and EMULATRX_FORBIDDEN_LEGACY_ROOTS.
     _assert_not_overlapping_legacy_roots(lexical_out, env=src)
 
     # Step (d): parent must already exist as a regular directory; target must not exist.
     parent = lexical_out.parent
-    if not os.path.lexists(parent):
-        raise ContractError(
-            "OUTPUT_PARENT_MISSING",
-            "OUTPUT_PARENT_MISSING: parent directory of --report-out does not exist",
-        )
-    if parent not in _OS_ROOT_ANCESTOR_SYMLINKS and os.path.islink(parent):
-        raise ContractError(
-            "REPORT_OUT_SYMLINK_BLOCKED",
-            "REPORT_OUT_SYMLINK_BLOCKED: parent directory of --report-out is a symlink",
-        )
+    parent_st, parent_io_err = _safe_lstat_optional(parent)
+    if parent_io_err:
+        _raise_contract_error("REPORT_WRITE_FAILED")
+    if parent_st is None:
+        _raise_contract_error("OUTPUT_PARENT_MISSING")
+    if parent not in _OS_ROOT_ANCESTOR_SYMLINKS and stat.S_ISLNK(parent_st.st_mode):
+        _raise_contract_error("REPORT_OUT_SYMLINK_BLOCKED")
     if not os.path.isdir(parent):
-        raise ContractError(
-            "OUTPUT_PARENT_MISSING",
-            "OUTPUT_PARENT_MISSING: parent of --report-out is not a directory",
-        )
-    if os.path.lexists(lexical_out):
-        raise ContractError(
-            "OUTPUT_EXISTS",
-            "OUTPUT_EXISTS: --report-out destination already exists",
-        )
+        _raise_contract_error("OUTPUT_PARENT_MISSING")
+
+    out_st, out_io_err = _safe_lstat_optional(lexical_out)
+    if out_io_err:
+        _raise_contract_error("REPORT_WRITE_FAILED")
+    if out_st is not None:
+        _raise_contract_error("OUTPUT_EXISTS")
     return lexical_out
 
 
 def write_exclusive_0600_report(out_path: Path, payload_bytes: bytes) -> None:
     """Create ``out_path`` exclusively with ``0600`` permissions and ``fsync`` (zero temp files / unlinks)."""
-    if os.path.lexists(out_path):
-        raise ContractError("OUTPUT_EXISTS", "OUTPUT_EXISTS: --report-out destination already exists")
+    out_st, out_io_err = _safe_lstat_optional(out_path)
+    if out_io_err:
+        _raise_contract_error("REPORT_WRITE_FAILED")
+    if out_st is not None:
+        _raise_contract_error("OUTPUT_EXISTS")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(out_path, flags, 0o600)
-    except FileExistsError as exc:
-        raise ContractError("OUTPUT_EXISTS", "OUTPUT_EXISTS: --report-out destination already exists") from exc
-    except OSError as exc:
-        raise ContractError("REPORT_WRITE_FAILED", f"REPORT_WRITE_FAILED: unable to open --report-out ({exc})") from exc
+    except FileExistsError:
+        _raise_contract_error("OUTPUT_EXISTS")
+    except OSError:
+        _raise_contract_error("REPORT_WRITE_FAILED")
     try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        view = memoryview(payload_bytes)
-        written = 0
-        while written < len(payload_bytes):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise ContractError("REPORT_WRITE_FAILED", "REPORT_WRITE_FAILED: short write to --report-out")
-            written += n
-        os.fsync(fd)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            view = memoryview(payload_bytes)
+            written = 0
+            while written < len(payload_bytes):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    _raise_contract_error("REPORT_WRITE_FAILED")
+                written += n
+            os.fsync(fd)
+        except ContractError:
+            raise
+        except OSError:
+            _raise_contract_error("REPORT_WRITE_FAILED")
     finally:
         os.close(fd)
 
@@ -493,20 +546,11 @@ def validate_strict_cli_namespace(
 ) -> str:
     """Validate an explicit ``--namespace <ns>`` value without collapsing blanks or stripping whitespace."""
     if not isinstance(raw_ns, str) or raw_ns == "":
-        raise ContractError(
-            "INVALID_USER_NAMESPACE",
-            "INVALID_USER_NAMESPACE: --namespace must be a non-empty strict namespace slug",
-        )
+        _raise_contract_error("INVALID_USER_NAMESPACE")
     if raw_ns in RESERVED_ROOT_NAMES or not USER_NAMESPACE_RE.fullmatch(raw_ns):
-        raise ContractError(
-            "INVALID_USER_NAMESPACE",
-            "INVALID_USER_NAMESPACE: namespace must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not be reserved",
-        )
+        _raise_contract_error("INVALID_USER_NAMESPACE")
     if synthetic_only and raw_ns != "default":
-        raise ContractError(
-            "SYNTHETIC_INSTANCE_ONLY",
-            "纯合成隔离实例仅允许扫描 default 命名空间。",
-        )
+        _raise_contract_error("SYNTHETIC_INSTANCE_ONLY")
     return raw_ns
 
 
@@ -528,41 +572,35 @@ def resolve_audit_salt(
         fp = hashlib.sha256(b"emulatrx-salt-fp:" + ephemeral.encode("utf-8")).hexdigest()[:16]
         return ephemeral, "ephemeral_dry_run", fp
 
-    if raw_path.strip() == "":
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: EMULATRX_AUDIT_SALT_FILE path is blank")
+    if raw_path.strip() == "" or "\x00" in raw_path:
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
     _assert_not_overlapping_legacy_roots(raw_path, env=src)
     lexical = Path(os.path.abspath(os.path.expanduser(raw_path)))
     if os.path.islink(lexical) or _find_symlink_component(lexical) is not None:
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: audit salt path must not contain symlinks")
-    if not os.path.lexists(lexical):
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: audit salt file does not exist")
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
-    try:
-        st = os.lstat(lexical)
-    except OSError as exc:
-        raise ContractError("AUDIT_SALT_INVALID", f"AUDIT_SALT_INVALID: unable to lstat salt file ({exc})") from exc
+    st, io_err = _safe_lstat_optional(lexical)
+    if io_err or st is None:
+        _raise_contract_error("AUDIT_SALT_INVALID")
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: audit salt must be a regular file")
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
     imode = stat.S_IMODE(st.st_mode)
     if imode not in (0o400, 0o600) or (imode & 0o177) != 0:
-        raise ContractError(
-            "AUDIT_SALT_INVALID",
-            f"AUDIT_SALT_INVALID: audit salt file mode {oct(imode)} must be 0400 or 0600 with zero group/other bits",
-        )
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
     try:
         with lexical.open("rb") as stream:
             raw_bytes = stream.read(1025)
-    except OSError as exc:
-        raise ContractError("AUDIT_SALT_INVALID", f"AUDIT_SALT_INVALID: unable to read salt file ({exc})") from exc
+    except OSError:
+        _raise_contract_error("AUDIT_SALT_INVALID")
     if len(raw_bytes) > 1024:
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: audit salt file exceeds maximum size")
+        _raise_contract_error("AUDIT_SALT_INVALID")
     try:
         decoded = raw_bytes.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ContractError("AUDIT_SALT_INVALID", "AUDIT_SALT_INVALID: audit salt must be printable ASCII") from exc
+    except UnicodeDecodeError:
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
     if decoded.endswith("\r\n"):
         salt = decoded[:-2]
@@ -572,39 +610,22 @@ def resolve_audit_salt(
         salt = decoded
 
     if not (32 <= len(salt) <= 256) or salt.strip() == "":
-        raise ContractError(
-            "AUDIT_SALT_INVALID",
-            "AUDIT_SALT_INVALID: audit salt length must be between 32 and 256 printable ASCII characters",
-        )
+        _raise_contract_error("AUDIT_SALT_INVALID")
     if any(not (ch.isascii() and ch.isprintable()) or ch in ("\r", "\n", "\t") for ch in salt):
-        raise ContractError(
-            "AUDIT_SALT_INVALID",
-            "AUDIT_SALT_INVALID: audit salt must contain only single-line printable ASCII characters",
-        )
+        _raise_contract_error("AUDIT_SALT_INVALID")
 
     for other_token_env in ("EMULATRX_WEB_PASSWORD", "EMULATRX_MCP_TOKEN"):
         other_val = src.get(other_token_env, "").strip()
         if other_val and other_val == salt:
-            raise ContractError(
-                "AUDIT_SALT_INVALID",
-                f"AUDIT_SALT_INVALID: audit salt must be distinct from {other_token_env}",
-            )
+            _raise_contract_error("AUDIT_SALT_INVALID")
 
     salt_inode = (int(st.st_dev), int(st.st_ino))
     for other_file_env in ("EMULATRX_WEB_PASSWORD_FILE", "EMULATRX_MCP_TOKEN_FILE"):
         other_fpath = src.get(other_file_env, "").strip()
-        if other_fpath and os.path.lexists(other_fpath):
-            try:
-                ost = os.lstat(other_fpath)
-                if (int(ost.st_dev), int(ost.st_ino)) == salt_inode:
-                    raise ContractError(
-                        "AUDIT_SALT_INVALID",
-                        f"AUDIT_SALT_INVALID: audit salt file must not share inode with {other_file_env}",
-                    )
-            except ContractError:
-                raise
-            except OSError:
-                pass
+        if other_fpath:
+            ost, o_err = _safe_lstat_optional(Path(other_fpath))
+            if not o_err and ost is not None and (int(ost.st_dev), int(ost.st_ino)) == salt_inode:
+                _raise_contract_error("AUDIT_SALT_INVALID")
 
     fp = hashlib.sha256(b"emulatrx-salt-fp:" + salt.encode("utf-8")).hexdigest()[:16]
     return salt, "configured_secret", fp
@@ -616,6 +637,33 @@ def hash_tenant(salt: str, namespace: str) -> str:
 
 def hash_object(salt: str, namespace: str, object_type: str, object_id: str) -> str:
     return hashlib.sha256(f"{salt}:object:{namespace}:{object_type}:{object_id}".encode("utf-8")).hexdigest()
+
+
+def _strict_unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def _reject_nonfinite_json_constant(_token: str) -> NoReturn:
+    raise ValueError("non-finite JSON constant")
+
+
+def _parse_strict_json_object_text(text: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_strict_unique_json_pairs,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed
 
 
 def resolve_retention_pause_state(env: dict[str, str] | None = None) -> tuple[bool, bool, list[str]]:
@@ -641,25 +689,25 @@ def resolve_retention_pause_state(env: dict[str, str] | None = None) -> tuple[bo
 
     raw_ctrl_path = src.get("EMULATRX_RETENTION_CONTROL_FILE")
     if raw_ctrl_path is not None and str(raw_ctrl_path) != "":
-        if str(raw_ctrl_path).strip() == "":
+        if str(raw_ctrl_path).strip() == "" or "\x00" in str(raw_ctrl_path):
             paused = True
             invalid_fail_closed = True
             reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
         else:
             ctrl_lex = Path(os.path.abspath(os.path.expanduser(str(raw_ctrl_path))))
-            if _find_symlink_component(ctrl_lex) is not None or not os.path.lexists(ctrl_lex):
+            cst, c_io_err = _safe_lstat_optional(ctrl_lex)
+            if _find_symlink_component(ctrl_lex) is not None or c_io_err or cst is None:
                 paused = True
                 invalid_fail_closed = True
                 reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
             else:
-                try:
-                    cst = os.lstat(ctrl_lex)
-                    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or cst.st_size > 65536:
-                        raise OSError("invalid control file metadata")
-                    ctrl_obj = json.loads(ctrl_lex.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    ctrl_obj = None
-                if not isinstance(ctrl_obj, dict):
+                ctrl_obj: dict[str, Any] | None = None
+                if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode) and cst.st_size <= 65536:
+                    try:
+                        ctrl_obj = _parse_strict_json_object_text(ctrl_lex.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError):
+                        ctrl_obj = None
+                if ctrl_obj is None:
                     paused = True
                     invalid_fail_closed = True
                     reasons.append("RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED")
@@ -702,37 +750,39 @@ def is_retention_paused(env: dict[str, str] | None = None) -> bool:
     return paused
 
 
-def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, bool]:
-    """Compute a deterministic read-only SHA-256 tree manifest, total regular file bytes, and symlink flag.
-
-    Uses exclusively ``os.lstat``, ``os.scandir`` (without following symlinks), and read-only binary file reads.
-    """
+def _compute_tree_manifest_with_io_state(root_dir: Path) -> tuple[str, int, bool, bool]:
+    """Compute ``(tree_sha256, total_regular_bytes, has_symlink, has_io_error)`` purely read-only."""
     try:
         top_st = os.lstat(root_dir)
     except OSError:
-        return hashlib.sha256(b"").hexdigest(), 0, False
+        return hashlib.sha256(b"").hexdigest(), 0, False, True
 
     if stat.S_ISLNK(top_st.st_mode):
+        has_io = False
         try:
             target_raw = os.readlink(root_dir)
         except OSError:
             target_raw = ""
-        return hashlib.sha256(f"L\t.\t{target_raw}\n".encode("utf-8")).hexdigest(), 0, True
+            has_io = True
+        return hashlib.sha256(f"L\t.\t{target_raw}\n".encode("utf-8")).hexdigest(), 0, True, has_io
 
     if stat.S_ISREG(top_st.st_mode):
+        has_io = False
         try:
             fsha = _sha256_file_readonly(root_dir)
         except OSError:
             fsha = ""
+            has_io = True
         line = f"F\t.\t{int(top_st.st_size)}\t{fsha}\n".encode("utf-8")
-        return hashlib.sha256(line).hexdigest(), int(top_st.st_size), False
+        return hashlib.sha256(line).hexdigest(), int(top_st.st_size), False, has_io
 
     if not stat.S_ISDIR(top_st.st_mode):
-        return hashlib.sha256(b"O\t.\n").hexdigest(), 0, False
+        return hashlib.sha256(b"O\t.\n").hexdigest(), 0, False, False
 
     records: list[tuple[str, bytes]] = []
     total_bytes = 0
     has_symlink = False
+    has_io_error = False
 
     stack: list[tuple[Path, str]] = [(root_dir, "")]
     while stack:
@@ -741,6 +791,7 @@ def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, boo
             with os.scandir(cur_dir) as it:
                 entries = sorted(list(it), key=lambda e: e.name)
         except OSError:
+            has_io_error = True
             continue
         for entry in entries:
             rel_posix = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
@@ -748,6 +799,7 @@ def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, boo
             try:
                 est = os.lstat(ep)
             except OSError:
+                has_io_error = True
                 continue
             if stat.S_ISLNK(est.st_mode):
                 has_symlink = True
@@ -755,6 +807,7 @@ def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, boo
                     ltarget = os.readlink(ep)
                 except OSError:
                     ltarget = ""
+                    has_io_error = True
                 records.append((rel_posix, f"L\t{rel_posix}\t{ltarget}\n".encode("utf-8")))
             elif stat.S_ISDIR(est.st_mode):
                 records.append((rel_posix, f"D\t{rel_posix}\n".encode("utf-8")))
@@ -766,6 +819,7 @@ def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, boo
                     fsha = _sha256_file_readonly(ep)
                 except OSError:
                     fsha = ""
+                    has_io_error = True
                 records.append((rel_posix, f"F\t{rel_posix}\t{fsize}\t{fsha}\n".encode("utf-8")))
             else:
                 records.append((rel_posix, f"O\t{rel_posix}\n".encode("utf-8")))
@@ -774,7 +828,13 @@ def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, boo
     digest = hashlib.sha256()
     for _key, raw_line in records:
         digest.update(raw_line)
-    return digest.hexdigest(), total_bytes, has_symlink
+    return digest.hexdigest(), total_bytes, has_symlink, has_io_error
+
+
+def compute_tree_manifest_sha256_readonly(root_dir: Path) -> tuple[str, int, bool]:
+    """Compute deterministic read-only ``(tree_manifest_sha256, total_regular_bytes, has_symlink)``."""
+    sha, total_bytes, has_sym, _has_io = _compute_tree_manifest_with_io_state(root_dir)
+    return sha, total_bytes, has_sym
 
 
 def _is_contained_regular_file_readonly(run_dir: Path, rel_name: str) -> bool:
@@ -987,18 +1047,17 @@ def compute_scope_a_handback_state_readonly(
     ).hexdigest()
 
     ack_path = run_dir / "handback_ack.json"
-    try:
-        ack_st = os.lstat(ack_path)
-    except OSError:
+    ack_st, ack_io_err = _safe_lstat_optional(ack_path)
+    if ack_io_err or ack_st is None:
         return "pending_ack", manifest_sha256
     if stat.S_ISLNK(ack_st.st_mode) or not stat.S_ISREG(ack_st.st_mode):
         return "pending_ack", manifest_sha256
 
     try:
-        loaded = json.loads(ack_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        loaded = _parse_strict_json_object_text(ack_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
         return "pending_ack", manifest_sha256
-    if not isinstance(loaded, dict):
+    if loaded is None:
         return "pending_ack", manifest_sha256
 
     receipt_hash = loaded.get("ack_receipt_sha256")
@@ -1017,26 +1076,31 @@ def compute_scope_a_handback_state_readonly(
     return ("acked" if is_valid_ack else "pending_ack"), manifest_sha256
 
 
-def _read_regular_json_dict(path: Path) -> tuple[dict[str, Any] | None, bool]:
-    """Read a JSON dict from ``path`` via ``os.lstat`` without following symlinks.
+def _read_regular_json_dict(path: Path) -> tuple[dict[str, Any] | None, str]:
+    """Read a strict JSON dict from ``path`` via ``os.lstat`` without following symlinks.
 
-    Returns ``(parsed_dict_or_None, is_symlink_detected)``.
+    Returns ``(parsed_dict_or_None, kind)`` where ``kind`` is one of:
+    ``"ok"``, ``"missing"``, ``"symlink"``, ``"io_error"``, or ``"invalid"``.
     """
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None, False
+    st, io_err = _safe_lstat_optional(path)
+    if io_err:
+        return None, "io_error"
+    if st is None:
+        return None, "missing"
     if stat.S_ISLNK(st.st_mode):
-        return None, True
+        return None, "symlink"
     if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
-        return None, False
+        return None, "invalid"
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None, False
-    if not isinstance(parsed, dict):
-        return None, False
-    return parsed, False
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None, "io_error"
+    except UnicodeError:
+        return None, "invalid"
+    parsed = _parse_strict_json_object_text(raw_text)
+    if parsed is None:
+        return None, "invalid"
+    return parsed, "ok"
 
 
 def _format_age(delta_seconds: float) -> int | float:
@@ -1045,6 +1109,66 @@ def _format_age(delta_seconds: float) -> int | float:
     if abs(clamped - float(rounded_int)) < 1e-9:
         return rounded_int
     return round(clamped, 3)
+
+
+def _validate_run_timestamps(
+    status: dict[str, Any],
+    *,
+    state: str,
+    eval_now_utc: datetime,
+) -> tuple[datetime | None, str, str | None]:
+    """Validate ALL present timestamp fields in ``status.json`` for format, future skew, and ordering.
+
+    Returns ``(anchor_dt, anchor_field_used, error_reason_code_or_None)``.
+    """
+    is_inflight = state in INFLIGHT_STATES
+    invalid_format_code = (
+        "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP" if is_inflight else "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
+    )
+
+    parsed_ts: dict[str, datetime] = {}
+    for key in RUN_STATUS_TIMESTAMP_KEYS:
+        if key not in status:
+            continue
+        dt = parse_strict_utc_iso(status[key])
+        if dt is None:
+            return None, "none", invalid_format_code
+        parsed_ts[key] = dt
+
+    if is_inflight:
+        if "queued_utc" in parsed_ts:
+            anchor_dt = parsed_ts["queued_utc"]
+            anchor_field = "status.queued_utc"
+        elif "started_utc" in parsed_ts:
+            anchor_dt = parsed_ts["started_utc"]
+            anchor_field = "status.started_utc"
+        else:
+            return None, "none", "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP"
+    else:
+        if "finished_utc" not in parsed_ts:
+            return None, "none", "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
+        anchor_dt = parsed_ts["finished_utc"]
+        anchor_field = "status.finished_utc"
+
+    # Every present persisted timestamp must be within +60s future clock-skew tolerance.
+    for _k, dt in parsed_ts.items():
+        if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
+            return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+
+    # Enforce strict chronological ordering across all present lifecycle timestamps.
+    ordered_pairs = (
+        ("queued_utc", "started_utc"),
+        ("queued_utc", "finished_utc"),
+        ("queued_utc", "interrupted_utc"),
+        ("started_utc", "finished_utc"),
+        ("started_utc", "interrupted_utc"),
+    )
+    for earlier_key, later_key in ordered_pairs:
+        if earlier_key in parsed_ts and later_key in parsed_ts:
+            if parsed_ts[later_key] < parsed_ts[earlier_key]:
+                return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+
+    return anchor_dt, anchor_field, None
 
 
 def _evaluate_single_run(
@@ -1058,7 +1182,7 @@ def _evaluate_single_run(
 ) -> dict[str, Any]:
     tenant_h = hash_tenant(salt, namespace)
     object_h = hash_object(salt, namespace, "run", run_id)
-    tree_sha, obj_bytes, has_internal_symlink = compute_tree_manifest_sha256_readonly(run_dir)
+    tree_sha, obj_bytes, has_internal_symlink, has_io_error = _compute_tree_manifest_with_io_state(run_dir)
 
     if has_internal_symlink:
         return {
@@ -1086,8 +1210,8 @@ def _evaluate_single_run(
             },
         }
 
-    status, status_is_sym = _read_regular_json_dict(run_dir / "status.json")
-    if status_is_sym:
+    status, status_kind = _read_regular_json_dict(run_dir / "status.json")
+    if status_kind == "symlink":
         return {
             "_raw_id": run_id,
             "_namespace": namespace,
@@ -1110,6 +1234,32 @@ def _evaluate_single_run(
                 "estimated_reclaim_utc": None,
                 "decision": "FAIL_CLOSED_BLOCK",
                 "reason_code": "SYMLINK_DETECTED_FAIL_CLOSED",
+            },
+        }
+
+    if has_io_error or status_kind == "io_error":
+        return {
+            "_raw_id": run_id,
+            "_namespace": namespace,
+            "_anchor_dt": None,
+            "_session_id": None,
+            "_is_anomaly": True,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "run",
+                "state": "anomaly",
+                "handback_state": "not_applicable",
+                "anchor_field_used": "none",
+                "age_seconds": None,
+                "referenced_by_protected_run_count": 0,
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "FAIL_CLOSED_BLOCK",
+                "reason_code": "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
             },
         }
 
@@ -1197,105 +1347,56 @@ def _evaluate_single_run(
             },
         }
 
+    handback_state = "not_ready" if state in INFLIGHT_STATES else "not_applicable"
+    if state in ("completed", "blocked"):
+        handback_state, _manifest_sha = compute_scope_a_handback_state_readonly(
+            run_dir,
+            run_id,
+            namespace,
+            status,
+            env=env,
+        )
+
+    anchor_dt, anchor_field, ts_err_code = _validate_run_timestamps(
+        status,
+        state=state,
+        eval_now_utc=eval_now_utc,
+    )
+    if ts_err_code is not None or anchor_dt is None:
+        return {
+            "_raw_id": run_id,
+            "_namespace": namespace,
+            "_anchor_dt": None,
+            "_session_id": linked_sid,
+            "_is_anomaly": True,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "run",
+                "state": state,
+                "handback_state": handback_state,
+                "anchor_field_used": anchor_field,
+                "age_seconds": None,
+                "referenced_by_protected_run_count": 0,
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "FAIL_CLOSED_SKIP",
+                "reason_code": ts_err_code or "MISSING_OR_INVALID_TERMINAL_TIMESTAMP",
+            },
+        }
+
+    delta = (eval_now_utc - anchor_dt).total_seconds()
+
     if state in INFLIGHT_STATES:
-        anchor_dt: datetime | None = None
-        anchor_field = "none"
-        if "queued_utc" in status and status["queued_utc"] is not None:
-            anchor_dt = parse_strict_utc_iso(status["queued_utc"])
-            anchor_field = "status.queued_utc"
-            if anchor_dt is not None and "started_utc" in status and status["started_utc"] is not None:
-                s_dt = parse_strict_utc_iso(status["started_utc"])
-                if s_dt is None:
-                    anchor_dt = None
-                elif s_dt < anchor_dt:
-                    return {
-                        "_raw_id": run_id,
-                        "_namespace": namespace,
-                        "_anchor_dt": None,
-                        "_session_id": linked_sid,
-                        "_is_anomaly": True,
-                        "_is_cross_tenant": False,
-                        "entry": {
-                            "tenant_hash": tenant_h,
-                            "object_hash": object_h,
-                            "object_type": "run",
-                            "state": state,
-                            "handback_state": "not_ready",
-                            "anchor_field_used": anchor_field,
-                            "age_seconds": None,
-                            "referenced_by_protected_run_count": 0,
-                            "quota_rank_in_deletable_pool": None,
-                            "object_bytes": obj_bytes,
-                            "tree_manifest_sha256": tree_sha,
-                            "estimated_reclaim_utc": None,
-                            "decision": "FAIL_CLOSED_SKIP",
-                            "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
-                        },
-                    }
-        elif "started_utc" in status and status["started_utc"] is not None:
-            anchor_dt = parse_strict_utc_iso(status["started_utc"])
-            anchor_field = "status.started_utc"
-
-        if anchor_dt is None:
-            return {
-                "_raw_id": run_id,
-                "_namespace": namespace,
-                "_anchor_dt": None,
-                "_session_id": linked_sid,
-                "_is_anomaly": True,
-                "_is_cross_tenant": False,
-                "entry": {
-                    "tenant_hash": tenant_h,
-                    "object_hash": object_h,
-                    "object_type": "run",
-                    "state": state,
-                    "handback_state": "not_ready",
-                    "anchor_field_used": "none",
-                    "age_seconds": None,
-                    "referenced_by_protected_run_count": 0,
-                    "quota_rank_in_deletable_pool": None,
-                    "object_bytes": obj_bytes,
-                    "tree_manifest_sha256": tree_sha,
-                    "estimated_reclaim_utc": None,
-                    "decision": "FAIL_CLOSED_SKIP",
-                    "reason_code": "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP",
-                },
-            }
-
-        delta = (eval_now_utc - anchor_dt).total_seconds()
-        if delta < -float(MAX_CLOCK_SKEW_SECONDS):
-            return {
-                "_raw_id": run_id,
-                "_namespace": namespace,
-                "_anchor_dt": None,
-                "_session_id": linked_sid,
-                "_is_anomaly": True,
-                "_is_cross_tenant": False,
-                "entry": {
-                    "tenant_hash": tenant_h,
-                    "object_hash": object_h,
-                    "object_type": "run",
-                    "state": state,
-                    "handback_state": "not_ready",
-                    "anchor_field_used": anchor_field,
-                    "age_seconds": None,
-                    "referenced_by_protected_run_count": 0,
-                    "quota_rank_in_deletable_pool": None,
-                    "object_bytes": obj_bytes,
-                    "tree_manifest_sha256": tree_sha,
-                    "estimated_reclaim_utc": None,
-                    "decision": "FAIL_CLOSED_SKIP",
-                    "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
-                },
-            }
-
         if delta <= float(INFLIGHT_MAX_SECONDS):
             decision = "KEEP_PROTECTED"
             reason_code = "PROTECTED_INFLIGHT_UNDER_30M"
         else:
             decision = "WOULD_MARK_INTERRUPTED"
             reason_code = "INFLIGHT_TIMEOUT_30M_WOULD_INTERRUPT"
-
         return {
             "_raw_id": run_id,
             "_namespace": namespace,
@@ -1321,125 +1422,8 @@ def _evaluate_single_run(
             },
         }
 
-    # Terminal states: completed, blocked, failed, interrupted — strictly anchor on status.finished_utc.
-    handback_state, _manifest_sha = compute_scope_a_handback_state_readonly(
-        run_dir,
-        run_id,
-        namespace,
-        status,
-        env=env,
-    )
-    fin_raw = status.get("finished_utc")
-    fin_dt = parse_strict_utc_iso(fin_raw)
-    if fin_dt is None:
-        return {
-            "_raw_id": run_id,
-            "_namespace": namespace,
-            "_anchor_dt": None,
-            "_session_id": linked_sid,
-            "_is_anomaly": True,
-            "_is_cross_tenant": False,
-            "entry": {
-                "tenant_hash": tenant_h,
-                "object_hash": object_h,
-                "object_type": "run",
-                "state": state,
-                "handback_state": handback_state,
-                "anchor_field_used": "none",
-                "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
-                "quota_rank_in_deletable_pool": None,
-                "object_bytes": obj_bytes,
-                "tree_manifest_sha256": tree_sha,
-                "estimated_reclaim_utc": None,
-                "decision": "FAIL_CLOSED_SKIP",
-                "reason_code": "MISSING_OR_INVALID_TERMINAL_TIMESTAMP",
-            },
-        }
-
-    for earlier_key in ("queued_utc", "started_utc"):
-        if earlier_key in status and status[earlier_key] is not None:
-            earlier_dt = parse_strict_utc_iso(status[earlier_key])
-            if earlier_dt is None:
-                return {
-                    "_raw_id": run_id,
-                    "_namespace": namespace,
-                    "_anchor_dt": None,
-                    "_session_id": linked_sid,
-                    "_is_anomaly": True,
-                    "_is_cross_tenant": False,
-                    "entry": {
-                        "tenant_hash": tenant_h,
-                        "object_hash": object_h,
-                        "object_type": "run",
-                        "state": state,
-                        "handback_state": handback_state,
-                        "anchor_field_used": "status.finished_utc",
-                        "age_seconds": None,
-                        "referenced_by_protected_run_count": 0,
-                        "quota_rank_in_deletable_pool": None,
-                        "object_bytes": obj_bytes,
-                        "tree_manifest_sha256": tree_sha,
-                        "estimated_reclaim_utc": None,
-                        "decision": "FAIL_CLOSED_SKIP",
-                        "reason_code": "MISSING_OR_INVALID_TERMINAL_TIMESTAMP",
-                    },
-                }
-            if fin_dt < earlier_dt:
-                return {
-                    "_raw_id": run_id,
-                    "_namespace": namespace,
-                    "_anchor_dt": None,
-                    "_session_id": linked_sid,
-                    "_is_anomaly": True,
-                    "_is_cross_tenant": False,
-                    "entry": {
-                        "tenant_hash": tenant_h,
-                        "object_hash": object_h,
-                        "object_type": "run",
-                        "state": state,
-                        "handback_state": handback_state,
-                        "anchor_field_used": "status.finished_utc",
-                        "age_seconds": None,
-                        "referenced_by_protected_run_count": 0,
-                        "quota_rank_in_deletable_pool": None,
-                        "object_bytes": obj_bytes,
-                        "tree_manifest_sha256": tree_sha,
-                        "estimated_reclaim_utc": None,
-                        "decision": "FAIL_CLOSED_SKIP",
-                        "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
-                    },
-                }
-
-    delta = (eval_now_utc - fin_dt).total_seconds()
-    if delta < -float(MAX_CLOCK_SKEW_SECONDS):
-        return {
-            "_raw_id": run_id,
-            "_namespace": namespace,
-            "_anchor_dt": None,
-            "_session_id": linked_sid,
-            "_is_anomaly": True,
-            "_is_cross_tenant": False,
-            "entry": {
-                "tenant_hash": tenant_h,
-                "object_hash": object_h,
-                "object_type": "run",
-                "state": state,
-                "handback_state": handback_state,
-                "anchor_field_used": "status.finished_utc",
-                "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
-                "quota_rank_in_deletable_pool": None,
-                "object_bytes": obj_bytes,
-                "tree_manifest_sha256": tree_sha,
-                "estimated_reclaim_utc": None,
-                "decision": "FAIL_CLOSED_SKIP",
-                "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
-            },
-        }
-
-    ttl_reclaim_dt = fin_dt + timedelta(seconds=TERMINAL_TTL_SECONDS)
-    hard_cap_dt = fin_dt + timedelta(seconds=HARD_CEILING_SECONDS)
+    ttl_reclaim_dt = anchor_dt + timedelta(seconds=TERMINAL_TTL_SECONDS)
+    hard_cap_dt = anchor_dt + timedelta(seconds=HARD_CEILING_SECONDS)
 
     if delta > float(HARD_CEILING_SECONDS):
         decision = "WOULD_FORCE_EVICT_24H"
@@ -1463,7 +1447,6 @@ def _evaluate_single_run(
             reason_code = "ACKED_ELIGIBLE_FOR_EVICTION"
             est_reclaim = _format_utc_z(eval_now_utc)
     else:
-        # failed / interrupted with valid finished_utc
         if delta > float(TERMINAL_TTL_SECONDS):
             decision = "WOULD_EVICT_TTL"
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
@@ -1476,7 +1459,7 @@ def _evaluate_single_run(
     return {
         "_raw_id": run_id,
         "_namespace": namespace,
-        "_anchor_dt": fin_dt,
+        "_anchor_dt": anchor_dt,
         "_session_id": linked_sid,
         "_is_anomaly": False,
         "_is_cross_tenant": False,
@@ -1513,7 +1496,9 @@ def _evaluate_single_session(
 ) -> dict[str, Any]:
     tenant_h = hash_tenant(salt, namespace)
     object_h = hash_object(salt, namespace, "session", session_id)
-    tree_sha, obj_bytes, has_internal_symlink = compute_tree_manifest_sha256_readonly(sess_dir)
+    tree_sha, obj_bytes, has_internal_symlink, has_io_error = _compute_tree_manifest_with_io_state(sess_dir)
+
+    ref_protected_rids: set[str] = set(protected_runs_referencing_sid.get(session_id, set()))
 
     if has_internal_symlink:
         return {
@@ -1530,7 +1515,7 @@ def _evaluate_single_session(
                 "handback_state": "not_applicable",
                 "anchor_field_used": "none",
                 "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
+                "referenced_by_protected_run_count": len(ref_protected_rids),
                 "quota_rank_in_deletable_pool": None,
                 "object_bytes": obj_bytes,
                 "tree_manifest_sha256": tree_sha,
@@ -1540,8 +1525,8 @@ def _evaluate_single_session(
             },
         }
 
-    meta, meta_is_sym = _read_regular_json_dict(sess_dir / "session_meta.json")
-    if meta_is_sym:
+    meta, meta_kind = _read_regular_json_dict(sess_dir / "session_meta.json")
+    if meta_kind == "symlink":
         return {
             "_raw_id": session_id,
             "_namespace": namespace,
@@ -1556,13 +1541,38 @@ def _evaluate_single_session(
                 "handback_state": "not_applicable",
                 "anchor_field_used": "none",
                 "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
+                "referenced_by_protected_run_count": len(ref_protected_rids),
                 "quota_rank_in_deletable_pool": None,
                 "object_bytes": obj_bytes,
                 "tree_manifest_sha256": tree_sha,
                 "estimated_reclaim_utc": None,
                 "decision": "FAIL_CLOSED_BLOCK",
                 "reason_code": "SYMLINK_DETECTED_FAIL_CLOSED",
+            },
+        }
+
+    if has_io_error or meta_kind == "io_error":
+        return {
+            "_raw_id": session_id,
+            "_namespace": namespace,
+            "_anchor_dt": None,
+            "_is_anomaly": True,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "session",
+                "state": "anomaly",
+                "handback_state": "not_applicable",
+                "anchor_field_used": "none",
+                "age_seconds": None,
+                "referenced_by_protected_run_count": len(ref_protected_rids),
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "FAIL_CLOSED_BLOCK",
+                "reason_code": "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
             },
         }
 
@@ -1583,7 +1593,7 @@ def _evaluate_single_session(
                     "handback_state": "not_applicable",
                     "anchor_field_used": "none",
                     "age_seconds": None,
-                    "referenced_by_protected_run_count": 0,
+                    "referenced_by_protected_run_count": len(ref_protected_rids),
                     "quota_rank_in_deletable_pool": None,
                     "object_bytes": obj_bytes,
                     "tree_manifest_sha256": tree_sha,
@@ -1593,7 +1603,6 @@ def _evaluate_single_session(
                 },
             }
 
-    ref_protected_rids: set[str] = set(protected_runs_referencing_sid.get(session_id, set()))
     meta_run_ids: list[str] = []
     if meta is not None and isinstance(meta.get("run_ids"), list):
         for rid in meta["run_ids"]:
@@ -1604,62 +1613,32 @@ def _evaluate_single_session(
 
     ref_count = len(ref_protected_rids)
 
-    # Parse persisted UTC timestamps from session_meta.json if available.
+    # Validate ALL present persisted UTC timestamps in session_meta.json BEFORE active-reference classification.
     parsed_meta_anchors: list[tuple[datetime, str]] = []
+    parsed_sess_by_key: dict[str, datetime] = {}
     timestamp_format_bad = False
     timestamp_skew_bad = False
-    created_dt: datetime | None = None
-    updated_dt: datetime | None = None
 
     if meta is not None:
-        for field_name in ("last_referenced_utc", "updated_utc", "created_utc"):
-            if field_name in meta and meta[field_name] is not None:
-                dt = parse_strict_utc_iso(meta[field_name])
-                if dt is None:
-                    timestamp_format_bad = True
-                else:
-                    if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
-                        timestamp_skew_bad = True
-                    parsed_meta_anchors.append((dt, f"session_meta.{field_name}"))
-                    if field_name == "created_utc":
-                        created_dt = dt
-                    elif field_name == "updated_utc":
-                        updated_dt = dt
-        if created_dt is not None and updated_dt is not None and updated_dt < created_dt:
-            timestamp_skew_bad = True
+        for field_name in SESSION_META_TIMESTAMP_KEYS:
+            if field_name not in meta:
+                continue
+            dt = parse_strict_utc_iso(meta[field_name])
+            if dt is None:
+                timestamp_format_bad = True
+            else:
+                if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
+                    timestamp_skew_bad = True
+                parsed_meta_anchors.append((dt, f"session_meta.{field_name}"))
+                parsed_sess_by_key[field_name] = dt
 
-    if ref_count > 0:
-        best_anchor_dt: datetime | None = None
-        best_anchor_field = "referenced_by_protected_run"
-        age_val: int | float | None = None
-        if parsed_meta_anchors and not timestamp_format_bad and not timestamp_skew_bad:
-            best_anchor_dt, best_anchor_field = max(parsed_meta_anchors, key=lambda item: item[0])
-            age_val = _format_age((eval_now_utc - best_anchor_dt).total_seconds())
-        return {
-            "_raw_id": session_id,
-            "_namespace": namespace,
-            "_anchor_dt": best_anchor_dt,
-            "_is_anomaly": False,
-            "_is_cross_tenant": False,
-            "entry": {
-                "tenant_hash": tenant_h,
-                "object_hash": object_h,
-                "object_type": "session",
-                "state": "active",
-                "handback_state": "not_applicable",
-                "anchor_field_used": best_anchor_field,
-                "age_seconds": age_val,
-                "referenced_by_protected_run_count": ref_count,
-                "quota_rank_in_deletable_pool": None,
-                "object_bytes": obj_bytes,
-                "tree_manifest_sha256": tree_sha,
-                "estimated_reclaim_utc": None,
-                "decision": "KEEP_PROTECTED",
-                "reason_code": "PROTECTED_REFERENCED_BY_ACTIVE_OR_UNACKED_RUN",
-            },
-        }
+        if "created_utc" in parsed_sess_by_key:
+            c_dt = parsed_sess_by_key["created_utc"]
+            for later_field in ("updated_utc", "last_referenced_utc"):
+                if later_field in parsed_sess_by_key and parsed_sess_by_key[later_field] < c_dt:
+                    timestamp_skew_bad = True
 
-    # Unreferenced session: must have valid session_meta.json with >=1 valid persisted UTC timestamp (ZERO st_mtime fallback).
+    # Missing session_meta.json or missing/malformed persisted UTC timestamps MUST fail closed even if referenced!
     if meta is None or timestamp_format_bad or not parsed_meta_anchors:
         return {
             "_raw_id": session_id,
@@ -1675,7 +1654,7 @@ def _evaluate_single_session(
                 "handback_state": "not_applicable",
                 "anchor_field_used": "none",
                 "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
+                "referenced_by_protected_run_count": ref_count,
                 "quota_rank_in_deletable_pool": None,
                 "object_bytes": obj_bytes,
                 "tree_manifest_sha256": tree_sha,
@@ -1700,13 +1679,40 @@ def _evaluate_single_session(
                 "handback_state": "not_applicable",
                 "anchor_field_used": parsed_meta_anchors[0][1],
                 "age_seconds": None,
-                "referenced_by_protected_run_count": 0,
+                "referenced_by_protected_run_count": ref_count,
                 "quota_rank_in_deletable_pool": None,
                 "object_bytes": obj_bytes,
                 "tree_manifest_sha256": tree_sha,
                 "estimated_reclaim_utc": None,
                 "decision": "FAIL_CLOSED_SKIP",
                 "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
+            },
+        }
+
+    if ref_count > 0:
+        best_anchor_dt, best_anchor_field = max(parsed_meta_anchors, key=lambda item: item[0])
+        age_val = _format_age((eval_now_utc - best_anchor_dt).total_seconds())
+        return {
+            "_raw_id": session_id,
+            "_namespace": namespace,
+            "_anchor_dt": best_anchor_dt,
+            "_is_anomaly": False,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "session",
+                "state": "active",
+                "handback_state": "not_applicable",
+                "anchor_field_used": best_anchor_field,
+                "age_seconds": age_val,
+                "referenced_by_protected_run_count": ref_count,
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "KEEP_PROTECTED",
+                "reason_code": "PROTECTED_REFERENCED_BY_ACTIVE_OR_UNACKED_RUN",
             },
         }
 
@@ -1789,6 +1795,52 @@ def _make_anomaly_entry(
     }
 
 
+def _parse_ticket_expiration(
+    record: dict[str, Any],
+    *,
+    eval_now_utc: datetime,
+) -> tuple[datetime | None, str]:
+    """Validate expiration and optional creation timestamps on an upload ticket record."""
+    created_dt: datetime | None = None
+    if "created_utc" in record:
+        created_dt = parse_strict_utc_iso(record["created_utc"])
+        if created_dt is None:
+            return None, "none"
+        if (eval_now_utc - created_dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
+            return None, "none"
+
+    exp_dt: datetime | None = None
+    anchor_field = "none"
+
+    if "expires_utc" in record:
+        exp_dt = parse_strict_utc_iso(record["expires_utc"])
+        if exp_dt is None:
+            return None, "none"
+        anchor_field = "ticket.expires_utc"
+
+    if "expires_at" in record:
+        raw_exp = record["expires_at"]
+        parsed_at: datetime | None = None
+        if type(raw_exp) in (int, float) and math.isfinite(float(raw_exp)) and float(raw_exp) > 0.0:
+            try:
+                parsed_at = datetime.fromtimestamp(float(raw_exp), tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                parsed_at = None
+        elif isinstance(raw_exp, str):
+            parsed_at = parse_strict_utc_iso(raw_exp)
+        if parsed_at is None:
+            return None, "none"
+        if exp_dt is None:
+            exp_dt = parsed_at
+            anchor_field = "ticket.expires_at"
+
+    if exp_dt is None:
+        return None, "none"
+    if created_dt is not None and exp_dt < created_dt:
+        return None, "none"
+    return exp_dt, anchor_field
+
+
 def _scan_upload_tickets_readonly(
     runs_root: Path,
     *,
@@ -1797,23 +1849,34 @@ def _scan_upload_tickets_readonly(
     eval_now_utc: datetime,
     salt: str,
 ) -> tuple[list[tuple[str, dict[str, Any], bool]], set[str]]:
-    """Scan ``upload_tickets/*.json`` without unlinking or modifying anything.
-
-    Returns ``(list_of_(namespace, entry_dict, is_anomaly), set_of_namespaces_with_tickets)``.
-    """
+    """Scan ``upload_tickets/*.json`` strictly fail-closed in BOTH all-namespace and single-namespace modes."""
     tickets_dir = runs_root / "upload_tickets"
-    if not os.path.lexists(tickets_dir):
+    attr_ns = target_namespace if (scope_mode == "single_namespace" and target_namespace) else "default"
+
+    td_st, td_io_err = _safe_lstat_optional(tickets_dir)
+    if td_io_err:
+        return [
+            (
+                attr_ns,
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=attr_ns,
+                    object_type="upload_ticket",
+                    raw_id="upload_tickets_io_error",
+                    object_bytes=0,
+                    tree_sha=hashlib.sha256(b"").hexdigest(),
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                ),
+                True,
+            )
+        ], {attr_ns}
+    if td_st is None:
         return [], set()
 
     results: list[tuple[str, dict[str, Any], bool]] = []
     ticket_namespaces: set[str] = set()
 
-    try:
-        td_st = os.lstat(tickets_dir)
-    except OSError:
-        return [], set()
-
-    attr_ns = target_namespace if (scope_mode == "single_namespace" and target_namespace) else "default"
     if stat.S_ISLNK(td_st.st_mode):
         tree_sha, _, _ = compute_tree_manifest_sha256_readonly(tickets_dir)
         results.append(
@@ -1860,13 +1923,46 @@ def _scan_upload_tickets_readonly(
         with os.scandir(tickets_dir) as it:
             entries = sorted(list(it), key=lambda e: e.name)
     except OSError:
+        results.append(
+            (
+                attr_ns,
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=attr_ns,
+                    object_type="upload_ticket",
+                    raw_id="upload_tickets_scandir_error",
+                    object_bytes=0,
+                    tree_sha=hashlib.sha256(b"").hexdigest(),
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                ),
+                True,
+            )
+        )
+        ticket_namespaces.add(attr_ns)
         return results, ticket_namespaces
 
     for entry in entries:
         ep = Path(entry.path)
-        try:
-            est = os.lstat(ep)
-        except OSError:
+        est, e_io_err = _safe_lstat_optional(ep)
+        if e_io_err or est is None:
+            results.append(
+                (
+                    attr_ns,
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=attr_ns,
+                        object_type="upload_ticket",
+                        raw_id=entry.name,
+                        object_bytes=0,
+                        tree_sha=hashlib.sha256(b"").hexdigest(),
+                        decision="FAIL_CLOSED_BLOCK",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    ),
+                    True,
+                )
+            )
+            ticket_namespaces.add(attr_ns)
             continue
 
         if stat.S_ISLNK(est.st_mode):
@@ -1891,113 +1987,92 @@ def _scan_upload_tickets_readonly(
             continue
 
         if not stat.S_ISREG(est.st_mode) or not entry.name.endswith(".json"):
-            if scope_mode == "all_namespaces":
-                tree_sha, obj_bytes, _ = compute_tree_manifest_sha256_readonly(ep)
-                results.append(
-                    (
-                        "default",
-                        _make_anomaly_entry(
-                            salt=salt,
-                            namespace="default",
-                            object_type="orphan",
-                            raw_id=entry.name,
-                            object_bytes=obj_bytes,
-                            tree_sha=tree_sha,
-                            decision="FAIL_CLOSED_SKIP",
-                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
-                        ),
-                        True,
-                    )
+            tree_sha, obj_bytes, has_sym, sub_io_err = _compute_tree_manifest_with_io_state(ep)
+            dec = "FAIL_CLOSED_BLOCK" if (has_sym or sub_io_err) else "FAIL_CLOSED_SKIP"
+            rcode = "SYMLINK_DETECTED_FAIL_CLOSED" if has_sym else "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY"
+            results.append(
+                (
+                    attr_ns,
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=attr_ns,
+                        object_type="orphan",
+                        raw_id=entry.name,
+                        object_bytes=obj_bytes,
+                        tree_sha=tree_sha,
+                        decision=dec,
+                        reason_code=rcode,
+                    ),
+                    True,
                 )
-                ticket_namespaces.add("default")
+            )
+            ticket_namespaces.add(attr_ns)
             continue
 
         stem = entry.name[:-5]
-        record, _is_sym = _read_regular_json_dict(ep)
         fsize = int(est.st_size)
+        file_io_err = False
         try:
             fsha = _sha256_file_readonly(ep)
         except OSError:
             fsha = hashlib.sha256(b"").hexdigest()
+            file_io_err = True
 
-        if record is None or not TICKET_STEM_RE.fullmatch(stem):
-            if scope_mode == "all_namespaces":
-                results.append(
-                    (
-                        "default",
-                        _make_anomaly_entry(
-                            salt=salt,
-                            namespace="default",
-                            object_type="upload_ticket",
-                            raw_id=entry.name,
-                            object_bytes=fsize,
-                            tree_sha=fsha,
-                            decision="FAIL_CLOSED_SKIP",
-                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
-                        ),
-                        True,
-                    )
-                )
-                ticket_namespaces.add("default")
-            continue
-
-        raw_tns = record.get("user_namespace")
-        if raw_tns is None or raw_tns == "":
-            tns = "default"
-        elif isinstance(raw_tns, str) and raw_tns not in RESERVED_ROOT_NAMES and USER_NAMESPACE_RE.fullmatch(raw_tns):
-            tns = raw_tns
-        else:
-            if scope_mode == "all_namespaces":
-                results.append(
-                    (
-                        "default",
-                        _make_anomaly_entry(
-                            salt=salt,
-                            namespace="default",
-                            object_type="upload_ticket",
-                            raw_id=stem,
-                            object_bytes=fsize,
-                            tree_sha=fsha,
-                            decision="FAIL_CLOSED_SKIP",
-                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
-                        ),
-                        True,
-                    )
-                )
-                ticket_namespaces.add("default")
-            continue
-
-        if scope_mode == "single_namespace" and tns != target_namespace:
-            continue
-
-        ticket_namespaces.add(tns)
-
-        exp_dt: datetime | None = None
-        anchor_field = "none"
-        if "expires_utc" in record and record["expires_utc"] is not None:
-            exp_dt = parse_strict_utc_iso(record["expires_utc"])
-            anchor_field = "ticket.expires_utc"
-        elif "expires_at" in record and record["expires_at"] is not None:
-            raw_exp = record["expires_at"]
-            if type(raw_exp) in (int, float):
-                exp_f = float(raw_exp)
-                if exp_f == exp_f and exp_f not in (float("inf"), float("-inf")) and exp_f > 0:
-                    try:
-                        exp_dt = datetime.fromtimestamp(exp_f, tz=timezone.utc)
-                        anchor_field = "ticket.expires_at"
-                    except (OSError, OverflowError, ValueError):
-                        exp_dt = None
-            elif isinstance(raw_exp, str):
-                exp_dt = parse_strict_utc_iso(raw_exp)
-                anchor_field = "ticket.expires_at"
-
-        if exp_dt is None:
+        record, rec_kind = _read_regular_json_dict(ep)
+        if file_io_err or rec_kind == "io_error":
             results.append(
                 (
-                    tns,
+                    attr_ns,
                     _make_anomaly_entry(
                         salt=salt,
-                        namespace=tns,
+                        namespace=attr_ns,
+                        object_type="upload_ticket",
+                        raw_id=entry.name,
+                        object_bytes=fsize,
+                        tree_sha=fsha,
+                        decision="FAIL_CLOSED_BLOCK",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    ),
+                    True,
+                )
+            )
+            ticket_namespaces.add(attr_ns)
+            continue
+
+        if record is None or not TICKET_STEM_RE.fullmatch(stem):
+            results.append(
+                (
+                    attr_ns,
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=attr_ns,
+                        object_type="upload_ticket",
+                        raw_id=entry.name,
+                        object_bytes=fsize,
+                        tree_sha=fsha,
+                        decision="FAIL_CLOSED_SKIP",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    ),
+                    True,
+                )
+            )
+            ticket_namespaces.add(attr_ns)
+            continue
+
+        # Strictly require an explicit, valid user_namespace string (zero fallback to "default").
+        raw_tns = record.get("user_namespace")
+        if (
+            not isinstance(raw_tns, str)
+            or raw_tns == ""
+            or raw_tns in RESERVED_ROOT_NAMES
+            or not USER_NAMESPACE_RE.fullmatch(raw_tns)
+        ):
+            results.append(
+                (
+                    attr_ns,
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=attr_ns,
                         object_type="upload_ticket",
                         raw_id=stem,
                         object_bytes=fsize,
@@ -2008,7 +2083,37 @@ def _scan_upload_tickets_readonly(
                     True,
                 )
             )
+            ticket_namespaces.add(attr_ns)
             continue
+
+        tns = raw_tns
+        exp_dt, anchor_field = _parse_ticket_expiration(record, eval_now_utc=eval_now_utc)
+        if exp_dt is None:
+            err_ns = target_namespace if (scope_mode == "single_namespace" and target_namespace) else tns
+            results.append(
+                (
+                    err_ns,
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=err_ns,
+                        object_type="upload_ticket",
+                        raw_id=stem,
+                        object_bytes=fsize,
+                        tree_sha=fsha,
+                        decision="FAIL_CLOSED_SKIP",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    ),
+                    True,
+                )
+            )
+            ticket_namespaces.add(err_ns)
+            continue
+
+        # Only when both ticket structure and explicit user_namespace are 100% valid may non-target tenants be ignored.
+        if scope_mode == "single_namespace" and tns != target_namespace:
+            continue
+
+        ticket_namespaces.add(tns)
 
         overdue_delta = (eval_now_utc - exp_dt).total_seconds()
         if overdue_delta > 0.0:
@@ -2056,30 +2161,97 @@ def _scan_namespace_readonly(
     salt: str,
     env: dict[str, str] | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
-    """Read-only evaluation of one namespace (``default`` or ``users/<namespace>``)."""
-    if namespace == "default":
-        runs_parent = runs_root
-        sessions_parent = runs_root / "sessions"
-        skip_in_runs = RESERVED_ROOT_NAMES
-        user_container: Path | None = None
-    else:
-        user_container = runs_root / "users" / namespace
-        runs_parent = user_container / "runs"
-        sessions_parent = user_container / "sessions"
-        skip_in_runs = frozenset()
-
+    """Read-only evaluation of one namespace with per-segment ``os.lstat`` before descending into any child."""
     anomaly_entries: list[dict[str, Any]] = []
     orphan_count = 0
     cross_tenant_count = 0
 
-    if user_container is not None and os.path.lexists(user_container):
-        try:
-            uc_st = os.lstat(user_container)
-        except OSError:
-            uc_st = None
-        if uc_st is not None:
-            if stat.S_ISLNK(uc_st.st_mode):
+    can_scan_runs = False
+    can_scan_sessions = False
+    runs_parent: Path = runs_root
+    sessions_parent: Path = runs_root / "sessions"
+    skip_in_runs: frozenset[str] = frozenset()
+
+    if namespace == "default":
+        runs_parent = runs_root
+        sessions_parent = runs_root / "sessions"
+        skip_in_runs = RESERVED_ROOT_NAMES
+        can_scan_runs = True
+        can_scan_sessions = True
+    else:
+        # Step 1: os.lstat(runs_root / "users") BEFORE touching users/<namespace>.
+        users_dir = runs_root / "users"
+        u_st, u_io_err = _safe_lstat_optional(users_dir)
+        if u_io_err:
+            orphan_count += 1
+            anomaly_entries.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=namespace,
+                    object_type="orphan",
+                    raw_id="users_container_io_error",
+                    object_bytes=0,
+                    tree_sha=hashlib.sha256(b"").hexdigest(),
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                )
+            )
+        elif u_st is None:
+            # Optional users/ container has not been created yet on this readable volume.
+            pass
+        elif stat.S_ISLNK(u_st.st_mode):
+            tsha, _, _ = compute_tree_manifest_sha256_readonly(users_dir)
+            orphan_count += 1
+            anomaly_entries.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=namespace,
+                    object_type="orphan",
+                    raw_id="users_container_symlink",
+                    object_bytes=0,
+                    tree_sha=tsha,
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
+                )
+            )
+        elif not stat.S_ISDIR(u_st.st_mode):
+            tsha, obytes, _ = compute_tree_manifest_sha256_readonly(users_dir)
+            orphan_count += 1
+            anomaly_entries.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=namespace,
+                    object_type="orphan",
+                    raw_id="users_container_non_dir",
+                    object_bytes=obytes,
+                    tree_sha=tsha,
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                )
+            )
+        else:
+            # Step 2: os.lstat(runs_root / "users" / namespace) BEFORE touching runs/ or sessions/.
+            user_container = users_dir / namespace
+            uc_st, uc_io_err = _safe_lstat_optional(user_container)
+            if uc_io_err:
+                orphan_count += 1
+                anomaly_entries.append(
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace=namespace,
+                        object_type="orphan",
+                        raw_id="user_root_io_error",
+                        object_bytes=0,
+                        tree_sha=hashlib.sha256(b"").hexdigest(),
+                        decision="FAIL_CLOSED_BLOCK",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    )
+                )
+            elif uc_st is None:
+                pass
+            elif stat.S_ISLNK(uc_st.st_mode):
                 tsha, _, _ = compute_tree_manifest_sha256_readonly(user_container)
+                orphan_count += 1
                 anomaly_entries.append(
                     _make_anomaly_entry(
                         salt=salt,
@@ -2108,54 +2280,96 @@ def _scan_namespace_readonly(
                     )
                 )
             else:
+                runs_parent = user_container / "runs"
+                sessions_parent = user_container / "sessions"
+                can_scan_runs = True
+                can_scan_sessions = True
                 try:
                     with os.scandir(user_container) as uc_it:
-                        for uc_entry in sorted(list(uc_it), key=lambda e: e.name):
-                            if uc_entry.name in ("runs", "sessions"):
-                                continue
-                            ep = Path(uc_entry.path)
-                            try:
-                                est = os.lstat(ep)
-                            except OSError:
-                                continue
-                            tsha, obytes, _ = compute_tree_manifest_sha256_readonly(ep)
-                            if stat.S_ISLNK(est.st_mode):
-                                anomaly_entries.append(
-                                    _make_anomaly_entry(
-                                        salt=salt,
-                                        namespace=namespace,
-                                        object_type="orphan",
-                                        raw_id=f"user_child:{uc_entry.name}",
-                                        object_bytes=0,
-                                        tree_sha=tsha,
-                                        decision="FAIL_CLOSED_BLOCK",
-                                        reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
-                                    )
-                                )
-                            else:
-                                orphan_count += 1
-                                anomaly_entries.append(
-                                    _make_anomaly_entry(
-                                        salt=salt,
-                                        namespace=namespace,
-                                        object_type="orphan",
-                                        raw_id=f"user_child:{uc_entry.name}",
-                                        object_bytes=obytes,
-                                        tree_sha=tsha,
-                                        decision="FAIL_CLOSED_SKIP",
-                                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
-                                    )
-                                )
+                        uc_children = sorted(list(uc_it), key=lambda e: e.name)
                 except OSError:
-                    pass
+                    uc_children = []
+                    orphan_count += 1
+                    anomaly_entries.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace=namespace,
+                            object_type="orphan",
+                            raw_id="user_root_scandir_error",
+                            object_bytes=0,
+                            tree_sha=hashlib.sha256(b"").hexdigest(),
+                            decision="FAIL_CLOSED_BLOCK",
+                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                        )
+                    )
+                for uc_entry in uc_children:
+                    if uc_entry.name in ("runs", "sessions"):
+                        continue
+                    ep = Path(uc_entry.path)
+                    est, e_io_err = _safe_lstat_optional(ep)
+                    if e_io_err or est is None:
+                        orphan_count += 1
+                        anomaly_entries.append(
+                            _make_anomaly_entry(
+                                salt=salt,
+                                namespace=namespace,
+                                object_type="orphan",
+                                raw_id=f"user_child:{uc_entry.name}",
+                                object_bytes=0,
+                                tree_sha=hashlib.sha256(b"").hexdigest(),
+                                decision="FAIL_CLOSED_BLOCK",
+                                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                            )
+                        )
+                        continue
+                    tsha, obytes, has_sym, sub_io = _compute_tree_manifest_with_io_state(ep)
+                    if stat.S_ISLNK(est.st_mode) or has_sym:
+                        orphan_count += 1
+                        anomaly_entries.append(
+                            _make_anomaly_entry(
+                                salt=salt,
+                                namespace=namespace,
+                                object_type="orphan",
+                                raw_id=f"user_child:{uc_entry.name}",
+                                object_bytes=0,
+                                tree_sha=tsha,
+                                decision="FAIL_CLOSED_BLOCK",
+                                reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
+                            )
+                        )
+                    else:
+                        orphan_count += 1
+                        anomaly_entries.append(
+                            _make_anomaly_entry(
+                                salt=salt,
+                                namespace=namespace,
+                                object_type="orphan",
+                                raw_id=f"user_child:{uc_entry.name}",
+                                object_bytes=obytes,
+                                tree_sha=tsha,
+                                decision="FAIL_CLOSED_BLOCK" if sub_io else "FAIL_CLOSED_SKIP",
+                                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                            )
+                        )
 
     run_wrappers: list[dict[str, Any]] = []
-    if os.path.lexists(runs_parent):
-        try:
-            rp_st = os.lstat(runs_parent)
-        except OSError:
-            rp_st = None
-        if rp_st is not None:
+    if can_scan_runs:
+        rp_st, rp_io_err = _safe_lstat_optional(runs_parent)
+        if rp_io_err:
+            orphan_count += 1
+            anomaly_entries.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=namespace,
+                    object_type="run",
+                    raw_id="runs_parent_io_error",
+                    object_bytes=0,
+                    tree_sha=hashlib.sha256(b"").hexdigest(),
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                )
+            )
+        elif rp_st is not None:
             if stat.S_ISLNK(rp_st.st_mode):
                 tsha, _, _ = compute_tree_manifest_sha256_readonly(runs_parent)
                 anomaly_entries.append(
@@ -2191,13 +2405,38 @@ def _scan_namespace_readonly(
                         rp_entries = sorted(list(rp_it), key=lambda e: e.name)
                 except OSError:
                     rp_entries = []
+                    orphan_count += 1
+                    anomaly_entries.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace=namespace,
+                            object_type="run",
+                            raw_id="runs_parent_scandir_error",
+                            object_bytes=0,
+                            tree_sha=hashlib.sha256(b"").hexdigest(),
+                            decision="FAIL_CLOSED_BLOCK",
+                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                        )
+                    )
                 for entry in rp_entries:
                     if entry.name in skip_in_runs:
                         continue
                     ep = Path(entry.path)
-                    try:
-                        est = os.lstat(ep)
-                    except OSError:
+                    est, e_io_err = _safe_lstat_optional(ep)
+                    if e_io_err or est is None:
+                        orphan_count += 1
+                        anomaly_entries.append(
+                            _make_anomaly_entry(
+                                salt=salt,
+                                namespace=namespace,
+                                object_type="orphan",
+                                raw_id=entry.name,
+                                object_bytes=0,
+                                tree_sha=hashlib.sha256(b"").hexdigest(),
+                                decision="FAIL_CLOSED_BLOCK",
+                                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                            )
+                        )
                         continue
                     if stat.S_ISLNK(est.st_mode):
                         tsha, _, _ = compute_tree_manifest_sha256_readonly(ep)
@@ -2218,7 +2457,7 @@ def _scan_namespace_readonly(
                         )
                         continue
                     if not stat.S_ISDIR(est.st_mode) or not RUN_ID_RE.fullmatch(entry.name):
-                        tsha, obytes, has_sym = compute_tree_manifest_sha256_readonly(ep)
+                        tsha, obytes, has_sym, sub_io = _compute_tree_manifest_with_io_state(ep)
                         orphan_count += 1
                         anomaly_entries.append(
                             _make_anomaly_entry(
@@ -2228,7 +2467,7 @@ def _scan_namespace_readonly(
                                 raw_id=entry.name,
                                 object_bytes=obytes,
                                 tree_sha=tsha,
-                                decision="FAIL_CLOSED_BLOCK" if has_sym else "FAIL_CLOSED_SKIP",
+                                decision="FAIL_CLOSED_BLOCK" if (has_sym or sub_io) else "FAIL_CLOSED_SKIP",
                                 reason_code="SYMLINK_DETECTED_FAIL_CLOSED" if has_sym else "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
                             )
                         )
@@ -2265,12 +2504,23 @@ def _scan_namespace_readonly(
                 terminal_runs_referencing_sid.setdefault(sid, []).append(rw["_anchor_dt"])
 
     sess_wrappers: list[dict[str, Any]] = []
-    if os.path.lexists(sessions_parent):
-        try:
-            sp_st = os.lstat(sessions_parent)
-        except OSError:
-            sp_st = None
-        if sp_st is not None:
+    if can_scan_sessions:
+        sp_st, sp_io_err = _safe_lstat_optional(sessions_parent)
+        if sp_io_err:
+            orphan_count += 1
+            anomaly_entries.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace=namespace,
+                    object_type="session",
+                    raw_id="sessions_parent_io_error",
+                    object_bytes=0,
+                    tree_sha=hashlib.sha256(b"").hexdigest(),
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                )
+            )
+        elif sp_st is not None:
             if stat.S_ISLNK(sp_st.st_mode):
                 tsha, _, _ = compute_tree_manifest_sha256_readonly(sessions_parent)
                 anomaly_entries.append(
@@ -2306,11 +2556,36 @@ def _scan_namespace_readonly(
                         sp_entries = sorted(list(sp_it), key=lambda e: e.name)
                 except OSError:
                     sp_entries = []
+                    orphan_count += 1
+                    anomaly_entries.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace=namespace,
+                            object_type="session",
+                            raw_id="sessions_parent_scandir_error",
+                            object_bytes=0,
+                            tree_sha=hashlib.sha256(b"").hexdigest(),
+                            decision="FAIL_CLOSED_BLOCK",
+                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                        )
+                    )
                 for entry in sp_entries:
                     ep = Path(entry.path)
-                    try:
-                        est = os.lstat(ep)
-                    except OSError:
+                    est, e_io_err = _safe_lstat_optional(ep)
+                    if e_io_err or est is None:
+                        orphan_count += 1
+                        anomaly_entries.append(
+                            _make_anomaly_entry(
+                                salt=salt,
+                                namespace=namespace,
+                                object_type="orphan",
+                                raw_id=entry.name,
+                                object_bytes=0,
+                                tree_sha=hashlib.sha256(b"").hexdigest(),
+                                decision="FAIL_CLOSED_BLOCK",
+                                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                            )
+                        )
                         continue
                     if stat.S_ISLNK(est.st_mode):
                         tsha, _, _ = compute_tree_manifest_sha256_readonly(ep)
@@ -2331,7 +2606,7 @@ def _scan_namespace_readonly(
                         )
                         continue
                     if not stat.S_ISDIR(est.st_mode) or not SESSION_ID_RE.fullmatch(entry.name):
-                        tsha, obytes, has_sym = compute_tree_manifest_sha256_readonly(ep)
+                        tsha, obytes, has_sym, sub_io = _compute_tree_manifest_with_io_state(ep)
                         orphan_count += 1
                         anomaly_entries.append(
                             _make_anomaly_entry(
@@ -2341,7 +2616,7 @@ def _scan_namespace_readonly(
                                 raw_id=entry.name,
                                 object_bytes=obytes,
                                 tree_sha=tsha,
-                                decision="FAIL_CLOSED_BLOCK" if has_sym else "FAIL_CLOSED_SKIP",
+                                decision="FAIL_CLOSED_BLOCK" if (has_sym or sub_io) else "FAIL_CLOSED_SKIP",
                                 reason_code="SYMLINK_DETECTED_FAIL_CLOSED" if has_sym else "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
                             )
                         )
@@ -2410,7 +2685,11 @@ def _scan_namespace_readonly(
 
     runs_protected = sum(1 for e in ns_run_entries if e["decision"] == "KEEP_PROTECTED")
     runs_would_evict = sum(1 for e in ns_run_entries if e["decision"] in EVICTION_DECISIONS)
-    sessions_protected = sum(1 for e in ns_sess_entries if e["decision"] == "KEEP_PROTECTED")
+    sessions_protected = sum(
+        1
+        for e in ns_sess_entries
+        if e["decision"] == "KEEP_PROTECTED" or int(e.get("referenced_by_protected_run_count") or 0) > 0
+    )
     sessions_would_evict = sum(1 for e in ns_sess_entries if e["decision"] in EVICTION_DECISIONS)
 
     ns_anomalies = (
@@ -2446,7 +2725,7 @@ def _discover_namespaces_readonly(
     ticket_namespaces: set[str],
     salt: str,
 ) -> tuple[list[str], list[dict[str, Any]], int]:
-    """Discover active namespaces under ``--all-namespaces`` without creating any directories."""
+    """Discover active namespaces under ``--all-namespaces`` without creating any directories or masking I/O errors."""
     extra_root_anomalies: list[dict[str, Any]] = []
     extra_orphans = 0
 
@@ -2456,16 +2735,43 @@ def _discover_namespaces_readonly(
             root_entries = sorted(list(it), key=lambda e: e.name)
     except OSError:
         root_entries = []
+        extra_orphans += 1
+        extra_root_anomalies.append(
+            _make_anomaly_entry(
+                salt=salt,
+                namespace="default",
+                object_type="orphan",
+                raw_id="runs_root_scandir_error",
+                object_bytes=0,
+                tree_sha=hashlib.sha256(b"").hexdigest(),
+                decision="FAIL_CLOSED_BLOCK",
+                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+            )
+        )
 
     for entry in root_entries:
         if entry.name == "_audit":
             ep = Path(entry.path)
-            try:
-                est = os.lstat(ep)
-            except OSError:
+            est, e_io_err = _safe_lstat_optional(ep)
+            if e_io_err or est is None:
+                extra_orphans += 1
+                extra_root_anomalies.append(
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace="default",
+                        object_type="orphan",
+                        raw_id="_audit_io_error",
+                        object_bytes=0,
+                        tree_sha=hashlib.sha256(b"").hexdigest(),
+                        decision="FAIL_CLOSED_BLOCK",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    )
+                )
+                default_has_activity = True
                 continue
-            if stat.S_ISLNK(est.st_mode):
-                tsha, _, _ = compute_tree_manifest_sha256_readonly(ep)
+            tsha, _ob, sub_sym, sub_io = _compute_tree_manifest_with_io_state(ep)
+            if stat.S_ISLNK(est.st_mode) or sub_sym:
+                extra_orphans += 1
                 extra_root_anomalies.append(
                     _make_anomaly_entry(
                         salt=salt,
@@ -2479,16 +2785,28 @@ def _discover_namespaces_readonly(
                     )
                 )
                 default_has_activity = True
+            elif sub_io:
+                extra_orphans += 1
+                extra_root_anomalies.append(
+                    _make_anomaly_entry(
+                        salt=salt,
+                        namespace="default",
+                        object_type="orphan",
+                        raw_id="_audit_unreadable",
+                        object_bytes=0,
+                        tree_sha=tsha,
+                        decision="FAIL_CLOSED_BLOCK",
+                        reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                    )
+                )
+                default_has_activity = True
             continue
         if entry.name in ("users", "upload_tickets"):
             continue
         if entry.name == "sessions":
             sp = Path(entry.path)
-            try:
-                sst = os.lstat(sp)
-            except OSError:
-                continue
-            if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+            sst, s_io_err = _safe_lstat_optional(sp)
+            if s_io_err or sst is None or stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
                 default_has_activity = True
             else:
                 try:
@@ -2496,96 +2814,133 @@ def _discover_namespaces_readonly(
                         if any(True for _ in s_it):
                             default_has_activity = True
                 except OSError:
-                    pass
+                    # Activate default scan so _scan_namespace_readonly emits the sessions_parent_scandir_error anomaly.
+                    default_has_activity = True
             continue
         default_has_activity = True
 
     named_namespaces: set[str] = {ns for ns in ticket_namespaces if ns != "default"}
     users_dir = runs_root / "users"
-    if os.path.lexists(users_dir):
-        try:
-            ust = os.lstat(users_dir)
-        except OSError:
-            ust = None
-        if ust is not None:
-            if stat.S_ISLNK(ust.st_mode):
-                tsha, _, _ = compute_tree_manifest_sha256_readonly(users_dir)
-                extra_root_anomalies.append(
-                    _make_anomaly_entry(
-                        salt=salt,
-                        namespace="default",
-                        object_type="orphan",
-                        raw_id="users",
-                        object_bytes=0,
-                        tree_sha=tsha,
-                        decision="FAIL_CLOSED_BLOCK",
-                        reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
-                    )
+    ust, u_io_err = _safe_lstat_optional(users_dir)
+    if u_io_err:
+        extra_orphans += 1
+        extra_root_anomalies.append(
+            _make_anomaly_entry(
+                salt=salt,
+                namespace="default",
+                object_type="orphan",
+                raw_id="users_io_error",
+                object_bytes=0,
+                tree_sha=hashlib.sha256(b"").hexdigest(),
+                decision="FAIL_CLOSED_BLOCK",
+                reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+            )
+        )
+    elif ust is not None:
+        if stat.S_ISLNK(ust.st_mode):
+            tsha, _, _ = compute_tree_manifest_sha256_readonly(users_dir)
+            extra_orphans += 1
+            extra_root_anomalies.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace="default",
+                    object_type="orphan",
+                    raw_id="users",
+                    object_bytes=0,
+                    tree_sha=tsha,
+                    decision="FAIL_CLOSED_BLOCK",
+                    reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
                 )
-            elif not stat.S_ISDIR(ust.st_mode):
-                tsha, obytes, _ = compute_tree_manifest_sha256_readonly(users_dir)
+            )
+        elif not stat.S_ISDIR(ust.st_mode):
+            tsha, obytes, _ = compute_tree_manifest_sha256_readonly(users_dir)
+            extra_orphans += 1
+            extra_root_anomalies.append(
+                _make_anomaly_entry(
+                    salt=salt,
+                    namespace="default",
+                    object_type="orphan",
+                    raw_id="users",
+                    object_bytes=obytes,
+                    tree_sha=tsha,
+                    decision="FAIL_CLOSED_SKIP",
+                    reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                )
+            )
+        else:
+            try:
+                with os.scandir(users_dir) as u_it:
+                    u_entries = sorted(list(u_it), key=lambda e: e.name)
+            except OSError:
+                u_entries = []
                 extra_orphans += 1
                 extra_root_anomalies.append(
                     _make_anomaly_entry(
                         salt=salt,
                         namespace="default",
                         object_type="orphan",
-                        raw_id="users",
-                        object_bytes=obytes,
-                        tree_sha=tsha,
-                        decision="FAIL_CLOSED_SKIP",
+                        raw_id="users_scandir_error",
+                        object_bytes=0,
+                        tree_sha=hashlib.sha256(b"").hexdigest(),
+                        decision="FAIL_CLOSED_BLOCK",
                         reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
                     )
                 )
-            else:
-                try:
-                    with os.scandir(users_dir) as u_it:
-                        u_entries = sorted(list(u_it), key=lambda e: e.name)
-                except OSError:
-                    u_entries = []
-                for child in u_entries:
-                    cp = Path(child.path)
-                    try:
-                        cst = os.lstat(cp)
-                    except OSError:
-                        continue
-                    if stat.S_ISLNK(cst.st_mode):
-                        tsha, _, _ = compute_tree_manifest_sha256_readonly(cp)
-                        extra_orphans += 1
-                        extra_root_anomalies.append(
-                            _make_anomaly_entry(
-                                salt=salt,
-                                namespace="default",
-                                object_type="orphan",
-                                raw_id=f"users_child:{child.name}",
-                                object_bytes=0,
-                                tree_sha=tsha,
-                                decision="FAIL_CLOSED_BLOCK",
-                                reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
-                            )
+            for child in u_entries:
+                cp = Path(child.path)
+                cst, c_io_err = _safe_lstat_optional(cp)
+                if c_io_err or cst is None:
+                    extra_orphans += 1
+                    extra_root_anomalies.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace="default",
+                            object_type="orphan",
+                            raw_id=f"users_child:{child.name}",
+                            object_bytes=0,
+                            tree_sha=hashlib.sha256(b"").hexdigest(),
+                            decision="FAIL_CLOSED_BLOCK",
+                            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
                         )
-                        continue
-                    if (
-                        not stat.S_ISDIR(cst.st_mode)
-                        or child.name in RESERVED_ROOT_NAMES
-                        or not USER_NAMESPACE_RE.fullmatch(child.name)
-                    ):
-                        tsha, obytes, has_sym = compute_tree_manifest_sha256_readonly(cp)
-                        extra_orphans += 1
-                        extra_root_anomalies.append(
-                            _make_anomaly_entry(
-                                salt=salt,
-                                namespace="default",
-                                object_type="orphan",
-                                raw_id=f"users_child:{child.name}",
-                                object_bytes=obytes,
-                                tree_sha=tsha,
-                                decision="FAIL_CLOSED_BLOCK" if has_sym else "FAIL_CLOSED_SKIP",
-                                reason_code="SYMLINK_DETECTED_FAIL_CLOSED" if has_sym else "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
-                            )
+                    )
+                    continue
+                if stat.S_ISLNK(cst.st_mode):
+                    tsha, _, _ = compute_tree_manifest_sha256_readonly(cp)
+                    extra_orphans += 1
+                    extra_root_anomalies.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace="default",
+                            object_type="orphan",
+                            raw_id=f"users_child:{child.name}",
+                            object_bytes=0,
+                            tree_sha=tsha,
+                            decision="FAIL_CLOSED_BLOCK",
+                            reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
                         )
-                        continue
-                    named_namespaces.add(child.name)
+                    )
+                    continue
+                if (
+                    not stat.S_ISDIR(cst.st_mode)
+                    or child.name in RESERVED_ROOT_NAMES
+                    or not USER_NAMESPACE_RE.fullmatch(child.name)
+                ):
+                    tsha, obytes, has_sym, sub_io = _compute_tree_manifest_with_io_state(cp)
+                    extra_orphans += 1
+                    extra_root_anomalies.append(
+                        _make_anomaly_entry(
+                            salt=salt,
+                            namespace="default",
+                            object_type="orphan",
+                            raw_id=f"users_child:{child.name}",
+                            object_bytes=obytes,
+                            tree_sha=tsha,
+                            decision="FAIL_CLOSED_BLOCK" if (has_sym or sub_io) else "FAIL_CLOSED_SKIP",
+                            reason_code="SYMLINK_DETECTED_FAIL_CLOSED" if has_sym else "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+                        )
+                    )
+                    continue
+                named_namespaces.add(child.name)
 
     ordered: list[str] = []
     if default_has_activity:
@@ -2597,7 +2952,7 @@ def _discover_namespaces_readonly(
 def _assert_report_zero_pii_and_zero_paths(serialized_utf8: bytes) -> None:
     """Hard output invariant: report JSON must contain zero '/' path separators and zero 'SYN-' tokens."""
     if b"/" in serialized_utf8:
-        raise RuntimeError("ZERO_PII_REPORT_VIOLATION: output JSON contains forbidden '/' path character")
+        raise RuntimeError("ZERO_PII_REPORT_VIOLATION: output JSON contains forbidden path character")
     if b"SYN-" in serialized_utf8:
         raise RuntimeError("ZERO_PII_REPORT_VIOLATION: output JSON contains forbidden subject token prefix")
 
@@ -2627,15 +2982,12 @@ def evaluate_retention_dryrun(
         validate_synthetic_instance_env(env=src)
         synth_only = is_synthetic_instance_only(env=src)
         startup_purge_off = is_startup_purge_disabled(env=src)
-    except RuntimeError as exc:
-        raise ContractError("SYNTHETIC_ISOLATION_VIOLATION", str(exc)) from exc
+    except RuntimeError:
+        _raise_contract_error("SYNTHETIC_ISOLATION_VIOLATION")
 
     has_ns = namespace is not None
     if (has_ns and all_namespaces) or (not has_ns and not all_namespaces):
-        raise ContractError(
-            "INVALID_USER_NAMESPACE",
-            "INVALID_USER_NAMESPACE: specify exactly one of --namespace <ns> or --all-namespaces",
-        )
+        _raise_contract_error("INVALID_USER_NAMESPACE")
 
     validated_ns: str | None = None
     if has_ns:
@@ -2649,7 +3001,9 @@ def evaluate_retention_dryrun(
     salt, salt_mode, salt_fp = resolve_audit_salt(audit_salt_file=audit_salt_file, env=src)
     paused, pause_invalid_fail_closed, pause_reasons = resolve_retention_pause_state(env=src)
 
-    root_tree_sha, _total_root_bytes, _root_has_sym = compute_tree_manifest_sha256_readonly(validated_runs_root)
+    root_tree_sha, _total_root_bytes, root_has_sym, root_has_io_err = _compute_tree_manifest_with_io_state(
+        validated_runs_root
+    )
 
     policy_params = {
         "terminal_ttl_seconds": TERMINAL_TTL_SECONDS,
@@ -2803,6 +3157,43 @@ def evaluate_retention_dryrun(
         if t_is_anomaly and t_ns in ns_summary_by_name:
             ns_summary_by_name[t_ns]["fail_closed_anomalies"] += 1
 
+    # Unconditionally consume root tree symlink and I/O flags so no symlink or unreadable path ever passes observation.
+    fallback_attr_ns = validated_ns if (scope_mode == "single_namespace" and validated_ns) else "default"
+    if root_has_sym and not any(o["reason_code"] == "SYMLINK_DETECTED_FAIL_CLOSED" for o in all_objects):
+        sym_anom = _make_anomaly_entry(
+            salt=salt,
+            namespace=fallback_attr_ns,
+            object_type="orphan",
+            raw_id="volume_root_symlink_detected",
+            object_bytes=0,
+            tree_sha=root_tree_sha,
+            decision="FAIL_CLOSED_BLOCK",
+            reason_code="SYMLINK_DETECTED_FAIL_CLOSED",
+        )
+        all_objects.append(sym_anom)
+        total_orphans += 1
+        if fallback_attr_ns in ns_summary_by_name:
+            ns_summary_by_name[fallback_attr_ns]["fail_closed_anomalies"] += 1
+
+    if root_has_io_err and not any(
+        o["decision"] == "FAIL_CLOSED_BLOCK" and o["reason_code"] == "UNEXPECTED_ROOT_OR_ORPHAN_ENTRY"
+        for o in all_objects
+    ):
+        io_anom = _make_anomaly_entry(
+            salt=salt,
+            namespace=fallback_attr_ns,
+            object_type="orphan",
+            raw_id="volume_root_io_error_detected",
+            object_bytes=0,
+            tree_sha=root_tree_sha,
+            decision="FAIL_CLOSED_BLOCK",
+            reason_code="UNEXPECTED_ROOT_OR_ORPHAN_ENTRY",
+        )
+        all_objects.append(io_anom)
+        total_orphans += 1
+        if fallback_attr_ns in ns_summary_by_name:
+            ns_summary_by_name[fallback_attr_ns]["fail_closed_anomalies"] += 1
+
     # Verify strict single-namespace tenant-hash isolation invariant.
     if scope_mode == "single_namespace" and validated_ns is not None:
         expected_th = hash_tenant(salt, validated_ns)
@@ -2840,7 +3231,7 @@ def evaluate_retention_dryrun(
     )
 
     blocking_reasons: list[str] = []
-    if fail_closed_anomalies > 0:
+    if fail_closed_anomalies > 0 or root_has_sym or root_has_io_err:
         blocking_reasons.append("FAIL_CLOSED_ANOMALIES_PRESENT")
     if total_cross_tenant > 0:
         blocking_reasons.append("CROSS_TENANT_CANDIDATES_DETECTED")
@@ -2892,23 +3283,32 @@ def evaluate_retention_dryrun(
     return report
 
 
+def _emit_static_blocked_stderr(error_code: str) -> None:
+    static_code = error_code if error_code in STATIC_ERROR_DETAILS else "INTERNAL_DRYRUN_ERROR"
+    payload = {
+        "status": "blocked",
+        "error_code": static_code,
+        "detail": STATIC_ERROR_DETAILS[static_code],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _assert_report_zero_pii_and_zero_paths(encoded)
+    sys.stderr.write(encoded.decode("utf-8") + "\n")
+    sys.stderr.flush()
+
+
 class _ContractArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:  # pragma: no cover - standard argparse error code 2
-        payload = {
-            "status": "blocked",
-            "error_code": "INVALID_CLI_ARGUMENTS",
-            "detail": message,
-        }
-        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+    def error(self, _message: str) -> NoReturn:
+        _emit_static_blocked_stderr("INVALID_CLI_ARGUMENTS")
         raise SystemExit(2)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = _ContractArgumentParser(
+        prog="retention_dryrun",
         description=(
             "Zero-write, read-only 4-hour retention dry-run evaluator (EmulatRx-M1b Slice 1). "
             "Physical deletions (--apply) are strictly disabled in Slice 1."
-        )
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -2943,12 +3343,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report-out",
         default=None,
-        help="Optional out-of-volume non-existing destination path created exclusively with mode 0600.",
+        help="Optional out-of-volume non-existing destination file created exclusively with mode 0600.",
     )
     parser.add_argument(
         "--audit-salt-file",
         default=None,
-        help="Optional 0400/0600 audit salt file path (defaults to EMULATRX_AUDIT_SALT_FILE or ephemeral salt).",
+        help="Optional mode 0400 or 0600 audit salt file (defaults to EMULATRX_AUDIT_SALT_FILE or ephemeral salt).",
     )
     return parser
 
@@ -2967,10 +3367,7 @@ def main(
 
     try:
         if args.apply or not args.dry_run:
-            raise ContractError(
-                "APPLY_MODE_NOT_ENABLED_IN_SLICE1",
-                "APPLY_MODE_NOT_ENABLED_IN_SLICE1: physical deletion (--apply) is disabled in M1b-Slice 1; pass --dry-run explicitly",
-            )
+            _raise_contract_error("APPLY_MODE_NOT_ENABLED_IN_SLICE1")
 
         validated_runs_dir = validate_runs_dir_readonly(args.runs_dir, env=src)
         validated_out_path: Path | None = None
@@ -2993,12 +3390,10 @@ def main(
         if validated_out_path is not None:
             write_exclusive_0600_report(validated_out_path, payload_bytes)
     except ContractError as exc:
-        err_payload = {
-            "status": "blocked",
-            "error_code": exc.code,
-            "detail": str(exc),
-        }
-        print(json.dumps(err_payload, ensure_ascii=False), file=sys.stderr)
+        _emit_static_blocked_stderr(exc.code)
+        return 2
+    except Exception:
+        _emit_static_blocked_stderr("INTERNAL_DRYRUN_ERROR")
         return 2
 
     sys.stdout.write(payload_bytes.decode("utf-8"))
@@ -3022,6 +3417,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SOFT_MAX_RUNS_PER_USER",
     "SOFT_MAX_SESSIONS_PER_USER",
+    "STATIC_ERROR_DETAILS",
     "TERMINAL_TTL_SECONDS",
     "build_arg_parser",
     "compute_scope_a_handback_state_readonly",
