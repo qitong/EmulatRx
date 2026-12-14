@@ -2102,6 +2102,266 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
             self.assertFalse(valid_out_candidate.exists())
             self.assertEqual(snap_before, _snapshot_tree_identity(valid_runs_dir))
 
+    def test_syn_neg_7_codex_round3_report_out_env_disjointness_and_control_file_two_tier_contract(self) -> None:
+        """Round-3 regressions: write_dryrun_report_exclusive env runs_dir guard & two-tier control-file contract."""
+        sentinel = "SYN-PATIENT-SECRET-R3"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runs_dir_a = base / "runs_vol_a"
+            runs_dir_a.mkdir(mode=0o700)
+            runs_dir_b = base / "runs_vol_b"
+            runs_dir_b.mkdir(mode=0o700)
+            out_dir = base / "safe_reports"
+            out_dir.mkdir(mode=0o700)
+
+            snap_a_before = _snapshot_tree_identity(runs_dir_a)
+            snap_b_before = _snapshot_tree_identity(runs_dir_b)
+
+            def _assert_unchained_static_error(call: object, expected_code: str) -> None:
+                assert callable(call)
+                with self.assertRaises(RetentionDryRunError) as ctx:
+                    call()
+                exc = ctx.exception
+                self.assertIsInstance(exc, ContractError)
+                self.assertEqual(exc.code, expected_code)
+                self.assertEqual(exc.args, (STATIC_ERROR_DETAILS[expected_code],))
+                self.assertIsNone(exc.__cause__)
+                self.assertIsNone(exc.__context__)
+                tb_text = "".join(traceback.format_exception(exc))
+                for surface in (str(exc), repr(exc), repr(exc.args), tb_text):
+                    self.assertEqual(surface.count(sentinel), 0, msg=f"Sentinel leaked in: {surface}")
+                    self.assertEqual(surface.count("SYN-"), 0, msg=f"SYN- leaked in: {surface}")
+                    self.assertEqual(surface.count(str(base)), 0, msg=f"Path leaked in: {surface}")
+                    self.assertEqual(surface.count("\x00"), 0)
+
+            # --- Part 1 (Blocking 1): write_dryrun_report_exclusive & validate_report_out_path env/runs_dir guards ---
+            with mock.patch("emulatrx_preview.retention_dryrun.os.open") as mock_os_open:
+                # 1a) Exact Round-3 probe: runs_dir=None while env["EMULATRX_RUNS_DIR"] points at runs_dir_a.
+                _assert_unchained_static_error(
+                    lambda: write_dryrun_report_exclusive(
+                        runs_dir_a / f"inside-{sentinel}.json",
+                        b"{}\n",
+                        env={"EMULATRX_RUNS_DIR": str(runs_dir_a)},
+                    ),
+                    "REPORT_OUT_OVERLAPS_RUNS_DIR",
+                )
+                _assert_unchained_static_error(
+                    lambda: validate_report_out_path(
+                        runs_dir_a / f"inside-{sentinel}.json",
+                        env={"EMULATRX_RUNS_DIR": str(runs_dir_a)},
+                    ),
+                    "REPORT_OUT_OVERLAPS_RUNS_DIR",
+                )
+
+                # 1b) runs_dir=None & env=None falling back to os.environ["EMULATRX_RUNS_DIR"].
+                with mock.patch.dict(os.environ, {"EMULATRX_RUNS_DIR": str(runs_dir_a)}, clear=False):
+                    _assert_unchained_static_error(
+                        lambda: write_dryrun_report_exclusive(
+                            runs_dir_a / f"osenv-{sentinel}.json",
+                            b"{}\n",
+                        ),
+                        "REPORT_OUT_OVERLAPS_RUNS_DIR",
+                    )
+
+                # 1c) Missing or blank runs_dir AND missing or blank EMULATRX_RUNS_DIR -> RUNS_DIR_REQUIRED (0 os.open).
+                for empty_kwargs in (
+                    {"env": {}},
+                    {"env": {"EMULATRX_RUNS_DIR": ""}},
+                    {"env": {"EMULATRX_RUNS_DIR": "   "}},
+                    {"runs_dir": "", "env": {}},
+                    {"runs_dir": "   ", "env": {"EMULATRX_RUNS_DIR": str(runs_dir_a)}},
+                ):
+                    _assert_unchained_static_error(
+                        lambda kw=empty_kwargs: write_dryrun_report_exclusive(
+                            out_dir / f"no-runs-{sentinel}.json",
+                            b"{}\n",
+                            **kw,
+                        ),
+                        "RUNS_DIR_REQUIRED",
+                    )
+                    _assert_unchained_static_error(
+                        lambda kw=empty_kwargs: validate_report_out_path(
+                            out_dir / f"no-runs-{sentinel}.json",
+                            **kw,
+                        ),
+                        "RUNS_DIR_REQUIRED",
+                    )
+
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("EMULATRX_RUNS_DIR", None)
+                    _assert_unchained_static_error(
+                        lambda: write_dryrun_report_exclusive(
+                            out_dir / f"no-osenv-runs-{sentinel}.json",
+                            b"{}\n",
+                        ),
+                        "RUNS_DIR_REQUIRED",
+                    )
+
+                # 1d) Both explicit runs_dir AND env["EMULATRX_RUNS_DIR"] supplied -> BOTH are protected from overlap!
+                _assert_unchained_static_error(
+                    lambda: write_dryrun_report_exclusive(
+                        runs_dir_b / f"dual-b-{sentinel}.json",
+                        b"{}\n",
+                        runs_dir=runs_dir_a,
+                        env={"EMULATRX_RUNS_DIR": str(runs_dir_b)},
+                    ),
+                    "REPORT_OUT_OVERLAPS_RUNS_DIR",
+                )
+                _assert_unchained_static_error(
+                    lambda: write_dryrun_report_exclusive(
+                        runs_dir_a / f"dual-a-{sentinel}.json",
+                        b"{}\n",
+                        runs_dir=runs_dir_a,
+                        env={"EMULATRX_RUNS_DIR": str(runs_dir_b)},
+                    ),
+                    "REPORT_OUT_OVERLAPS_RUNS_DIR",
+                )
+
+                self.assertEqual(mock_os_open.call_count, 0)
+
+            # 1e) Positive env-only report write strictly outside runs_dir_a succeeds with mode 0600 & zero volume drift.
+            env_only_out = out_dir / "env_only_valid_report.json"
+            write_dryrun_report_exclusive(
+                env_only_out,
+                b'{"status":"ok"}\n',
+                env={"EMULATRX_RUNS_DIR": str(runs_dir_a)},
+            )
+            self.assertTrue(env_only_out.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(env_only_out).st_mode), 0o600)
+            self.assertEqual(snap_a_before, _snapshot_tree_identity(runs_dir_a))
+            self.assertEqual(snap_b_before, _snapshot_tree_identity(runs_dir_b))
+
+            # --- Part 2 (Non-blocking 1): Two-tier contract on EMULATRX_RETENTION_CONTROL_FILE ---
+            regular_ctrl = base / "valid_ctrl.json"
+            regular_ctrl.write_text('{"paused": false}\n', encoding="utf-8")
+            sym_ctrl = base / f"sym-{sentinel}.json"
+            os.symlink(str(regular_ctrl), str(sym_ctrl))
+            ctrl_dir_target = base / f"dir-ctrl-{sentinel}"
+            ctrl_dir_target.mkdir(mode=0o700)
+            fake_legacy_ctrl = base / f"legacy-{sentinel}"
+            fake_legacy_ctrl.mkdir(mode=0o700)
+            overlong_seg = f"{sentinel}-" + ("x" * 260)
+
+            # Tier 1: Path contract violations -> raise static unchained RetentionDryRunError across all public APIs.
+            tier1_invalid_ctrl_envs: list[tuple[dict[str, object], str]] = [
+                ({"EMULATRX_RETENTION_CONTROL_FILE": 12345}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": None}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": [f"{base}/{sentinel}"]}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": base / f"pathobj-{sentinel}.json"}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": "   "}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": f"{base}/{sentinel}\x00.json"}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": f"{base}/{overlong_seg}.json"}, "CONTROL_FILE_PATH_INVALID"),
+                (
+                    {"EMULATRX_RETENTION_CONTROL_FILE": f"{base}/absent_parent/{overlong_seg}.json"},
+                    "CONTROL_FILE_PATH_INVALID",
+                ),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": str(sym_ctrl)}, "CONTROL_FILE_PATH_INVALID"),
+                ({"EMULATRX_RETENTION_CONTROL_FILE": str(ctrl_dir_target)}, "CONTROL_FILE_PATH_INVALID"),
+                (
+                    {
+                        "EMULATRX_RETENTION_CONTROL_FILE": str(fake_legacy_ctrl / "ctrl.json"),
+                        "EMULATRX_FORBIDDEN_LEGACY_ROOTS": str(fake_legacy_ctrl),
+                    },
+                    "FORBIDDEN_LEGACY_ROOT_OVERLAP",
+                ),
+            ]
+            for bad_env, expected_code in tier1_invalid_ctrl_envs:
+                _assert_unchained_static_error(
+                    lambda e=bad_env: resolve_retention_pause_state(env=e),  # type: ignore[arg-type]
+                    expected_code,
+                )
+                _assert_unchained_static_error(
+                    lambda e=bad_env: is_retention_paused(env=e),  # type: ignore[arg-type]
+                    expected_code,
+                )
+                _assert_unchained_static_error(
+                    lambda e=bad_env: evaluate_retention_dryrun(
+                        runs_dir_a,
+                        all_namespaces=True,
+                        env=e,  # type: ignore[arg-type]
+                    ),
+                    expected_code,
+                )
+
+            # Overlong path component (`ENAMETOOLONG`) on other public path inputs also raises static unchained error.
+            overlong_candidate = f"{base}/absent_parent/{overlong_seg}"
+            _assert_unchained_static_error(
+                lambda: evaluate_retention_dryrun(overlong_candidate, all_namespaces=True, env={}),
+                "RUNS_DIR_INVALID",
+            )
+            _assert_unchained_static_error(
+                lambda: resolve_audit_salt(audit_salt_file=overlong_candidate, env={}),
+                "AUDIT_SALT_INVALID",
+            )
+            _assert_unchained_static_error(
+                lambda: write_dryrun_report_exclusive(
+                    overlong_candidate,
+                    b"{}\n",
+                    runs_dir=runs_dir_a,
+                    env={},
+                ),
+                "REPORT_OUT_INVALID",
+            )
+
+            # Tier 2: Valid non-symlink regular file path with missing file, PermissionError, corrupt JSON, or "maybe"
+            # -> hot-pause fail-closed `(True, True, ["RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED"])`.
+            missing_valid_ctrl = base / "missing_regular_control.json"
+            tier2_envs: list[dict[str, str]] = [
+                {"EMULATRX_RETENTION_CONTROL_FILE": str(missing_valid_ctrl)},
+            ]
+
+            corrupt_ctrl = base / "corrupt_ctrl.json"
+            corrupt_ctrl.write_text("{corrupt-json", encoding="utf-8")
+            tier2_envs.append({"EMULATRX_RETENTION_CONTROL_FILE": str(corrupt_ctrl)})
+
+            maybe_ctrl = base / "maybe_ctrl.json"
+            maybe_ctrl.write_text('{"paused": "maybe"}\n', encoding="utf-8")
+            tier2_envs.append({"EMULATRX_RETENTION_CONTROL_FILE": str(maybe_ctrl)})
+
+            for t2_env in tier2_envs:
+                paused, invalid_fc, reasons = resolve_retention_pause_state(env=t2_env)
+                self.assertTrue(paused)
+                self.assertTrue(invalid_fc)
+                self.assertEqual(reasons, ["RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED"])
+                rep_t2 = evaluate_retention_dryrun(runs_dir_a, all_namespaces=True, env=t2_env)
+                self.assertTrue(rep_t2["retention_paused"])
+                self.assertEqual(rep_t2["status"], "paused")
+                self.assertEqual(rep_t2["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+
+            # Unreadable control file (`chmod 000` + deterministic PermissionError mock for root containers).
+            unreadable_ctrl = base / "unreadable_ctrl.json"
+            unreadable_ctrl.write_text('{"paused": false}\n', encoding="utf-8")
+            unreadable_env = {"EMULATRX_RETENTION_CONTROL_FILE": str(unreadable_ctrl)}
+            os.chmod(unreadable_ctrl, 0o000)
+            try:
+                if os.geteuid() != 0:
+                    paused_p, invalid_p, reasons_p = resolve_retention_pause_state(env=unreadable_env)
+                    self.assertTrue(paused_p)
+                    self.assertTrue(invalid_p)
+                    self.assertEqual(reasons_p, ["RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED"])
+                    rep_perm = evaluate_retention_dryrun(runs_dir_a, all_namespaces=True, env=unreadable_env)
+                    self.assertTrue(rep_perm["retention_paused"])
+                    self.assertEqual(rep_perm["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+            finally:
+                os.chmod(unreadable_ctrl, 0o600)
+
+            with mock.patch.object(
+                Path,
+                "read_text",
+                side_effect=PermissionError(13, "Permission denied", f"{base}/{sentinel}"),
+            ):
+                paused_m, invalid_m, reasons_m = resolve_retention_pause_state(env=unreadable_env)
+                self.assertTrue(paused_m)
+                self.assertTrue(invalid_m)
+                self.assertEqual(reasons_m, ["RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED"])
+                rep_mock_perm = evaluate_retention_dryrun(runs_dir_a, all_namespaces=True, env=unreadable_env)
+                self.assertTrue(rep_mock_perm["retention_paused"])
+                self.assertEqual(rep_mock_perm["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+
+            self.assertEqual(snap_a_before, _snapshot_tree_identity(runs_dir_a))
+            self.assertEqual(snap_b_before, _snapshot_tree_identity(runs_dir_b))
+
 
 if __name__ == "__main__":
     unittest.main()

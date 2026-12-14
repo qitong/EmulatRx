@@ -36,9 +36,9 @@
 2. **无条件旧卷禁入与软链失败关闭**：
    - 扫描前无条件校验 `runs_dir` 与 `/opt/emulatrx-preview` 及 `EMULATRX_FORBIDDEN_LEGACY_ROOTS` 在词法路径、中间软链映射、`realpath` 与 `(st_dev, st_ino)` 上双向零重叠，并拒绝非系统根软链段（违例退出码 `2`：`FORBIDDEN_LEGACY_ROOT_OVERLAP` / `RUNS_DIR_SYMLINK_BLOCKED`）；
    - 遍历 `runs`、`sessions`、`upload_tickets` 及其子树时发现任何顶层或目录内部符号链接，**`0` 次 `unlink`**，立即记 `decision="FAIL_CLOSED_BLOCK"`、`reason_code="SYMLINK_DETECTED_FAIL_CLOSED"`、`fail_closed_anomalies += 1`、`gate_verdict="FAIL_CLOSED_BLOCKED"`。
-3. **`--report-out <path>` 四步隔离与 `0600` 独占新建（退出码 `2`，`0` 字节越界落盘）**：
-   - (a) 逐段软链拒绝（仅豁免 `/var`、`/tmp`、`/etc` 系统根严格祖先别名，`REPORT_OUT_SYMLINK_BLOCKED`）；
-   - (b) 与 `runs_dir` 双向零重叠（`REPORT_OUT_OVERLAPS_RUNS_DIR`）；
+3. **`--report-out <path>` 与公开 API `write_dryrun_report_exclusive` 四步隔离及 `0600` 独占新建（退出码 `2`，`0` 字节越界落盘）**：
+   - (a) 逐段软链与路径长度校验（拒绝非字符串、含 NUL `\x00`、超长路径组件 `ENAMETOOLONG` 及任何非 `/var`、`/tmp`、`/etc` 系统根严格祖先别名的软链或循环软链，`REPORT_OUT_INVALID` / `REPORT_OUT_SYMLINK_BLOCKED`）；
+   - (b) 无论通过 CLI `--report-out` 还是直接调用公开 Python API `write_dryrun_report_exclusive` / `validate_report_out_path`，在 `os.open` 前均无条件解析有效数据卷路径（优先取显式 `runs_dir`，未传时读取 `env` / `os.environ["EMULATRX_RUNS_DIR"]`；若显式 `runs_dir` 与环境变量 `EMULATRX_RUNS_DIR` 均缺失或空白，立即以无链静态异常 `RUNS_DIR_REQUIRED` 失败关闭，`0` 次 `os.open`；若两者同时提供且指向不同目录，则对**两者**同时执行词法、软链映射、`realpath` 与 `(st_dev, st_ino)` 双向零重叠校验，`REPORT_OUT_OVERLAPS_RUNS_DIR`）；
    - (c) 与 `/opt/emulatrx-preview` 及 `EMULATRX_FORBIDDEN_LEGACY_ROOTS` 双向零重叠（`FORBIDDEN_LEGACY_ROOT_OVERLAP`）；
    - (d) 父目录必须已存在（绝不隐式 `mkdir -p`），目标若已存在抛 `OUTPUT_EXISTS`；直接以 `os.open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0o600)` + `fsync` 独占写入（零临时文件、零 `unlink`）。
 
@@ -59,8 +59,9 @@
 1. **盐值校验与零 PII / 零路径输出**：
    - 配置 `EMULATRX_AUDIT_SALT_FILE`（或 `--audit-salt-file`）时强制校验非软链、权限 `0400`/`0600`（零组/其他位）、单行 `32..256` 可打印 ASCII，违例退出码 `2`（`AUDIT_SALT_INVALID`）；未配置时使用进程内一次性 `secrets.token_hex(32)` 内存盐（`salt_mode="ephemeral_dry_run"`，0 写盘）；
    - 输出 JSON 仅含全长 `64-hex` `tenant_hash` / `object_hash` 与白名单枚举，内置序列化自检硬拦截任何 `/` 路径字符与 `SYN-` 主体标识，确保原始租户名、原始 `run_id` / `session_id` / `ticket_id`、文件名与自由文本备注出现次数严格为 **`0`**。
-2. **热读取 `EMULATRX_RETENTION_PAUSED` 与 `EMULATRX_RETENTION_CONTROL_FILE`**：
-   - 每次评估入口实时读取环境变量与可选热控 JSON 文件（无需重启进程）；任一来源置真，或出现非法布尔值（如 `"maybe"`）/ 损坏 JSON 时**失败关闭视为 `retention_paused = true`**，立即停止扫描候选生成（`status="paused"`、`actual_deleted_count == 0`）。
+2. **热读取 `EMULATRX_RETENTION_PAUSED` 与 `EMULATRX_RETENTION_CONTROL_FILE` 的两层失败关闭契约**：
+   - **第一层（路径契约异常 → 抛无链静态 `RetentionDryRunError`）**：当 `EMULATRX_RETENTION_CONTROL_FILE` 显式存在且为非字符串、全空白串、含 NUL `\x00`、含超长路径组件（`ENAMETOOLONG`）、含任何软链段或循环软链、指向目录等非普通文件，或与 `/opt/emulatrx-preview` / `EMULATRX_FORBIDDEN_LEGACY_ROOTS` 重叠时，与其余路径入口一致直接抛出无链式上下文（`from None`）的静态 `RetentionDryRunError`（`CONTROL_FILE_PATH_INVALID` 或 `FORBIDDEN_LEGACY_ROOT_OVERLAP`），零哨兵与零路径泄露；
+   - **第二层（合法普通文件路径上的读取/内容损坏 → 热止血 `retention_paused = true`）**：当 `EMULATRX_RETENTION_CONTROL_FILE` 路径本身是卷外合法非软链普通文件路径，但文件缺失（`FileNotFoundError`）、无权限读取（`PermissionError`）、超长字节、JSON 损坏或布尔字段值非法（如 `{"paused": "maybe"}`）时，严格按规格书第 3.2 节热止血规则返回 `(True, True, ["RETENTION_PAUSED_INVALID_CONTROL_FILE_FAIL_CLOSED"])`，令 `evaluate_retention_dryrun` 输出 `status="paused"`、`retention_paused=True`、`gate_verdict="FAIL_CLOSED_BLOCKED"`（`actual_deleted_count == 0`）。
 
 ### F4. `SYN-*` 完全合成离线假时钟验收套件（`tests/test_tte_retention_dryrun_slice1.py`）
-- 完整覆盖 `SYN-POS-1..3`、`SYN-BND-1..3`、`SYN-NEG-1..5` 共 11 组确定性假时钟正反测试（含 PR #43/#44/#45 对标与二维翻转等高线工件清单联动致旧 ACK 回退 `pending_ack`、101/61 软配额保护豁免与 120/80 硬上限标记、全量已存在持久化 UTC 时间戳格式/未来漂移/倒序校验与零 `st_mtime` 回退、被受保护运行引用的缺元数据会话失败关闭阻断、逐段中间目录软链与不可读权限 `OSError` 失败关闭阻断、上传票据显式 `user_namespace` 校验、静态常量错误响应零路径/零输入回显、热止血与纯合成卷零污染、多线程+多子进程只读并发及 AST 零物理删除静态断言），并由 `tte-foundation` CI（`test_tte_*.py`）自动发现执行。
+- 完整覆盖 `SYN-POS-1..3`、`SYN-BND-1..3`、`SYN-NEG-1..7` 共 13 组确定性假时钟正反测试（含 PR #43/#44/#45 对标与二维翻转等高线工件清单联动致旧 ACK 回退 `pending_ack`、101/61 软配额保护豁免与 120/80 硬上限标记、全量已存在持久化 UTC 时间戳格式/未来漂移/倒序校验与零 `st_mtime` 回退、被受保护运行引用的缺元数据会话失败关闭阻断、逐段中间目录软链与不可读权限 `OSError` 失败关闭阻断、上传票据显式 `user_namespace` 校验、Python API 循环软链/NUL/超长路径及 `write_dryrun_report_exclusive` 环境变量数据卷隔离与零异常链泄露、热止血两层契约与纯合成卷零污染、多线程+多子进程只读并发及 AST 零物理删除静态断言），并由 `tte-foundation` CI（`test_tte_*.py`）自动发现执行。
