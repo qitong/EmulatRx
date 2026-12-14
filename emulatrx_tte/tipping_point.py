@@ -505,16 +505,19 @@ def compute_tipping_point_contour(
     ci_bound_near_null: float | None = None
     rr_star_ci: float | None = None
     evalue_ci_limit: float | None = None
+    ci_status = "not_provided"
     rel_err_ci = 0.0
 
     if lo_f is not None and hi_f is not None:
         if lo_f <= 1.0 <= hi_f:
+            ci_status = "crosses_null"
             ci_crosses_null = True
             ci_bound_near_null = 1.0
             rr_star_ci = 1.0
             evalue_ci_limit = 1.0
             ci_status_note_zh = CI_CROSSES_NULL_NOTE_ZH
         elif hi_f < 1.0:
+            ci_status = "bounded_away_from_null"
             ci_crosses_null = False
             ci_bound_near_null = hi_f
             rr_star_ci = 1.0 / hi_f
@@ -524,6 +527,7 @@ def compute_tipping_point_contour(
                 f"对称折算 RR*_CI = {rr_star_ci:.4f}，对角线 CI E-value = {evalue_ci_limit:.4f}）。"
             )
         else:
+            ci_status = "bounded_away_from_null"
             ci_crosses_null = False
             ci_bound_near_null = lo_f
             rr_star_ci = lo_f
@@ -592,6 +596,9 @@ def compute_tipping_point_contour(
         "rr_observed": rr_f,
         "ci_low": lo_f,
         "ci_high": hi_f,
+        "raw_ci_low": lo_f,
+        "raw_ci_high": hi_f,
+        "ci_status": ci_status,
         "rr_star_point": rr_star_point,
         "evalue_point": evalue_point,
         "ci_crosses_null": ci_crosses_null,
@@ -654,6 +661,9 @@ def build_tipping_sensitivity_summary(contour: dict[str, Any]) -> dict[str, Any]
         "rr_observed": contour.get("rr_observed"),
         "ci_low": contour.get("ci_low"),
         "ci_high": contour.get("ci_high"),
+        "raw_ci_low": contour.get("raw_ci_low"),
+        "raw_ci_high": contour.get("raw_ci_high"),
+        "ci_status": str(contour.get("ci_status") or ("not_provided" if contour.get("ci_low") is None else "bounded_away_from_null")),
         "rr_star_point": contour.get("rr_star_point"),
         "evalue_point": contour.get("evalue_point"),
         "ci_crosses_null": contour.get("ci_crosses_null"),
@@ -723,6 +733,9 @@ def render_tipping_point_contour_svg(
     ci_lo = contour.get("ci_low")
     ci_hi = contour.get("ci_high")
     ev_ci = contour.get("evalue_ci_limit")
+    ci_status = _validate_scalar_str("ci_status", str(contour.get("ci_status") or ""))
+    raw_ci_lo = _finite_scalar_or_none(contour.get("raw_ci_low"))
+    raw_ci_hi = _finite_scalar_or_none(contour.get("raw_ci_high"))
 
     width = 680
     height = 486
@@ -887,6 +900,32 @@ def render_tipping_point_contour_svg(
             f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom - 18:.1f}" text-anchor="middle" '
             f'font-size="8.8" fill="{c_warn_ink}">无需额外未测混杂即可跨越无效线（CI E-value = 1.0）</text>'
         )
+    elif ci_status == "omitted_nonpositive_lower_bound_crosses_null":
+        elems.append(
+            f'<rect x="{p_left + 12:.1f}" y="{p_bottom - 52:.1f}" width="{plot_side - 24:.1f}" height="42" '
+            f'rx="5" fill="{c_warn_bg}" stroke="{c_warn_border}" stroke-width="1.2"/>'
+        )
+        elems.append(
+            f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom - 34:.1f}" text-anchor="middle" '
+            f'font-size="9.0" font-weight="700" fill="{c_warn_ink}">原始 95% CI 下限非正（≤ 0）且上界 ≥ 1.0：已安全省略 CI 双曲线</text>'
+        )
+        elems.append(
+            f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom - 18:.1f}" text-anchor="middle" '
+            f'font-size="8.6" fill="{c_warn_ink}">稀疏样本 Bootstrap 下界触及 0 且区间已跨越/触及无效线 1.0</text>'
+        )
+    elif ci_status.startswith("omitted_"):
+        elems.append(
+            f'<rect x="{p_left + 12:.1f}" y="{p_bottom - 52:.1f}" width="{plot_side - 24:.1f}" height="42" '
+            f'rx="5" fill="{c_warn_bg}" stroke="{c_warn_border}" stroke-width="1.2"/>'
+        )
+        elems.append(
+            f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom - 34:.1f}" text-anchor="middle" '
+            f'font-size="9.0" font-weight="700" fill="{c_warn_ink}">原始 95% CI 下限非正（≤ 0）：已安全省略 CI 翻转双曲线</text>'
+        )
+        elems.append(
+            f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom - 18:.1f}" text-anchor="middle" '
+            f'font-size="8.6" fill="{c_warn_ink}">稀疏样本分位 Bootstrap 触及 0，比率尺度仅绘制点估计临界翻转线</text>'
+        )
 
     # Outer plot border & axis titles
     elems.append(
@@ -913,12 +952,23 @@ def render_tipping_point_contour_svg(
     elems.append(
         f'<text x="{rx + 12:.1f}" y="{p_top + 22:.1f}" font-size="11" font-weight="700" fill="{c_ink}">纯解析偏倚因子参数摘要</text>'
     )
-    ci_disp = (
-        f"[{float(ci_lo):.4f}, {float(ci_hi):.4f}]"
-        if (ci_lo is not None and ci_hi is not None)
-        else "未提供"
-    )
-    ev_ci_disp = f"{float(ev_ci):.4f}" if ev_ci is not None else "—"
+    if ci_lo is not None and ci_hi is not None:
+        ci_disp = f"[{float(ci_lo):.4f}, {float(ci_hi):.4f}]"
+    elif ci_status.startswith("omitted_") and raw_ci_lo is not None and raw_ci_hi is not None:
+        ci_disp = f"[{raw_ci_lo:.4f}, {raw_ci_hi:.4f}] (下界≤0)"
+    elif ci_status.startswith("omitted_"):
+        ci_disp = "原始区间异常 (已省略)"
+    else:
+        ci_disp = "未提供"
+
+    if ev_ci is not None:
+        ev_ci_disp = f"{float(ev_ci):.4f}"
+    elif ci_status == "omitted_nonpositive_lower_bound_crosses_null":
+        ev_ci_disp = "已省略 (下界≤0/跨1.0)"
+    elif ci_status.startswith("omitted_"):
+        ev_ci_disp = "已省略 (下界≤0)"
+    else:
+        ev_ci_disp = "—"
     dir_map = {
         "protective": "保护方向 (RR < 1)",
         "elevated_risk": "风险升高 (RR > 1)",
@@ -954,13 +1004,23 @@ def render_tipping_point_contour_svg(
     elems.append(
         f'<line x1="{rx + 12:.1f}" y1="{ly + 38:.1f}" x2="{rx + 34:.1f}" y2="{ly + 38:.1f}" stroke="{c_ci}" stroke-width="2.1" stroke-dasharray="5,3"/>'
     )
-    ci_leg_txt = (
-        "95% CI 已含 1.0 (不绘双曲线)"
-        if ci_crosses_null is True
-        else ("95% CI 翻转边界 (BF = RR*_CI)" if ci_crosses_null is False else "95% CI 未传入")
-    )
+    if ci_crosses_null is True:
+        ci_leg_txt = "95% CI 已含 1.0 (不绘双曲线)"
+        ci_leg_color = c_warn_ink
+    elif ci_crosses_null is False:
+        ci_leg_txt = "95% CI 翻转边界 (BF = RR*_CI)"
+        ci_leg_color = c_ink
+    elif ci_status == "omitted_nonpositive_lower_bound_crosses_null":
+        ci_leg_txt = "原始 CI 下界≤0且跨1.0 (已省略)"
+        ci_leg_color = c_warn_ink
+    elif ci_status.startswith("omitted_"):
+        ci_leg_txt = "原始 CI 下界≤0 (已省略双曲线)"
+        ci_leg_color = c_warn_ink
+    else:
+        ci_leg_txt = "95% CI 未传入"
+        ci_leg_color = c_ink
     elems.append(
-        f'<text x="{rx + 40:.1f}" y="{ly + 41.5:.1f}" font-size="9.4" fill="{c_warn_ink if ci_crosses_null is True else c_ink}">{_esc(ci_leg_txt, "ci_legend")}</text>'
+        f'<text x="{rx + 40:.1f}" y="{ly + 41.5:.1f}" font-size="9.4" fill="{ci_leg_color}">{_esc(ci_leg_txt, "ci_legend")}</text>'
     )
     elems.append(
         f'<line x1="{rx + 12:.1f}" y1="{ly + 58:.1f}" x2="{rx + 34:.1f}" y2="{ly + 58:.1f}" stroke="{c_border}" stroke-width="1.3" stroke-dasharray="4,4"/>'
@@ -1006,20 +1066,44 @@ def render_tipping_point_contour_html_card(
     *,
     heading_zh: str | None = None,
 ) -> str:
-    """Render an offline, A4-print-safe HTML card embedding the 2D tipping-point contour SVG and disclaimers."""
+    """Render an offline, A4-print-safe HTML card embedding the 2D tipping-point contour SVG and disclaimers.
+
+    Fail-closed security contract:
+    - Always computes the authoritative inline SVG directly from ``render_tipping_point_contour_svg(contour)``.
+    - If a caller explicitly passes ``svg_markup``, it MUST be a string matching the deterministic SVG
+      generated by ``render_tipping_point_contour_svg(contour)`` byte-for-byte; any untrusted, modified,
+      or injected markup immediately raises ``ContractError("UNTRUSTED_SVG_MARKUP", ...)``.
+    """
     assert_tipping_contour_enabled()
     assert_no_tipping_row_level_data(contour, context="render_tipping_point_contour_html_card")
-    svg_html = (
-        svg_markup.replace('<svg xmlns="http://www.w3.org/2000/svg" ', "<svg ", 1)
-        if svg_markup is not None
-        else render_tipping_point_contour_svg(contour, include_xmlns=False)
-    )
+    canonical_inline_svg = render_tipping_point_contour_svg(contour, include_xmlns=False)
+    if svg_markup is not None:
+        if not isinstance(svg_markup, str) or isinstance(svg_markup, bool):
+            raise ContractError(
+                "UNTRUSTED_SVG_MARKUP",
+                f"UNTRUSTED_SVG_MARKUP: svg_markup must be a str matching render_tipping_point_contour_svg(contour), got {type(svg_markup).__name__}.",
+            )
+        canonical_standalone_svg = render_tipping_point_contour_svg(contour, include_xmlns=True)
+        allowed_exact_markups = {
+            canonical_inline_svg,
+            canonical_inline_svg + "\n",
+            canonical_standalone_svg,
+            canonical_standalone_svg + "\n",
+        }
+        if svg_markup not in allowed_exact_markups:
+            raise ContractError(
+                "UNTRUSTED_SVG_MARKUP",
+                "UNTRUSTED_SVG_MARKUP: arbitrary or tampered svg_markup is prohibited; "
+                "svg_markup must match render_tipping_point_contour_svg(contour) byte-for-byte.",
+            )
+    svg_html = canonical_inline_svg
     heading_html = (
         f"<h3>{_esc(heading_zh, 'heading_zh')}</h3>"
         if heading_zh
         else ""
     )
     ci_note = ""
+    ci_status = str(contour.get("ci_status") or "")
     if contour.get("point_at_null"):
         ci_note = (
             '<div class="tipping-degenerate-alert" role="note" '
@@ -1032,6 +1116,17 @@ def render_tipping_point_contour_html_card(
             '<div class="tipping-degenerate-alert" role="note" '
             'style="background:#fffbeb;border:1.5px solid #d97706;color:#92400e;border-radius:6px;padding:9px 12px;margin:8px 0;font-size:0.86rem">'
             f"<strong>⚠️ 95% 置信区间跨 1.0 退化标注：</strong>{_esc(CI_CROSSES_NULL_NOTE_ZH, 'ci_crosses_null_note')}"
+            "</div>"
+        )
+    elif ci_status.startswith("omitted_"):
+        omitted_txt = str(
+            contour.get("ci_status_note_zh")
+            or "原始 95% 置信区间下限非正（如稀疏样本分位 Bootstrap 触及 0），已安全省略比率尺度 CI 翻转双曲线。"
+        )
+        ci_note = (
+            '<div class="tipping-degenerate-alert" role="note" '
+            'style="background:#fffbeb;border:1.5px solid #d97706;color:#92400e;border-radius:6px;padding:9px 12px;margin:8px 0;font-size:0.86rem">'
+            f"<strong>⚠️ 原始 95% 置信区间下限非正降级标注：</strong>{_esc(omitted_txt, 'ci_omitted_note')}"
             "</div>"
         )
 
@@ -1054,7 +1149,7 @@ def render_tipping_point_contour_html_card(
     )
 
 
-def _positive_scalar_or_none(val: Any) -> float | None:
+def _finite_scalar_or_none(val: Any) -> float | None:
     if val is None or isinstance(val, (bool, np.bool_)):
         return None
     if isinstance(val, (dict, list, tuple, set, frozenset)):
@@ -1063,7 +1158,14 @@ def _positive_scalar_or_none(val: Any) -> float | None:
         num = float(val)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(num) or num <= 0.0:
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _positive_scalar_or_none(val: Any) -> float | None:
+    num = _finite_scalar_or_none(val)
+    if num is None or num <= 0.0:
         return None
     return num
 
@@ -1074,24 +1176,113 @@ def _normalize_bootstrap_ci_for_estimate(
     raw_hi: Any,
     *,
     strict: bool,
-) -> tuple[float | None, float | None]:
+    allow_zero_bootstrap_lower: bool = True,
+) -> tuple[float | None, float | None, dict[str, Any] | None]:
     if raw_lo is None and raw_hi is None:
-        return None, None
+        return None, None, None
     if (raw_lo is None) != (raw_hi is None):
         if strict:
             raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: incomplete confidence interval in estimates")
-        return None, None
-    lo = _positive_scalar_or_none(raw_lo)
-    hi = _positive_scalar_or_none(raw_hi)
-    if lo is None or hi is None or lo > hi:
+        return (
+            None,
+            None,
+            {
+                "ci_status": "omitted_invalid_upstream_ci",
+                "raw_ci_low": _finite_scalar_or_none(raw_lo),
+                "raw_ci_high": _finite_scalar_or_none(raw_hi),
+                "ci_status_note_zh": "原始 95% 置信区间缺少单侧界限，已安全省略比率尺度 CI 翻转双曲线。",
+            },
+        )
+    f_lo = _finite_scalar_or_none(raw_lo)
+    f_hi = _finite_scalar_or_none(raw_hi)
+    if f_lo is None or f_hi is None or f_lo > f_hi or f_hi <= 0.0:
         if strict:
             raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: non-positive or inverted confidence interval in estimates")
-        return None, None
-    if strict:
-        # Bootstrap percentile intervals on small samples may sit slightly to one side of plug-in CIF ratio
-        # (handled identically to ccw.py line 3513: min(lo, rr), max(hi, rr) when lo <= hi and both > 0)
-        return min(lo, rr_val), max(hi, rr_val)
-    return min(lo, rr_val), max(hi, rr_val)
+        return (
+            None,
+            None,
+            {
+                "ci_status": "omitted_invalid_upstream_ci",
+                "raw_ci_low": f_lo,
+                "raw_ci_high": f_hi,
+                "ci_status_note_zh": "原始 95% 置信区间存在非正上界或倒置界限，已安全省略比率尺度 CI 翻转双曲线。",
+            },
+        )
+    if f_lo <= 0.0:
+        if strict and (not allow_zero_bootstrap_lower or f_lo < 0.0):
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                f"INVALID_TIPPING_INPUT: ci_low ({f_lo}) must be strictly positive on the risk-ratio scale.",
+            )
+        if f_hi >= 1.0:
+            note = (
+                f"原始 95% 置信区间 [{f_lo:.4f}, {f_hi:.4f}] 下限非正（如稀疏样本分位 Bootstrap 触及 0）"
+                "且区间上界已跨越/触及无效值 1.0，无需额外未测混杂即可跨越无效线，已安全省略比率尺度 CI 翻转双曲线。"
+            )
+            status_code = "omitted_nonpositive_lower_bound_crosses_null"
+        else:
+            note = (
+                f"原始 95% 置信区间 [{f_lo:.4f}, {f_hi:.4f}] 下限非正（如稀疏样本分位 Bootstrap 触及 0），"
+                "比率尺度在零界处无有限倒数折算，已安全省略比率尺度 CI 翻转双曲线，仅绘制点估计临界翻转等高线。"
+            )
+            status_code = "omitted_nonpositive_lower_bound"
+        return (
+            None,
+            None,
+            {
+                "ci_status": status_code,
+                "raw_ci_low": f_lo,
+                "raw_ci_high": f_hi,
+                "ci_status_note_zh": note,
+            },
+        )
+    # Bootstrap percentile intervals on small samples may sit slightly to one side of plug-in CIF ratio
+    # (handled identically to ccw.py line 3513: min(lo, rr), max(hi, rr) when lo <= hi and both > 0)
+    return min(f_lo, rr_val), max(f_hi, rr_val), None
+
+
+def _apply_ci_degradation_meta(contour: dict[str, Any], meta: dict[str, Any] | None) -> dict[str, Any]:
+    if not meta:
+        return contour
+    contour["ci_status"] = str(meta["ci_status"])
+    contour["raw_ci_low"] = meta.get("raw_ci_low")
+    contour["raw_ci_high"] = meta.get("raw_ci_high")
+    contour["ci_status_note_zh"] = str(meta["ci_status_note_zh"])
+    return contour
+
+
+def _validate_explicit_scale_allowlist(
+    payload: dict[str, Any],
+    *,
+    default_measure: str,
+    strict: bool,
+) -> str | None:
+    """Strictly validate any explicit scale fields against ``_ALLOWED_RATIO_MEASURES`` without rewriting."""
+    resolved: str | None = None
+    for key in ("effect_scale", "measure", "measure_type"):
+        if key not in payload or payload[key] is None:
+            continue
+        raw_val = payload[key]
+        if not isinstance(raw_val, str) or isinstance(raw_val, bool) or not raw_val.strip():
+            if strict:
+                raise ContractError(
+                    "UNSUPPORTED_TIPPING_MEASURE",
+                    f"UNSUPPORTED_TIPPING_MEASURE: '{key}' must be a non-empty risk-ratio scale string.",
+                )
+            return None
+        token = raw_val.strip().upper()
+        if token not in _ALLOWED_RATIO_MEASURES:
+            if strict:
+                raise ContractError(
+                    "UNSUPPORTED_TIPPING_MEASURE",
+                    f"UNSUPPORTED_TIPPING_MEASURE: '{raw_val}' in '{key}' is not a supported direct risk-ratio scale "
+                    f"(allowed: {sorted(_ALLOWED_RATIO_MEASURES.keys())}).",
+                )
+            return None
+        norm = _ALLOWED_RATIO_MEASURES[token]
+        if resolved is None:
+            resolved = norm
+    return resolved if resolved is not None else default_measure
 
 
 def extract_tipping_contour_from_estimates(
@@ -1110,6 +1301,11 @@ def extract_tipping_contour_from_estimates(
         return None
     assert_no_tipping_row_level_data(estimates, context="estimates")
 
+    top_default = "RR_CIF" if ("rr_cif" in estimates or "co_presented_comparison_table" in estimates or "horizon_estimates" in estimates) else "RR"
+    top_measure = _validate_explicit_scale_allowlist(estimates, default_measure=top_default, strict=strict)
+    if top_measure is None:
+        return None
+
     target_h = _validate_positive_float("horizon_days", horizon_days) if horizon_days is not None else None
 
     # 1. Static / Landmark / Simulated / User-cohort TTE (estimates.json -> co_presented_comparison_table)
@@ -1119,6 +1315,9 @@ def extract_tipping_contour_from_estimates(
         horizon_summaries: list[dict[str, Any]] = []
         for row in co_rows:
             if not isinstance(row, dict):
+                continue
+            row_measure = _validate_explicit_scale_allowlist(row, default_measure="RR_CIF", strict=strict)
+            if row_measure is None:
                 continue
             h_val = _positive_scalar_or_none(row.get("horizon_day"))
             raw_rr = row.get("rr_cif_primary")
@@ -1130,11 +1329,12 @@ def extract_tipping_contour_from_estimates(
             rr_val = _positive_scalar_or_none(raw_rr)
             if rr_val is None:
                 continue
-            lo_val, hi_val = _normalize_bootstrap_ci_for_estimate(
+            lo_val, hi_val, ci_meta = _normalize_bootstrap_ci_for_estimate(
                 rr_val,
                 row.get("rr_cif_primary_ci_lower"),
                 row.get("rr_cif_primary_ci_upper"),
                 strict=strict,
+                allow_zero_bootstrap_lower=True,
             )
             contrast_id = str(row.get("contrast_id") or "").strip() or None
             entry = {
@@ -1142,16 +1342,21 @@ def extract_tipping_contour_from_estimates(
                 "rr": rr_val,
                 "ci_low": lo_val,
                 "ci_high": hi_val,
+                "ci_meta": ci_meta,
+                "measure": row_measure,
                 "contrast_label": contrast_id,
             }
             candidates.append(entry)
-            sub = compute_tipping_point_contour(
-                rr_val,
-                ci_low=lo_val,
-                ci_high=hi_val,
-                measure="RR_CIF",
-                horizon_days=h_val,
-                contrast_label=contrast_id,
+            sub = _apply_ci_degradation_meta(
+                compute_tipping_point_contour(
+                    rr_val,
+                    ci_low=lo_val,
+                    ci_high=hi_val,
+                    measure=row_measure,
+                    horizon_days=h_val,
+                    contrast_label=contrast_id,
+                ),
+                ci_meta,
             )
             horizon_summaries.append(
                 {
@@ -1160,6 +1365,10 @@ def extract_tipping_contour_from_estimates(
                     "rr_observed": sub["rr_observed"],
                     "ci_low": sub["ci_low"],
                     "ci_high": sub["ci_high"],
+                    "raw_ci_low": sub["raw_ci_low"],
+                    "raw_ci_high": sub["raw_ci_high"],
+                    "ci_status": sub["ci_status"],
+                    "ci_status_note_zh": sub["ci_status_note_zh"],
                     "rr_star_point": sub["rr_star_point"],
                     "evalue_point": sub["evalue_point"],
                     "ci_crosses_null": sub["ci_crosses_null"],
@@ -1191,14 +1400,17 @@ def extract_tipping_contour_from_estimates(
             matched = [c for c in candidates if pref_h is not None and c["horizon_day"] is not None and abs(c["horizon_day"] - pref_h) < 1e-6]
             chosen = matched[0] if matched else candidates[-1]
 
-        contour = compute_tipping_point_contour(
-            chosen["rr"],
-            ci_low=chosen["ci_low"],
-            ci_high=chosen["ci_high"],
-            measure="RR_CIF",
-            measure_label=measure_label,
-            horizon_days=chosen["horizon_day"],
-            contrast_label=chosen["contrast_label"],
+        contour = _apply_ci_degradation_meta(
+            compute_tipping_point_contour(
+                chosen["rr"],
+                ci_low=chosen["ci_low"],
+                ci_high=chosen["ci_high"],
+                measure=chosen["measure"],
+                measure_label=measure_label,
+                horizon_days=chosen["horizon_day"],
+                contrast_label=chosen["contrast_label"],
+            ),
+            chosen["ci_meta"],
         )
         contour["horizon_summaries"] = horizon_summaries
         return contour
@@ -1211,6 +1423,9 @@ def extract_tipping_contour_from_estimates(
         for row in ccw_rows:
             if not isinstance(row, dict):
                 continue
+            row_measure = _validate_explicit_scale_allowlist(row, default_measure="RR_CIF", strict=strict)
+            if row_measure is None:
+                continue
             h_val = _positive_scalar_or_none(row.get("horizon_day"))
             raw_rr = row.get("ccw_rr_cif_event1")
             if raw_rr is not None and _positive_scalar_or_none(raw_rr) is None and strict:
@@ -1221,11 +1436,12 @@ def extract_tipping_contour_from_estimates(
             rr_val = _positive_scalar_or_none(raw_rr)
             if rr_val is None:
                 continue
-            lo_val, hi_val = _normalize_bootstrap_ci_for_estimate(
+            lo_val, hi_val, ci_meta = _normalize_bootstrap_ci_for_estimate(
                 rr_val,
                 row.get("ccw_rr_cif_event1_ci_lower"),
                 row.get("ccw_rr_cif_event1_ci_upper"),
                 strict=strict,
+                allow_zero_bootstrap_lower=True,
             )
             contrast_id = "strategy_1_initiate_within_grace__vs__strategy_0_never_initiate"
             entry = {
@@ -1233,16 +1449,21 @@ def extract_tipping_contour_from_estimates(
                 "rr": rr_val,
                 "ci_low": lo_val,
                 "ci_high": hi_val,
+                "ci_meta": ci_meta,
+                "measure": row_measure,
                 "contrast_label": contrast_id,
             }
             candidates.append(entry)
-            sub = compute_tipping_point_contour(
-                rr_val,
-                ci_low=lo_val,
-                ci_high=hi_val,
-                measure="RR_CIF",
-                horizon_days=h_val,
-                contrast_label=contrast_id,
+            sub = _apply_ci_degradation_meta(
+                compute_tipping_point_contour(
+                    rr_val,
+                    ci_low=lo_val,
+                    ci_high=hi_val,
+                    measure=row_measure,
+                    horizon_days=h_val,
+                    contrast_label=contrast_id,
+                ),
+                ci_meta,
             )
             horizon_summaries.append(
                 {
@@ -1251,6 +1472,10 @@ def extract_tipping_contour_from_estimates(
                     "rr_observed": sub["rr_observed"],
                     "ci_low": sub["ci_low"],
                     "ci_high": sub["ci_high"],
+                    "raw_ci_low": sub["raw_ci_low"],
+                    "raw_ci_high": sub["raw_ci_high"],
+                    "ci_status": sub["ci_status"],
+                    "ci_status_note_zh": sub["ci_status_note_zh"],
                     "rr_star_point": sub["rr_star_point"],
                     "evalue_point": sub["evalue_point"],
                     "ci_crosses_null": sub["ci_crosses_null"],
@@ -1279,40 +1504,70 @@ def extract_tipping_contour_from_estimates(
         else:
             chosen = candidates[-1]
 
-        contour = compute_tipping_point_contour(
-            chosen["rr"],
-            ci_low=chosen["ci_low"],
-            ci_high=chosen["ci_high"],
-            measure="RR_CIF",
-            measure_label=measure_label,
-            horizon_days=chosen["horizon_day"],
-            contrast_label=chosen["contrast_label"],
+        contour = _apply_ci_degradation_meta(
+            compute_tipping_point_contour(
+                chosen["rr"],
+                ci_low=chosen["ci_low"],
+                ci_high=chosen["ci_high"],
+                measure=chosen["measure"],
+                measure_label=measure_label,
+                horizon_days=chosen["horizon_day"],
+                contrast_label=chosen["contrast_label"],
+            ),
+            chosen["ci_meta"],
         )
         contour["horizon_summaries"] = horizon_summaries
         return contour
 
-    # 3. Direct scalar ratio dictionary fallback (explicitly rejecting non-ratio RD dictionaries)
+    # 3. Direct scalar ratio dictionary fallback (strictly allowlisted ratio scales ONLY; never rewrites csHR/HR/OR/sHR/RD/unknown)
     if any(k in estimates for k in ("rr_cif", "risk_ratio", "rr")):
-        raw_scale = str(estimates.get("effect_scale") or estimates.get("measure") or "RR_CIF").strip().upper()
-        if raw_scale in ("RD", "RISK_DIFFERENCE", "SHR"):
-            if strict:
-                raise ContractError(
-                    "UNSUPPORTED_TIPPING_MEASURE",
-                    f"UNSUPPORTED_TIPPING_MEASURE: non-ratio scale '{raw_scale}' is rejected.",
-                )
-            return None
         raw_rr = (
             estimates.get("rr_cif")
             if estimates.get("rr_cif") is not None
             else (estimates.get("risk_ratio") if estimates.get("risk_ratio") is not None else estimates.get("rr"))
         )
-        return compute_tipping_point_contour(
-            raw_rr,
-            ci_low=estimates.get("ci_low", estimates.get("ci_lower")),
-            ci_high=estimates.get("ci_high", estimates.get("ci_upper")),
-            measure="RR_CIF" if "cif" in raw_scale.lower() or "rr_cif" in estimates else "RR",
-            measure_label=measure_label,
-            horizon_days=horizon_days if horizon_days is not None else estimates.get("horizon_days"),
+        rr_val = _positive_scalar_or_none(raw_rr)
+        if rr_val is None:
+            if strict:
+                return compute_tipping_point_contour(
+                    raw_rr,
+                    ci_low=estimates.get("ci_low", estimates.get("ci_lower")),
+                    ci_high=estimates.get("ci_high", estimates.get("ci_upper")),
+                    measure=top_measure,
+                    measure_label=measure_label,
+                    horizon_days=horizon_days if horizon_days is not None else estimates.get("horizon_days"),
+                )
+            return None
+        raw_ci_lo = estimates.get("ci_low", estimates.get("ci_lower"))
+        raw_ci_hi = estimates.get("ci_high", estimates.get("ci_upper"))
+        if strict:
+            return compute_tipping_point_contour(
+                raw_rr,
+                ci_low=raw_ci_lo,
+                ci_high=raw_ci_hi,
+                measure=top_measure,
+                measure_label=measure_label,
+                horizon_days=horizon_days if horizon_days is not None else estimates.get("horizon_days"),
+            )
+        lo_val, hi_val, ci_meta = _normalize_bootstrap_ci_for_estimate(
+            rr_val,
+            raw_ci_lo,
+            raw_ci_hi,
+            strict=False,
+            allow_zero_bootstrap_lower=True,
+        )
+        raw_h = horizon_days if horizon_days is not None else estimates.get("horizon_days")
+        h_val = _positive_scalar_or_none(raw_h) if raw_h is not None else None
+        return _apply_ci_degradation_meta(
+            compute_tipping_point_contour(
+                rr_val,
+                ci_low=lo_val,
+                ci_high=hi_val,
+                measure=top_measure,
+                measure_label=measure_label,
+                horizon_days=h_val,
+            ),
+            ci_meta,
         )
 
     if strict:
@@ -1657,6 +1912,13 @@ def tipping_contour_command(
         raise ContractError(
             "INVALID_TIPPING_CLI_ARGS",
             "INVALID_TIPPING_CLI_ARGS: '--ci-low' and '--ci-high' cannot be combined with '--run-dir'.",
+        )
+
+    if not isinstance(measure_type, str) or isinstance(measure_type, bool) or measure_type.strip().upper() not in _ALLOWED_RATIO_MEASURES:
+        raise ContractError(
+            "UNSUPPORTED_TIPPING_MEASURE",
+            f"UNSUPPORTED_TIPPING_MEASURE: '{measure_type}' is not a supported positive risk-ratio measure "
+            f"(allowed: {sorted(_ALLOWED_RATIO_MEASURES.keys())}).",
         )
 
     if run_dir is not None:

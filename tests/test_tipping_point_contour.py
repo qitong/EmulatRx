@@ -33,6 +33,8 @@ from emulatrx_tte.tipping_point import (
     TIPPING_CONTOUR_JSON_FILENAME,
     TIPPING_CONTOUR_SLICE,
     TIPPING_CONTOUR_SVG_FILENAME,
+    attach_tipping_contour_to_bundle_dir,
+    build_tipping_sensitivity_summary,
     compute_tipping_point_contour,
     ding_vanderweele_bounding_factor,
     ding_vanderweele_hyperbola_rr_uy,
@@ -765,6 +767,175 @@ class TippingPointContourSlice1Tests(unittest.TestCase):
             )
             self.assertEqual(off_http.status_code, 503)
             self.assertIn("TIPPING_CONTOUR_FEATURE_DISABLED", off_http.text)
+
+    # ------------------------------------------------------------------
+    # [Codex Round-1 Audit Regression Probes] Blocking 1 & 2 + Non-blocking 1
+    # ------------------------------------------------------------------
+    def test_06_codex_audit_round1_regression_probes(self) -> None:
+        """Regression probes for PR #45 Round-1 audit: strict scale allowlist, untrusted svg_markup rejection, and 0-lower-bound CI provenance."""
+        # 1. Blocking 1: non-RR scales (csHR, HR, OR, sHR, RD, unknown_scale) must never be rewritten to RR
+        disallowed_scales = ("csHR", "HR", "OR", "sHR", "RD", "RISK_DIFFERENCE", "unknown_scale", "")
+        for bad_scale in disallowed_scales:
+            for scale_field in ("effect_scale", "measure", "measure_type"):
+                payload = {"rr": 0.70, scale_field: bad_scale}
+                with self.subTest(blocking1_scale=bad_scale, field=scale_field):
+                    self.assertIsNone(extract_tipping_contour_from_estimates(payload, strict=False))
+                    with self.assertRaises(ContractError) as sc_err:
+                        extract_tipping_contour_from_estimates(payload, strict=True)
+                    self.assertEqual(sc_err.exception.code, "UNSUPPORTED_TIPPING_MEASURE")
+
+            run_dir = self.base / f"bad_scale_dir_{bad_scale or 'empty'}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "estimates.json").write_text(
+                json.dumps({"rr": 0.70, "effect_scale": bad_scale}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(attach_tipping_contour_to_bundle_dir(run_dir))
+            self.assertFalse((run_dir / TIPPING_CONTOUR_JSON_FILENAME).exists())
+            self.assertFalse((run_dir / TIPPING_CONTOUR_SVG_FILENAME).exists())
+
+            out_j = self.base / f"probe_{bad_scale or 'empty'}.json"
+            out_s = self.base / f"probe_{bad_scale or 'empty'}.svg"
+            cli_bad = self.run_cli(
+                "tipping-contour",
+                "--run-dir",
+                str(run_dir),
+                "--out-json",
+                str(out_j),
+                "--out-svg",
+                str(out_s),
+            )
+            self.assertEqual(cli_bad.returncode, 2, cli_bad.stderr)
+            self.assertIn("UNSUPPORTED_TIPPING_MEASURE", cli_bad.stderr)
+            self.assertFalse(out_j.exists())
+            self.assertFalse(out_s.exists())
+
+        # Conflicting valid + invalid explicit scale keys must also fail closed
+        conflict_payload = {"rr": 0.70, "effect_scale": "RR", "measure": "csHR"}
+        self.assertIsNone(extract_tipping_contour_from_estimates(conflict_payload, strict=False))
+        with self.assertRaises(ContractError) as conf_err:
+            extract_tipping_contour_from_estimates(conflict_payload, strict=True)
+        self.assertEqual(conf_err.exception.code, "UNSUPPORTED_TIPPING_MEASURE")
+
+        # 2. Blocking 2: render_tipping_point_contour_html_card must reject any untrusted or tampered svg_markup
+        valid_contour = compute_tipping_point_contour(0.70, ci_low=0.58, ci_high=0.84, measure="RR_CIF", horizon_days=365)
+        legit_svg = render_tipping_point_contour_svg(valid_contour)
+        tampered_markups: list[object] = [
+            '<svg onload="alert(1)"><script>alert(1)</script></svg>',
+            '<svg><image href="https://evil.example/pixel.png"/></svg>',
+            legit_svg.replace("</svg>", '<image href="https://evil.example/x.png"/></svg>'),
+            legit_svg.replace("<svg ", '<svg onload="alert(1)" ', 1),
+            legit_svg.replace("#0f766e", "url(https://evil.example/#paint)", 1),
+            legit_svg + "<!-- tampered -->",
+            12345,
+            True,
+        ]
+        for bad_svg in tampered_markups:
+            with self.subTest(blocking2_svg=str(bad_svg)[:60]):
+                with self.assertRaises(ContractError) as svg_err:
+                    render_tipping_point_contour_html_card(valid_contour, svg_markup=bad_svg)  # type: ignore[arg-type]
+                self.assertEqual(svg_err.exception.code, "UNTRUSTED_SVG_MARKUP")
+
+        # Legitimate deterministic SVG (with or without trailing newline / xmlns) remains accepted
+        accepted_card = render_tipping_point_contour_html_card(valid_contour, svg_markup=legit_svg + "\n")
+        self.assertIn("tipping-contour-svg", accepted_card)
+        self.assertNotIn("http://", accepted_card.lower())
+        self.assertNotIn("<script", accepted_card.lower())
+
+        # 3. Non-blocking 1: non-positive bootstrap CI lower bound (ci_low=0.0) omits CI hyperbola with accurate provenance
+        zero_ci_cases = [
+            (0.92, "omitted_nonpositive_lower_bound", False),
+            (1.15, "omitted_nonpositive_lower_bound_crosses_null", True),
+        ]
+        for hi_bound, expected_status, expects_cross_mention in zero_ci_cases:
+            with self.subTest(nonblocking1_hi=hi_bound):
+                est_payload = {
+                    "horizons_days": [180],
+                    "co_presented_comparison_table": [
+                        {
+                            "horizon_day": 180,
+                            "contrast_id": "arm_active_vs_arm_comparator",
+                            "rr_cif_primary": 0.65,
+                            "rr_cif_primary_ci_lower": 0.0,
+                            "rr_cif_primary_ci_upper": hi_bound,
+                            "rd_primary": -0.05,
+                            "rd_primary_ci_lower": -0.09,
+                            "rd_primary_ci_upper": -0.01,
+                        }
+                    ],
+                    "arm_cif_summaries": {},
+                    "methodological_warnings": {},
+                }
+                c_deg = extract_tipping_contour_from_estimates(est_payload, strict=False)
+                self.assertIsNotNone(c_deg)
+                assert c_deg is not None
+                self.assertEqual(c_deg["ci_status"], expected_status)
+                self.assertEqual(c_deg["raw_ci_low"], 0.0)
+                self.assertAlmostEqual(c_deg["raw_ci_high"], hi_bound, places=12)
+                self.assertIsNone(c_deg["ci_low"])
+                self.assertIsNone(c_deg["ci_high"])
+                self.assertEqual(c_deg["ci_curve_points"], [])
+                self.assertIn("下限非正", c_deg["ci_status_note_zh"])
+                self.assertIn("已安全省略", c_deg["ci_status_note_zh"])
+                self.assertNotIn("未提供", c_deg["ci_status_note_zh"])
+                if expects_cross_mention:
+                    self.assertIn("跨越/触及无效值 1.0", c_deg["ci_status_note_zh"])
+
+                sum_deg = build_tipping_sensitivity_summary(c_deg)
+                self.assertEqual(sum_deg["ci_status"], expected_status)
+                self.assertIn("下限非正", sum_deg["ci_status_note_zh"])
+                self.assertNotIn("未提供", sum_deg["ci_status_note_zh"])
+
+                svg_deg = render_tipping_point_contour_svg(c_deg)
+                self.assert_valid_offline_svg(svg_deg)
+                self.assertIn('class="tipping-curve-point"', svg_deg)
+                self.assertNotIn('class="tipping-curve-ci"', svg_deg)
+                self.assertIn("下界≤0", svg_deg)
+                self.assertNotIn("未提供", svg_deg)
+                self.assertNotIn("95% CI 未传入", svg_deg)
+
+                dossier_deg = render_executive_dossier(
+                    PREVIEW_PROTOCOL,
+                    gate_status="passed",
+                    estimates=est_payload,
+                )["html"]
+                self.assertIn("tipping-contour-svg", dossier_deg)
+                self.assertIn("下限非正", dossier_deg)
+                self.assertNotIn("未提供 95% 置信区间", dossier_deg)
+
+                # Bundle attach + CLI --run-dir roundtrip on passed bundle with ci_low=0.0 exits 0 & matches SHA-256
+                z_dir = self.base / f"zero_ci_bundle_{str(hi_bound).replace('.', '_')}"
+                z_dir.mkdir(parents=True, exist_ok=True)
+                (z_dir / "estimates.json").write_text(json.dumps(est_payload), encoding="utf-8")
+                (z_dir / "status.json").write_text(
+                    json.dumps({"state": "completed", "gate_status": "passed"}),
+                    encoding="utf-8",
+                )
+                attached = attach_tipping_contour_to_bundle_dir(z_dir)
+                self.assertIsNotNone(attached)
+                assert attached is not None
+
+                cli_z_json = self.base / f"cli_zero_{str(hi_bound).replace('.', '_')}.json"
+                cli_z_svg = self.base / f"cli_zero_{str(hi_bound).replace('.', '_')}.svg"
+                cli_z = self.run_cli(
+                    "tipping-contour",
+                    "--run-dir",
+                    str(z_dir),
+                    "--out-json",
+                    str(cli_z_json),
+                    "--out-svg",
+                    str(cli_z_svg),
+                )
+                self.assertEqual(cli_z.returncode, 0, cli_z.stderr)
+                self.assertEqual(
+                    hashlib.sha256(cli_z_svg.read_bytes()).hexdigest(),
+                    attached["contour_svg_sha256"],
+                )
+
+        # True omitted CI (no CI provided at all) continues to report ci_status == "not_provided"
+        c_unprovided = compute_tipping_point_contour(0.65, measure="RR_CIF", horizon_days=180)
+        self.assertEqual(c_unprovided["ci_status"], "not_provided")
+        self.assertIn("未提供 95% 置信区间", c_unprovided["ci_status_note_zh"])
 
 
 if __name__ == "__main__":
