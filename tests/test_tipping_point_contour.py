@@ -937,6 +937,92 @@ class TippingPointContourSlice1Tests(unittest.TestCase):
         self.assertEqual(c_unprovided["ci_status"], "not_provided")
         self.assertIn("未提供 95% 置信区间", c_unprovided["ci_status_note_zh"])
 
+    # ------------------------------------------------------------------
+    # [Codex Round-2 Audit Regression Probes] Explicit null scale fail-closed
+    # ------------------------------------------------------------------
+    def test_07_codex_audit_round2_explicit_null_scale_probes(self) -> None:
+        """Regression probes for PR #45 Round-2 audit: explicit None (JSON null) scale keys must fail closed everywhere."""
+        scale_keys = ("effect_scale", "measure", "measure_type", "scale")
+        for idx, sk in enumerate(scale_keys):
+            payloads = [
+                ("scalar_rr", {"rr": 0.70, sk: None}),
+                ("scalar_rr_cif", {"rr_cif": 0.70, "ci_low": 0.58, "ci_high": 0.84, sk: None}),
+                (
+                    "static_row",
+                    {
+                        "horizons_days": [180],
+                        "co_presented_comparison_table": [
+                            {
+                                "horizon_day": 180,
+                                "rr_cif_primary": 0.70,
+                                "rr_cif_primary_ci_lower": 0.58,
+                                "rr_cif_primary_ci_upper": 0.84,
+                                sk: None,
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "ccw_row",
+                    {
+                        "horizon_estimates": [
+                            {
+                                "horizon_day": 180,
+                                "ccw_rr_cif_event1": 0.70,
+                                "ccw_rr_cif_event1_ci_lower": 0.58,
+                                "ccw_rr_cif_event1_ci_upper": 0.84,
+                                sk: None,
+                            }
+                        ]
+                    },
+                ),
+                (
+                    "static_top_level_null",
+                    {
+                        sk: None,
+                        "co_presented_comparison_table": [
+                            {
+                                "horizon_day": 180,
+                                "rr_cif_primary": 0.70,
+                                "rr_cif_primary_ci_lower": 0.58,
+                                "rr_cif_primary_ci_upper": 0.84,
+                            }
+                        ],
+                    },
+                ),
+            ]
+            for shape_name, bad_payload in payloads:
+                with self.subTest(scale_key=sk, shape=shape_name):
+                    self.assertIsNone(extract_tipping_contour_from_estimates(bad_payload, strict=False))
+                    with self.assertRaises(ContractError) as null_err:
+                        extract_tipping_contour_from_estimates(bad_payload, strict=True)
+                    self.assertEqual(null_err.exception.code, "UNSUPPORTED_TIPPING_MEASURE")
+
+                    null_dir = self.base / f"round2_null_{idx}_{sk}_{shape_name}"
+                    null_dir.mkdir(parents=True, exist_ok=True)
+                    est_name = "ccw_estimates.json" if shape_name == "ccw_row" else "estimates.json"
+                    (null_dir / est_name).write_text(json.dumps(bad_payload), encoding="utf-8")
+
+                    self.assertIsNone(attach_tipping_contour_to_bundle_dir(null_dir))
+                    self.assertFalse((null_dir / TIPPING_CONTOUR_JSON_FILENAME).exists())
+                    self.assertFalse((null_dir / TIPPING_CONTOUR_SVG_FILENAME).exists())
+
+                    out_j = self.base / f"r2_{idx}_{sk}_{shape_name}.json"
+                    out_s = self.base / f"r2_{idx}_{sk}_{shape_name}.svg"
+                    cli_null = self.run_cli(
+                        "tipping-contour",
+                        "--run-dir",
+                        str(null_dir),
+                        "--out-json",
+                        str(out_j),
+                        "--out-svg",
+                        str(out_s),
+                    )
+                    self.assertEqual(cli_null.returncode, 2, cli_null.stderr)
+                    self.assertIn("UNSUPPORTED_TIPPING_MEASURE", cli_null.stderr)
+                    self.assertFalse(out_j.exists())
+                    self.assertFalse(out_s.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1251,23 +1251,32 @@ def _apply_ci_degradation_meta(contour: dict[str, Any], meta: dict[str, Any] | N
     return contour
 
 
+_EXPLICIT_SCALE_KEYS = frozenset({"effect_scale", "measure", "measure_type", "scale"})
+
+
 def _validate_explicit_scale_allowlist(
     payload: dict[str, Any],
     *,
     default_measure: str,
     strict: bool,
 ) -> str | None:
-    """Strictly validate any explicit scale fields against ``_ALLOWED_RATIO_MEASURES`` without rewriting."""
+    """Strictly validate any explicit scale fields against ``_ALLOWED_RATIO_MEASURES`` without rewriting.
+
+    Strictly distinguishes absent scale keys (which fall back to ``default_measure`` only when an explicit
+    risk-ratio value key is matched) from scale keys explicitly present with ``None`` (JSON ``null``),
+    non-string, blank, or non-allowlisted values (which always fail closed).
+    """
     resolved: str | None = None
-    for key in ("effect_scale", "measure", "measure_type"):
-        if key not in payload or payload[key] is None:
+    for raw_key, raw_val in payload.items():
+        key_norm = str(raw_key).strip().lower()
+        if key_norm not in _EXPLICIT_SCALE_KEYS:
             continue
-        raw_val = payload[key]
-        if not isinstance(raw_val, str) or isinstance(raw_val, bool) or not raw_val.strip():
+        if raw_val is None or not isinstance(raw_val, str) or isinstance(raw_val, bool) or not raw_val.strip():
             if strict:
                 raise ContractError(
                     "UNSUPPORTED_TIPPING_MEASURE",
-                    f"UNSUPPORTED_TIPPING_MEASURE: '{key}' must be a non-empty risk-ratio scale string.",
+                    f"UNSUPPORTED_TIPPING_MEASURE: explicit '{raw_key}' cannot be null, empty, or non-string "
+                    f"(got {raw_val!r}; allowed: {sorted(_ALLOWED_RATIO_MEASURES.keys())}).",
                 )
             return None
         token = raw_val.strip().upper()
@@ -1275,13 +1284,19 @@ def _validate_explicit_scale_allowlist(
             if strict:
                 raise ContractError(
                     "UNSUPPORTED_TIPPING_MEASURE",
-                    f"UNSUPPORTED_TIPPING_MEASURE: '{raw_val}' in '{key}' is not a supported direct risk-ratio scale "
+                    f"UNSUPPORTED_TIPPING_MEASURE: '{raw_val}' in '{raw_key}' is not a supported direct risk-ratio scale "
                     f"(allowed: {sorted(_ALLOWED_RATIO_MEASURES.keys())}).",
                 )
             return None
         norm = _ALLOWED_RATIO_MEASURES[token]
-        if resolved is None:
-            resolved = norm
+        if resolved is not None and resolved != norm:
+            if strict:
+                raise ContractError(
+                    "UNSUPPORTED_TIPPING_MEASURE",
+                    f"UNSUPPORTED_TIPPING_MEASURE: conflicting risk-ratio scale declarations ('{resolved}' vs '{norm}').",
+                )
+            return None
+        resolved = norm
     return resolved if resolved is not None else default_measure
 
 
@@ -1316,7 +1331,7 @@ def extract_tipping_contour_from_estimates(
         for row in co_rows:
             if not isinstance(row, dict):
                 continue
-            row_measure = _validate_explicit_scale_allowlist(row, default_measure="RR_CIF", strict=strict)
+            row_measure = _validate_explicit_scale_allowlist(row, default_measure=top_measure, strict=strict)
             if row_measure is None:
                 continue
             h_val = _positive_scalar_or_none(row.get("horizon_day"))
@@ -1423,7 +1438,7 @@ def extract_tipping_contour_from_estimates(
         for row in ccw_rows:
             if not isinstance(row, dict):
                 continue
-            row_measure = _validate_explicit_scale_allowlist(row, default_measure="RR_CIF", strict=strict)
+            row_measure = _validate_explicit_scale_allowlist(row, default_measure=top_measure, strict=strict)
             if row_measure is None:
                 continue
             h_val = _positive_scalar_or_none(row.get("horizon_day"))
