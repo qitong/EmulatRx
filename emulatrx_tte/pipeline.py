@@ -48,6 +48,7 @@ from .executive_dossier import attach_executive_dossier_to_bundle_dir
 from .protocol import load_and_validate_protocol, validate_protocol_command, validate_protocol_dict
 from .protocol_doc import write_protocol_documents_to_dir
 from .synthetic import generate_synthetic_cohort
+from .tipping_point import attach_tipping_contour_to_bundle_dir
 from .weighting import ALLOWED_WEIGHT_METHODS, parse_truncate_quantiles
 
 
@@ -287,6 +288,7 @@ def run_synthetic_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_tipping_contour_to_bundle_dir(stage)
             attach_executive_dossier_to_bundle_dir(stage)
 
         atomic_publish(out_dir, _populate_passed)
@@ -698,6 +700,7 @@ def run_simulated_cohort_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_tipping_contour_to_bundle_dir(stage)
             attach_executive_dossier_to_bundle_dir(
                 stage,
                 confirm_arm_mismatch=confirm_arm_mismatch,
@@ -891,6 +894,7 @@ def run_user_cohort_pipeline(
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
+            attach_tipping_contour_to_bundle_dir(stage)
             attach_executive_dossier_to_bundle_dir(
                 stage,
                 confirm_arm_mismatch=confirm_arm_mismatch,

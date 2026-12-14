@@ -87,13 +87,26 @@ def _public_interpretation(interp: dict) -> dict:
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
     if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
         status_http = 403
-    elif exc.code in ("ARM_MISMATCH_CONFIRMATION_REQUIRED", "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED"):
+    elif exc.code in (
+        "ARM_MISMATCH_CONFIRMATION_REQUIRED",
+        "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED",
+        "INVALID_TIPPING_INPUT",
+        "UNSUPPORTED_TIPPING_MEASURE",
+        "MISSING_RATIO_ESTIMATE",
+        "ROW_LEVEL_DATA_PROHIBITED",
+    ):
         status_http = 422
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
     elif exc.code == "BUSY":
         status_http = 429
-    elif exc.code in ("EXECUTIVE_DOSSIER_FEATURE_DISABLED", "PROTOCOL_DOC_FEATURE_DISABLED", "BENCHMARKING_FEATURE_DISABLED", "WIZARD_CCW_FEATURE_DISABLED"):
+    elif exc.code in (
+        "EXECUTIVE_DOSSIER_FEATURE_DISABLED",
+        "PROTOCOL_DOC_FEATURE_DISABLED",
+        "BENCHMARKING_FEATURE_DISABLED",
+        "WIZARD_CCW_FEATURE_DISABLED",
+        "TIPPING_CONTOUR_FEATURE_DISABLED",
+    ):
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
         status_http = 404
@@ -1202,7 +1215,12 @@ async def download_artifact(request):
     try:
         path = runner.artifact_path(request.path_params["run_id"], request.path_params["name"])
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "EXECUTIVE_DOSSIER_FEATURE_DISABLED"):
+        if exc.code in (
+            "SYNTHETIC_INSTANCE_ONLY",
+            "PATH_TRAVERSAL_BLOCKED",
+            "EXECUTIVE_DOSSIER_FEATURE_DISABLED",
+            "TIPPING_CONTOUR_FEATURE_DISABLED",
+        ):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)
     except (OSError, ValueError):

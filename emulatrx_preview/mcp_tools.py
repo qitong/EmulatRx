@@ -52,6 +52,13 @@ from emulatrx_tte.rct_matcher import (
 )
 from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES, builtin_syn_sample_digests
 from emulatrx_tte.synthetic import generate_synthetic_cohort
+from emulatrx_tte.tipping_point import (
+    TIPPING_CONTOUR_ARTIFACTS,
+    TIPPING_CONTOUR_JSON_FILENAME,
+    TIPPING_CONTOUR_SVG_FILENAME,
+    assert_tipping_contour_enabled,
+    is_tipping_contour_enabled,
+)
 from .isolation_guard import is_synthetic_instance_only, verify_synthetic_run_dir
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1484,6 +1491,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 compact["co_presented_comparison_table"] = result["estimates"].get("co_presented_comparison_table", [])
                 compact["source_mode"] = result["estimates"].get("source_mode")
                 compact["report_badge"] = result["estimates"].get("report_badge")
+                if is_tipping_contour_enabled() and result["estimates"].get("tipping_point_sensitivity") is not None:
+                    compact["tipping_point_sensitivity"] = result["estimates"].get("tipping_point_sensitivity")
             return compact
         return result
 
@@ -1532,6 +1541,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 "estimates_omitted_reason": "gate_status is not passed; tier-3 and other point estimates are omitted",
                 "clinical_comparison_ladder": None,
                 "what_tte_controlled_beyond_psm": None,
+                "tipping_point_sensitivity": None,
             }
         estimates = json.loads(estimate_path.read_text(encoding="utf-8"))
         horizons = estimates.get("horizon_estimates") or estimates.get("co_presented_comparison_table") or []
@@ -1544,6 +1554,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "gate_status": "passed",
             "clinical_comparison_ladder": estimates.get("clinical_comparison_ladder"),
             "what_tte_controlled_beyond_psm": estimates.get("what_tte_controlled_beyond_psm"),
+            "tipping_point_sensitivity": (
+                estimates.get("tipping_point_sensitivity") if is_tipping_contour_enabled() else None
+            ),
             "horizon_estimates": horizons,
             "hazard_ratios": estimates.get("contrasts") or estimates.get("naive_immortal_time_comparison"),
             "waterfall": estimates.get("waterfall"),
@@ -1570,6 +1583,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             raise ContractError(err_code, "invalid artifact path")
         if artifact_name in EXECUTIVE_DOSSIER_ALIASES:
             assert_executive_dossier_enabled()
+        if artifact_name in TIPPING_CONTOUR_ARTIFACTS:
+            assert_tipping_contour_enabled()
         if status.get("state") not in ("completed", "blocked"):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
         name = EXECUTIVE_DOSSIER_FILENAME if artifact_name in EXECUTIVE_DOSSIER_ALIASES else artifact_name
@@ -1577,6 +1592,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             name = aliases[name]
         if status.get("kind") != "grace_period_ccw" and name in (
             EXECUTIVE_DOSSIER_FILENAME,
+            TIPPING_CONTOUR_JSON_FILENAME,
+            TIPPING_CONTOUR_SVG_FILENAME,
             "report.html",
             "dualmode_report.html",
             "protocol_document.md",
@@ -1665,6 +1682,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: protocol document rendering rejects payloads exceeding nesting depth, node count, or byte scan caps.\n"
             "PROTOCOL_DOC_FEATURE_DISABLED: EMULATRX_ENABLE_PROTOCOL_DOC=0 disables render_tte_protocol_document.\n"
             "EXECUTIVE_DOSSIER_FEATURE_DISABLED: EMULATRX_ENABLE_EXECUTIVE_DOSSIER=0 disables clinician_executive_dossier.html export.\n"
+            "TIPPING_CONTOUR_FEATURE_DISABLED: EMULATRX_ENABLE_TIPPING_CONTOUR=0 disables 2D Ding & VanderWeele tipping-point contour JSON/SVG generation and tipping-contour CLI.\n"
             "Exit 2: protocol contract violation. Fix the protocol and write to a new output directory.\n"
             "Exit 3 POSITIVITY_VIOLATION / ESS_RATIO_BELOW_MIN / SMD_EXCEEDS_MAX / POST_GRACE_SMD_EXCEEDS_MAX: diagnostic gate blocked. Do not report point estimates.\n"
             "PATH_TRAVERSAL_BLOCKED: HTTP file_path must stay inside EMULATRX_MCP_ALLOWED_INGEST_DIR.\n"
@@ -1694,11 +1712,11 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "3. **第 3 阶段 · 审阅锁定中文《研究设计方案》（必停硬检查点）**：调用 `draft_tte_protocol` + `render_tte_protocol_document`（及 `validate_tte_protocol` / `validate_ccw_protocol`）生成确定性中文五章七要素方案书（`.md` / `.html`），**必须请研究者确认时间零点 t0、地标/宽限期窗口、混杂控制变量与阻断门禁阈值后，才允许进入计算阶段**。\n"
             "4. **第 4 阶段 · 秒级纳排与均衡预检**：调用 `diagnose_tte_feasibility` 检查纳排漏斗、Kish ESS 与加权后 `|SMD|`；若 `gate_status == \"blocked\"`，必须退回第 3 阶段调整方案，严禁强行解读点估计。\n"
             "5. **第 5 阶段 · 正式模拟与三阶去偏梯队**：调用 `run_static_or_landmark_tte` 或合成 `run_grace_period_ccw`，轮询 `get_tte_run_status` 后通过 `get_tte_result_summary` 按「① 未校正粗分析 → ② 常规 1:1 PSM / 简单 IPTW → ③ 完整 TTE + 额外受控偏倚归因」三阶梯队汇报，并附 `RR_CIF` E-value 与四大识别假设边界。\n"
-            "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效；对标完成后系统自动原子刷新一页式临床总报告 `clinician_executive_dossier.html` 与范围 A 回传清单）；最后调用 `export_tte_artifact` 将 `clinician_executive_dossier.html`（兼容别名 `clinical_summary_report.html`）、`protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档并执行 `acknowledge_tte_handback`，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
+            "6. **第 6 阶段 · 公开结果对标、阴性对照与本地全量归档**：可选调用 `benchmark_rct_and_negative_control` 对标公开研究级汇总结果（强制 `ipd_used=false`，且 `numerical_proximity_proves_causality=false`：数值接近绝不证明无混杂或因果有效；对标完成后系统自动原子刷新一页式临床总报告 `clinician_executive_dossier.html` 与范围 A 回传清单）；最后调用 `export_tte_artifact` 将 `clinician_executive_dossier.html`（兼容别名 `clinical_summary_report.html`）、`tipping_point_contour.json`、`tipping_point_contour.svg`（门禁通过且具备正比率效应时产出纯解析二维临界翻转等高线，S1-Slice 1）、`protocol_document.md`、`protocol_document.html`、`dualmode_report.html`/`report.html`、`audit_report.md`、`estimates.json`、`cif_curves.csv` 与 `run_manifest.json`（含全量 SHA-256 校验值）拉回本地工作目录归档并执行 `acknowledge_tte_handback`，按需调用 `delete_cohort_session` 物理擦除云端会话。\n\n"
             "## 4. 关键失败关闭（Fail-Closed）与功能回滚开关\n"
-            "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html`、`clinician_executive_dossier.html`（置顶红灯阻断横幅并隐藏全部第三阶点估计）与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`。\n"
-            "- `ROW_LEVEL_DATA_PROHIBITED` / `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`：`render_tte_protocol_document` 与 `executive_dossier` 全量扫描所有嵌套字段，严禁接收任何含 `rows`/`records`/`patients`/`ipd` 的逐行数据载荷，超出复杂度上限立即失败关闭。\n"
-            "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_EXECUTIVE_DOSSIER=0` 关闭一页式总报告生成与导出（`EXECUTIVE_DOSSIER_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
+            "- `exit 3` / `gate_status == \"blocked\"`：自动保留 `protocol_document.md/.html`、`clinician_executive_dossier.html`（置顶红灯阻断横幅并隐藏全部第三阶点估计与二维翻转等高线）与诊断表供复盘，但 100% 省略 `estimates.json` / `ccw_estimates.json`、`tipping_point_contour.json` 与 `tipping_point_contour.svg`（零翻转图渲染）。\n"
+            "- `ROW_LEVEL_DATA_PROHIBITED` / `PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED`：`render_tte_protocol_document`、`executive_dossier` 与 `tipping_point` 全量扫描所有嵌套字段，严禁接收任何含 `rows`/`records`/`patients`/`ipd`/`subject_id` 的逐行数据载荷，超出复杂度上限立即失败关闭。\n"
+            "- 回滚开关：`EMULATRX_ENABLE_PROTOCOL_DOC=0` 关闭方案渲染接口（`PROTOCOL_DOC_FEATURE_DISABLED`）；`EMULATRX_ENABLE_EXECUTIVE_DOSSIER=0` 关闭一页式总报告生成与导出（`EXECUTIVE_DOSSIER_FEATURE_DISABLED`）；`EMULATRX_ENABLE_TIPPING_CONTOUR=0` 关闭二维临界翻转等高线生成与导出（`TIPPING_CONTOUR_FEATURE_DISABLED`）；`EMULATRX_ENABLE_BENCHMARKING=0` 关闭第 6 阶段对标接口（`BENCHMARKING_FEATURE_DISABLED`）。\n"
         )
 
     register_benchmark_tools(mcp, runner)

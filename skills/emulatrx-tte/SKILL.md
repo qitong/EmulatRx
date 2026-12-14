@@ -113,6 +113,20 @@ python -m emulatrx_tte export-clinical-summary \
   --run-dir /tmp/tte-run-synthetic \
   [--benchmark-json /tmp/tte-benchmark-demo/benchmark_report.json] \
   --out /tmp/clinician_executive_dossier.html
+
+# Compute model-free analytical Ding & VanderWeele 2D (RR_UD, RR_UY) tipping-point contour JSON/SVG
+# (S1-Slice 1 only, zero measured-covariate benchmarks; controlled by EMULATRX_ENABLE_TIPPING_CONTOUR, default 1)
+python -m emulatrx_tte tipping-contour \
+  --rr 0.70 --ci-low 0.58 --ci-high 0.84 \
+  [--measure-label "RR_CIF (365d)"] [--horizon-days 365] \
+  --out-json /tmp/tipping_point_contour.json \
+  --out-svg /tmp/tipping_point_contour.svg
+
+# Or extract read-only from a finished run directory (exits 3 with zero SVG output when upstream gate is blocked)
+python -m emulatrx_tte tipping-contour \
+  --run-dir /tmp/tte-run-synthetic \
+  --out-json /tmp/run_tipping.json \
+  --out-svg /tmp/run_tipping.svg
 ```
 
 ### Option E: Bilateral Grace-Period Clone–Censor–Weight (`validate-ccw` / `synth-ccw` / `run-ccw-synthetic`)
@@ -195,8 +209,8 @@ Read-only resources (6): `emulatrx://schemas/tte-protocol-v1`, `emulatrx://schem
 - **WorkBuddy multi-tenant `.xlsx`/`.csv`/`.tsv` single-use ticket upload**:
   1. Call `ingest_cohort_session(issue_upload_ticket=True, filename="cohort.xlsx")` with personal `Bearer <USER_TOKEN>` (bound via `EMULATRX_MCP_USER_TOKENS_FILE` to `users/<user_namespace>/` `0700`);
   2. Upload out-of-band within 600s: `curl -X POST "https://<MCP_HOST>/api/sessions/upload-ticket/<ticket_id>" -F "file=@./cohort.xlsx"` (never paste row-level patient records into chat);
-  3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion (and optional `benchmark_rct_and_negative_control`, which atomically refreshes `clinician_executive_dossier.html` and the Scope-A manifest) pull `clinician_executive_dossier.html` (alias `clinical_summary_report.html`), `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact` and confirm via `acknowledge_tte_handback`.
+  3. Call `ingest_cohort_session(session_id="<session_id>")` to inspect the de-identified column profile, and after run completion (and optional `benchmark_rct_and_negative_control`, which atomically refreshes `clinician_executive_dossier.html` and the Scope-A manifest) pull `clinician_executive_dossier.html` (alias `clinical_summary_report.html`), `tipping_point_contour.json` and `tipping_point_contour.svg` (emitted on passed runs with positive ratio estimates; S1-Slice 1 pure analytical 2D Ding & VanderWeele contour), `protocol_document.md`, `protocol_document.html`, `dualmode_report.html`/`report.html`, `audit_report.md`, `estimates.json`, `cif_curves.csv`, and `run_manifest.json` via `export_tte_artifact` and confirm via `acknowledge_tte_handback`.
 
-When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`) and `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`). When the gate is blocked, omit tier-3 and every other point estimate and return `diagnostics`, `remediation_hints`, and `estimates_omitted_reason` (while `protocol_document.md` and `protocol_document.html` remain exportable for protocol audit).
+When `gate_status == "passed"`, `get_tte_result_summary` includes `clinical_comparison_ladder` (`tier_1_unadjusted_crude`, `tier_2_conventional_ps` with `psm_1to1` and `simple_iptw`, `tier_3_target_trial_emulation`), `what_tte_controlled_beyond_psm` (`headline_progression_zh`, `baseline_confounders_controlled`, `extra_tte_controls`, `clinician_takeaway_zh`), and compact `tipping_point_sensitivity` (`slice: "S1-Slice-1"`, `evalue_point`, `ci_crosses_null`, `evalue_ci_limit`, `measured_covariate_benchmarks_included: false`, mandatory anti-misinterpretation `disclaimer`, and contour artifact references). When the gate is blocked, omit tier-3, `tipping_point_sensitivity`, every tipping-point SVG, and every other point estimate, returning `diagnostics`, `remediation_hints`, and `estimates_omitted_reason` (while `protocol_document.md` and `protocol_document.html` remain exportable for protocol audit).
 
 Run `python -m unittest discover -s tests -v` for the full local suite; the `service` CI job also runs `test_mcp_handback_scope_a.py` for manifest, chunk, and ACK boundaries. Test counts are reported by the runner rather than frozen in this skill.

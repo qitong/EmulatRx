@@ -15,6 +15,11 @@ from emulatrx_tte._common import (
 )
 from emulatrx_tte.llm_assist import get_llm_status
 from emulatrx_tte.sample_cohorts import CLINICAL_IDEA_PRESETS, SAMPLE_COHORT_SPECS
+from emulatrx_tte.tipping_point import (
+    extract_tipping_contour_from_estimates,
+    is_tipping_contour_enabled,
+    render_tipping_point_contour_html_card,
+)
 
 
 def esc(val: object) -> str:
@@ -400,6 +405,15 @@ def render_dualmode_run_view(result: dict, root: Path, *, standalone_report: boo
             "<th>Fine–Gray sHR (95%CI)</th><th>主要原因 csHR_1 (95%CI)</th><th>竞争原因 csHR_2</th><th>RR_CIF E-value</th>"
             "</tr></thead><tbody>" + "".join(rows_html) + "</tbody></table></div>"
         )
+        if is_tipping_contour_enabled():
+            tip_contour = extract_tipping_contour_from_estimates(est, strict=False)
+            if tip_contour is not None:
+                parts.append(
+                    render_tipping_point_contour_html_card(
+                        tip_contour,
+                        heading_zh="未测混杂二维临界翻转等高线矩阵（纯解析 Ding & VanderWeele · S1-Slice 1）",
+                    )
+                )
 
         if not is_user and est.get("simulation_recovery_table"):
             parts.append("<h2>六、预设模拟真值 vs 加权 TTE 估计恢复对比表（方案可行性核验）</h2>")

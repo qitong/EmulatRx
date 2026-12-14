@@ -1,4 +1,4 @@
-"""Command-line entry point for emulatrx_tte (validate-protocol, render-protocol, export-clinical-summary, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
+"""Command-line entry point for emulatrx_tte (validate-protocol, render-protocol, export-clinical-summary, tipping-contour, synth, diagnose, estimate, run-synthetic, run-simulated, run-user-cohort, validate-ccw, synth-ccw, run-ccw-synthetic, benchmark-rct)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from .protocol import validate_protocol_command
 from .protocol_doc import attach_protocol_documents_to_bundle_dir, render_protocol_command
 from .executive_dossier import attach_executive_dossier_to_bundle_dir, export_clinical_summary_command
 from .synthetic import generate_synthetic_cohort
+from .tipping_point import attach_tipping_contour_to_bundle_dir, tipping_contour_command
 from .weighting import ALLOWED_WEIGHT_METHODS
 
 
@@ -137,6 +138,20 @@ def main(argv: list[str] | None = None) -> int:
     ecs.add_argument("--run-dir", type=Path, required=True)
     ecs.add_argument("--benchmark-json", type=Path, default=None)
     ecs.add_argument("--out", type=Path, required=True)
+
+    tc = subparsers.add_parser(
+        "tipping-contour",
+        help="Compute model-free analytical Ding & VanderWeele 2D (RR_UD, RR_UY) tipping-point contour JSON/SVG (S1-Slice 1)",
+    )
+    tc.add_argument("--rr", type=float, default=None)
+    tc.add_argument("--ci-low", type=float, default=None)
+    tc.add_argument("--ci-high", type=float, default=None)
+    tc.add_argument("--measure-type", default="RR_CIF")
+    tc.add_argument("--measure-label", default=None)
+    tc.add_argument("--horizon-days", type=float, default=None)
+    tc.add_argument("--run-dir", type=Path, default=None)
+    tc.add_argument("--out-json", type=Path, default=None)
+    tc.add_argument("--out-svg", type=Path, default=None)
 
     sy = subparsers.add_parser(
         "synth",
@@ -381,6 +396,38 @@ def main(argv: list[str] | None = None) -> int:
                 benchmark_json_path=args.benchmark_json,
             )
             exit_code = 0
+        elif args.command == "tipping-contour":
+            if synth_only and args.run_dir is not None and args.run_dir.is_dir() and not args.run_dir.is_symlink():
+                for rel_ing in ("ingest_manifest.json", "bundle/ingest_manifest.json"):
+                    ing_cand = args.run_dir / rel_ing
+                    if ing_cand.is_file() and not ing_cand.is_symlink():
+                        _assert_cli_ingest_manifest_syn(ing_cand)
+                for rel_csv in (
+                    "cohort.csv",
+                    "cohort/cohort.csv",
+                    "screen/eligible_cohort.csv",
+                    "standardized_cohort.csv",
+                    "bundle/standardized_cohort.csv",
+                    "bundle/cohort.csv",
+                    "weighted_cohort.csv",
+                    "diagnostics/weighted_cohort.csv",
+                    "bundle/weighted_cohort.csv",
+                ):
+                    csv_cand = args.run_dir / rel_csv
+                    if csv_cand.is_file() and not csv_cand.is_symlink():
+                        _assert_cli_cohort_syn_ids(csv_cand)
+            result = tipping_contour_command(
+                rr=args.rr,
+                ci_low=args.ci_low,
+                ci_high=args.ci_high,
+                measure_type=args.measure_type,
+                measure_label=args.measure_label,
+                horizon_days=args.horizon_days,
+                run_dir=args.run_dir,
+                out_json=args.out_json,
+                out_svg=args.out_svg,
+            )
+            exit_code = 0
         elif args.command == "synth":
             result = generate_synthetic_cohort(
                 args.protocol,
@@ -553,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if exit_code in (0, 3):
                 attach_protocol_documents_to_bundle_dir(args.out)
+                if exit_code == 0:
+                    attach_tipping_contour_to_bundle_dir(args.out)
                 attach_executive_dossier_to_bundle_dir(args.out)
         else:
             result, exit_code = run_synthetic_pipeline(
