@@ -760,5 +760,94 @@ class CodexRound2BlockingBenchmarkRegressionTests(unittest.TestCase):
             [("x_cont_sep", "COLLINEAR_OR_SEPARATED")],
         )
 
+
+class CodexRound3BlockingBenchmarkRegressionTests(unittest.TestCase):
+    """Deterministic regressions for Codex Round-3 audit on Draft PR #47 (HEAD 145edc73)."""
+
+    def test_r3_b1_nonfinite_csv_assessed_day_offset_neg_inf_rejected_in_estimator_and_cli(self) -> None:
+        rng = np.random.default_rng(20261218)
+        n = 160
+        x_val = rng.normal(0.0, 1.0, size=n)
+        treat_arm = np.where(rng.random(n) < 0.5, "act", "ctrl")
+        dur = rng.uniform(15.0, 240.0, size=n)
+        ev = rng.choice([0, 1], size=n, p=[0.6, 0.4])
+        t_vec = (treat_arm == "act").astype(np.float64)
+        e_vec = (ev == 1).astype(np.float64)
+
+        proto = {
+            "protocol_version": "1.0",
+            "time_zero": {"landmark_day": 0},
+            "treatment_strategies": [{"id": "ctrl"}, {"id": "act"}],
+            "outcomes": {"primary_event_code": 1, "censor_code": 0, "competing_event_codes": []},
+            "covariates": [{"name": "x", "type": "continuous", "assessed_day_offset": 0}],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            proto_path = tmp_dir / "proto_valid_offset0.json"
+            proto_path.write_text(json.dumps(proto), encoding="utf-8")
+
+            for bad_token in ("-inf", "-Inf", "-Infinity", "inf", "NaN"):
+                with self.subTest(bad_token=bad_token):
+                    off_col = np.zeros(n, dtype=object)
+                    off_col[:] = "0"
+                    off_col[0] = bad_token
+                    frame = pd.DataFrame(
+                        {
+                            "x": x_val,
+                            "x__assessed_day_offset": off_col,
+                            "treatment_arm": treat_arm,
+                            "duration_day": dur,
+                            "event_code": ev,
+                        }
+                    )
+                    # 1. Direct estimator rejects -inf/+inf/NaN sidecar offset with ValueError & ContractError
+                    with self.assertRaises(ValueError) as direct_err:
+                        estimate_measured_covariate_benchmarks(
+                            frame,
+                            covariate_specs=[{"name": "x", "type": "continuous", "assessed_day_offset": 0}],
+                            treatment_vec=t_vec,
+                            primary_event_vec=e_vec,
+                            duration_vec=dur,
+                            horizon_days=180.0,
+                        )
+                    self.assertIsInstance(direct_err.exception, ContractError)
+                    self.assertEqual(direct_err.exception.code, "POST_TIME_ZERO_COVARIATE_PROHIBITED")
+
+                    # 2. CLI tipping-contour exits non-zero and writes zero output files
+                    csv_path = tmp_dir / f"cohort_{bad_token}.csv"
+                    frame.to_csv(csv_path, index=False)
+                    out_json = tmp_dir / f"out_{bad_token}.json"
+                    out_svg = tmp_dir / f"out_{bad_token}.svg"
+                    cli_proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "emulatrx_tte",
+                            "tipping-contour",
+                            "--rr",
+                            "0.78",
+                            "--horizon-days",
+                            "180",
+                            "--cohort",
+                            str(csv_path),
+                            "--protocol",
+                            str(proto_path),
+                            "--out-json",
+                            str(out_json),
+                            "--out-svg",
+                            str(out_svg),
+                        ],
+                        cwd=str(ROOT),
+                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1"},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(cli_proc.returncode, 0)
+                    self.assertFalse(out_json.exists())
+                    self.assertFalse(out_svg.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

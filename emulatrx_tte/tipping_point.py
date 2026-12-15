@@ -455,11 +455,11 @@ def _esc(value: Any, field_name: str = "display_value") -> str:
 
 def _validate_finite_float(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
-        raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: '{name}' cannot be a boolean")
+        raise TippingContractValueError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: '{name}' cannot be a boolean")
     if isinstance(value, (np.floating, np.integer)):
         value = float(value)
     if not is_strict_number(value):
-        raise ContractError(
+        raise TippingContractValueError(
             "INVALID_TIPPING_INPUT",
             f"INVALID_TIPPING_INPUT: '{name}' must be a finite number",
         )
@@ -469,7 +469,7 @@ def _validate_finite_float(name: str, value: Any) -> float:
 def _validate_positive_float(name: str, value: Any) -> float:
     val = _validate_finite_float(name, value)
     if val <= 0.0:
-        raise ContractError(
+        raise TippingContractValueError(
             "INVALID_TIPPING_INPUT",
             f"INVALID_TIPPING_INPUT: '{name}' must be a finite positive number (> 0)",
         )
@@ -1886,6 +1886,45 @@ def _validate_pre_time_zero_assessed_day_offset(
     return off_i
 
 
+def _validate_csv_assessed_day_offset_columns(
+    cohort_df: pd.DataFrame,
+    covariate_specs: list[dict[str, Any]],
+    *,
+    max_allowed_csv_offset: float,
+) -> None:
+    """Fail closed on any nonfinite (-inf, +inf, NaN), boolean, non-numeric, or post-time-zero CSV sidecar offset column."""
+    target_names_lower = {
+        str(sp.get("name", "")).strip().lower()
+        for sp in covariate_specs
+        if isinstance(sp, dict) and str(sp.get("name", "")).strip()
+    }
+    if not target_names_lower:
+        return
+    for col in cohort_df.columns:
+        col_s = str(col).strip()
+        col_l = col_s.lower()
+        for suffix in ("__assessed_day_offset", "_assessed_day_offset", "__assessed_day"):
+            if col_l.endswith(suffix) and len(col_s) > len(suffix):
+                target_cov = col_s[: -len(suffix)]
+                if target_cov.lower() in target_names_lower:
+                    series_raw = cohort_df[col]
+                    has_bool = str(series_raw.dtype) == "bool" or any(
+                        isinstance(v, (bool, np.bool_)) for v in series_raw
+                    )
+                    off_arr = pd.to_numeric(series_raw, errors="coerce").to_numpy(dtype=np.float64)
+                    if (
+                        has_bool
+                        or len(off_arr) == 0
+                        or not np.all(np.isfinite(off_arr))
+                        or float(np.max(off_arr)) > max_allowed_csv_offset
+                    ):
+                        raise TippingContractValueError(
+                            "POST_TIME_ZERO_COVARIATE_PROHIBITED",
+                            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{target_cov}' has non-finite, non-numeric, or post-time-zero CSV assessed_day_offset (> 0).",
+                        )
+                break
+
+
 def _competing_indicator_from_codes(
     event_codes: pd.Series,
     *,
@@ -1936,20 +1975,13 @@ def estimate_measured_covariate_benchmarks(
     if horizon_days is not None:
         h_val = _validate_positive_float("horizon_days", horizon_days)
 
-    # Verify any CSV offset columns for anti-time-travel pre-time-zero compliance (<= 0)
+    # Verify any CSV offset columns for anti-time-travel pre-time-zero compliance (finite and <= 0)
     max_allowed_csv_offset = min(0.0, lm_val)
-    for col in cohort_df.columns:
-        col_s = str(col).strip()
-        for suffix in ("__assessed_day_offset", "_assessed_day_offset"):
-            if col_s.endswith(suffix) and len(col_s) > len(suffix):
-                target_cov = col_s[: -len(suffix)]
-                if any(str(sp.get("name", "")).strip() == target_cov for sp in covariate_specs if isinstance(sp, dict)):
-                    off_vals = pd.to_numeric(cohort_df[col], errors="coerce")
-                    if off_vals.isna().any() or float(off_vals.max()) > max_allowed_csv_offset:
-                        raise TippingContractValueError(
-                            "POST_TIME_ZERO_COVARIATE_PROHIBITED",
-                            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{target_cov}' has non-numeric or post-time-zero CSV assessed_day_offset (> 0).",
-                        )
+    _validate_csv_assessed_day_offset_columns(
+        cohort_df,
+        covariate_specs,
+        max_allowed_csv_offset=max_allowed_csv_offset,
+    )
 
     t_arr = np.asarray(treatment_vec, dtype=np.float64)
     e_arr = np.asarray(primary_event_vec, dtype=np.float64)
@@ -2744,8 +2776,17 @@ def _estimate_benchmarks_from_protocol_and_cohort(
             return _no_explicit_baseline_covariate_benchmarks()
         cov_specs = cov_specs_opt
     else:
-        tz = protocol_obj.get("time_zero") if isinstance(protocol_obj.get("time_zero"), dict) else {}
-        landmark_day = float(tz.get("landmark_day") or 0.0)
+        tz_raw = protocol_obj.get("time_zero")
+        if tz_raw is not None and not isinstance(tz_raw, dict):
+            raise TippingContractValueError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: protocol.time_zero must be an object.")
+        tz = tz_raw if isinstance(tz_raw, dict) else {}
+        raw_lm = tz.get("landmark_day", 0.0)
+        landmark_day = 0.0 if raw_lm is None else _validate_finite_float("protocol.time_zero.landmark_day", raw_lm)
+        if landmark_day < 0.0:
+            raise TippingContractValueError(
+                "INVALID_TIPPING_INPUT",
+                f"INVALID_TIPPING_INPUT: protocol.time_zero.landmark_day must be >= 0 (got {landmark_day:g}).",
+            )
         base_proto_specs = _validate_protocol_explicit_covariate_specs(
             protocol_obj.get("covariates"),
             landmark_day=landmark_day,
@@ -2778,15 +2819,22 @@ def _estimate_benchmarks_from_protocol_and_cohort(
     if len(df) == 0:
         return None
 
+    _validate_csv_assessed_day_offset_columns(
+        df,
+        cov_specs,
+        max_allowed_csv_offset=0.0 if is_ccw else min(0.0, landmark_day),
+    )
+
     if is_ccw:
         gp = protocol_obj.get("grace_period_spec") if isinstance(protocol_obj.get("grace_period_spec"), dict) else {}
-        grace_days = float(gp.get("grace_period_days") or 0.0)
+        raw_grace = gp.get("grace_period_days")
+        grace_days = 0.0 if raw_grace is None else _validate_positive_float("protocol.grace_period_spec.grace_period_days", raw_grace)
         if "initiation_day" not in df.columns or "duration_day" not in df.columns or "event_code" not in df.columns:
             return None
         init_series = pd.to_numeric(df["initiation_day"], errors="coerce")
         dur_series = pd.to_numeric(df["duration_day"], errors="coerce")
         ev_series = pd.to_numeric(df["event_code"], errors="coerce")
-        t_vec = (init_series.notna() & (init_series <= grace_days)).to_numpy(dtype=np.float64)
+        t_vec = (init_series.notna() & np.isfinite(init_series) & (init_series >= 0.0) & (init_series <= grace_days)).to_numpy(dtype=np.float64)
         e_vec = (ev_series == 1).to_numpy(dtype=np.float64)
         c_vec = _competing_indicator_from_codes(
             ev_series,
@@ -2808,9 +2856,6 @@ def _estimate_benchmarks_from_protocol_and_cohort(
         )
 
     # Static / Landmark / Simulated / User-cohort TTE v1
-    tz = protocol_obj.get("time_zero") if isinstance(protocol_obj.get("time_zero"), dict) else {}
-    landmark_day = float(tz.get("landmark_day") or 0.0)
-
     strategies = [s for s in (protocol_obj.get("treatment_strategies") or []) if isinstance(s, dict) and "id" in s]
     arm_ids = [str(s["id"]) for s in strategies]
     act_id: str | None = None
