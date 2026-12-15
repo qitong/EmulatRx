@@ -1,25 +1,44 @@
-"""Model-free analytical Ding & VanderWeele (2016, 2017) 2D tipping-point contour matrix (EmulatRx-S1 Slice 1).
+"""Analytical Ding & VanderWeele (2016, 2017) 2D tipping-point contour matrix with conditional partial-association covariate benchmarks (EmulatRx-S1 Slice 1 + Slice 2).
 
-Scope & methodological invariants (S1-Slice 1 ONLY):
-- Computes exact closed-form 2D unmeasured-confounding bounding-factor contours ``(RR_UD, RR_UY)``
-  on the symmetric risk-ratio scale ``RR* >= 1`` (where ``RR* = RR_obs`` if ``RR_obs >= 1`` else ``1 / RR_obs``):
-    ``BF(RR_UD, RR_UY) = (RR_UD * RR_UY) / (RR_UD + RR_UY - 1)``
-    ``RR_UY(RR_UD; RR*) = RR* * (RR_UD - 1) / (RR_UD - RR*),   RR_UD > RR*``
-- Verifies exact diagonal equivalence ``RR_UD = RR_UY = E = RR* + sqrt(RR* * (RR* - 1))`` against
-  ``emulatrx_tte.evalue.compute_evalue`` (relative error ``< 1e-12``, strict contract ``< 1e-6``)
-  without modifying ``emulatrx_tte/evalue.py``.
-- Degenerate 95% CI & null handling:
+Scope & methodological invariants (Issue #32: S1-Slice 1 + S1-Slice 2):
+- Pure analytical foundation (S1-Slice 1 zero-drift invariant):
+  - Computes exact closed-form 2D unmeasured-confounding bounding-factor contours ``(RR_UD, RR_UY)``
+    on the symmetric risk-ratio scale ``RR* >= 1`` (where ``RR* = RR_obs`` if ``RR_obs >= 1`` else ``1 / RR_obs``):
+      ``BF(RR_UD, RR_UY) = (RR_UD * RR_UY) / (RR_UD + RR_UY - 1)``
+      ``RR_UY(RR_UD; RR*) = RR* * (RR_UD - 1) / (RR_UD - RR*),   RR_UD > RR*``
+  - Verifies exact diagonal equivalence ``RR_UD = RR_UY = E = RR* + sqrt(RR* * (RR* - 1))`` against
+    ``emulatrx_tte.evalue.compute_evalue`` (relative error ``< 1e-12``, strict contract ``< 1e-6``)
+    without modifying ``emulatrx_tte/evalue.py``.
+  - Analytical curve points, diagonal anchors, asymptotes, and ``axis_domain`` remain 100% identical
+    point-by-point regardless of whether measured-covariate benchmarks are provided or omitted.
+- Measured baseline covariate empirical benchmarks (S1-Slice 2):
+  - Strictly restricted to pre-``time_zero`` / pre-landmark baseline covariates (never post-``time_zero``
+    follow-up variables, weights, or subject identifier columns).
+  - Binary covariates (``{0, 1}``): ``1 vs 0`` contrast (``contrast_type = "binary_1_vs_0"``).
+  - Continuous covariates: standardized interquartile range ``P75 vs P25`` contrast
+    (``contrast_type = "continuous_iqr_p75_vs_p25"``, recording aggregate ``p25``, ``p75``, ``iqr_span``
+    only — zero row-level patient arrays or subject IDs).
+  - Conditional partial association models (not bare univariate leave-one-out):
+    - Conditional exposure model ``P(T = 1 | X_j, X_{-j})`` (multivariable logistic regression with
+      standardized g-computation risk-ratio projection ``RR_CD,j``, folded to ``[1, inf)`` with
+      ``raw_direction_cd`` preserved).
+    - Conditional outcome model ``R_1(t* | T, X_j, X_{-j})`` (multivariable Breslow cause-specific Cox
+      cumulative-incidence risk-ratio projection at horizon ``t*`` for survival cohorts, or multivariable
+      logistic g-computation risk ratio for binary outcomes, folded to ``[1, inf)`` with
+      ``raw_direction_cy`` preserved).
+  - Fail-closed degeneracy handling: zero-variance, constant, ``IQR == 0``, collinear/rank-deficient,
+    complete/quasi-complete separation, or non-finite columns never crash or emit bogus coordinates;
+    they are recorded in ``skipped_covariates`` with explicit reason codes
+    (``ZERO_VARIANCE_OR_ZERO_IQR``, ``COLLINEAR_OR_SEPARATED``, ``NON_FINITE_ESTIMATE``), gracefully
+    falling back to ``measured_covariate_benchmarks_included = False`` when all covariates degenerate.
+  - Mandatory Cinelli & Hazlett (2020) collinearity anti-misinterpretation warning across JSON, SVG,
+    HTML cards, and Section 2.4 of the one-page clinician executive dossier.
+- Degenerate 95% CI, gate-blocked & privacy guardrails:
   - When ``ci_low <= 1.0 <= ci_high``, sets ``ci_crosses_null = True``, ``evalue_ci_limit = 1.0``,
     ``rr_star_ci = 1.0``, ``ci_curve_points = []``, omits any misleading CI hyperbola from SVG, and
-    prominently annotates that the 95% CI already crosses the null ``1.0`` (``CI E-value = 1.0``).
-  - When ``rr == 1.0``, sets ``point_at_null = True``, ``evalue_point = 1.0``, ``point_curve_points = []``,
-    and omits the point-estimate hyperbola.
-- Fail-closed boundaries:
-  - Rejects non-ratio scales (e.g., ``RD``), missing/non-positive/non-finite/boolean numbers, malformed CIs,
-    and any payload carrying row-level patient records or subject identifiers (``ROW_LEVEL_DATA_PROHIBITED``).
-  - Upstream diagnostic gate failure (``exit 3`` / ``gate_status == "blocked"``) renders ZERO tipping-point SVGs.
-  - Strictly excludes S1-Slice 2 measured-covariate leave-one-out empirical benchmark coordinates
-    (``measured_covariate_benchmarks_included = False``).
+    retains point-estimate curve and valid measured benchmarks.
+  - Upstream diagnostic gate failure (``exit 3`` / ``gate_status == "blocked"``) emits ZERO contours
+    and ZERO covariate benchmarks.
 """
 
 from __future__ import annotations
@@ -27,13 +46,15 @@ from __future__ import annotations
 import html
 import json
 import math
-from pathlib import Path
 import os
+from pathlib import Path
 import re
 from typing import Any
 import uuid
 
 import numpy as np
+import pandas as pd
+from scipy.special import expit
 
 from ._common import (
     ContractError,
@@ -61,12 +82,25 @@ TIPPING_CONTOUR_ARTIFACTS = frozenset(
     }
 )
 TIPPING_CONTOUR_SCHEMA_VERSION = "tte-tipping-contour-v1"
-TIPPING_CONTOUR_SLICE = "S1-Slice-1"
+TIPPING_CONTOUR_SLICE = "S1-Slice-2"
+BENCHMARK_METHOD_CONDITIONAL_IQR = "conditional_partial_association_iqr"
+
+COLLINEARITY_WARNING_ZH = (
+    "已测协变量标尺采用条件偏关联估算（连续变量按 P75 vs P25 四分位距对比），仅作相对量级直觉参考；"
+    "高度共线性协变量的条件关联可能被其他变量分摊低估（Cinelli & Hazlett 批评），"
+    "绝不构成未测混杂强度上界或因果无混杂证明。"
+)
 
 TIPPING_CONTOUR_DISCLAIMER_ZH = (
     "高 E-value 绝不证明不存在未测混杂，仅表示将当前观测比率关联推向无效线（RR = 1.0）所需的最小未测混杂关联强度数学下界，"
-    "不构成真实临床因果疗效证据；当前仅输出无模型假设的纯解析 Ding & VanderWeele 二维临界翻转等高线（S1-Slice 1），"
-    "不含已测协变量经验标尺。"
+    "不构成真实临床因果疗效证据；当前未叠加有效已测基线协变量条件偏关联标尺，"
+    "仅展示无模型假设的纯解析 Ding & VanderWeele 二维临界翻转等高线。"
+)
+
+TIPPING_CONTOUR_BENCHMARK_DISCLAIMER_ZH = (
+    "高 E-value 绝不证明不存在未测混杂，仅表示将当前观测比率关联推向无效线（RR = 1.0）所需的最小未测混杂关联强度数学下界，"
+    "不构成真实临床因果疗效证据；"
+    + COLLINEARITY_WARNING_ZH
 )
 
 CI_CROSSES_NULL_NOTE_ZH = (
@@ -82,6 +116,23 @@ _ALLOWED_RATIO_MEASURES = {
     "RR": "RR",
     "RISK_RATIO": "RR",
 }
+
+_ALLOWED_SKIP_REASON_CODES = frozenset(
+    {
+        "ZERO_VARIANCE_OR_ZERO_IQR",
+        "COLLINEAR_OR_SEPARATED",
+        "NON_FINITE_ESTIMATE",
+    }
+)
+
+_ALLOWED_CONTRAST_TYPES = frozenset(
+    {
+        "binary_1_vs_0",
+        "continuous_iqr_p75_vs_p25",
+    }
+)
+
+_ALLOWED_RAW_DIRECTIONS = frozenset({"positive", "negative", "neutral"})
 
 _PROHIBITED_ROW_AND_ID_KEYS = frozenset(
     {
@@ -111,11 +162,39 @@ _PROHIBITED_ROW_AND_ID_KEYS = frozenset(
     }
 )
 
+_PROHIBITED_BENCHMARK_COVARIATE_NAMES = (
+    _PROHIBITED_ROW_AND_ID_KEYS
+    | frozenset(
+        {
+            "id",
+            "simulation_or_data_label",
+            "simulation_label",
+            "treatment_arm",
+            "treatment_idx",
+            "treatment",
+            "initiation_day",
+            "duration_day",
+            "duration_since_landmark_day",
+            "event_code",
+            "outcome_event",
+            "raw_weight",
+            "normalized_weight",
+            "weight",
+            "weights",
+            "analysis_weight",
+            "propensity_score",
+            "ps",
+        }
+    )
+)
+
+_SUBJECT_ID_TOKEN_RE = re.compile(r"\b(?:SYN|SIM)-[A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*\b")
 _SAFE_SVG_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _MAX_SCAN_DEPTH = 36
 _MAX_SCAN_NODES = 25_000
 _MAX_SCAN_BYTES = 4 * 1024 * 1024
 _MAX_LABEL_CHARS = 300
+_MAX_BENCHMARK_COVARIATES = 128
 
 
 def is_tipping_contour_enabled(env: dict[str, str] | None = None) -> bool:
@@ -133,6 +212,14 @@ def assert_tipping_contour_enabled(env: dict[str, str] | None = None) -> None:
         raise ContractError(
             "TIPPING_CONTOUR_FEATURE_DISABLED",
             f"TIPPING_CONTOUR_FEATURE_DISABLED: 2D tipping-point contour sensitivity output is disabled via {TIPPING_CONTOUR_ENV_FLAG}=0.",
+        )
+
+
+def _assert_no_subject_id_token(text: str, *, field_name: str) -> None:
+    if _SUBJECT_ID_TOKEN_RE.search(text):
+        raise ContractError(
+            "ROW_LEVEL_DATA_PROHIBITED",
+            f"ROW_LEVEL_DATA_PROHIBITED: subject identifier token detected in '{field_name}'.",
         )
 
 
@@ -165,6 +252,8 @@ def assert_no_tipping_row_level_data(obj: Any, *, context: str = "tipping_point"
                     "TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED",
                     f"TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED: '{context}' exceeds maximum scan size ({_MAX_SCAN_BYTES} bytes).",
                 )
+            if isinstance(cur, str):
+                _assert_no_subject_id_token(cur, field_name=cur_ctx)
             continue
 
         if isinstance(cur, dict):
@@ -190,6 +279,7 @@ def assert_no_tipping_row_level_data(obj: Any, *, context: str = "tipping_point"
                         "ROW_LEVEL_DATA_PROHIBITED",
                         f"ROW_LEVEL_DATA_PROHIBITED: row-level patient or subject identifier field '{key_s}' in '{cur_ctx}' is strictly prohibited.",
                     )
+                _assert_no_subject_id_token(key_s, field_name=f"{cur_ctx}.{key_s}")
             for key, val in reversed(items):
                 key_s = str(key).strip()
                 stack.append((val, f"{cur_ctx}.{key_s}", depth + 1, next_ancestors))
@@ -240,6 +330,7 @@ def _validate_scalar_str(name: str, value: Any, *, max_chars: int = _MAX_LABEL_C
             "INVALID_TIPPING_INPUT",
             f"INVALID_TIPPING_INPUT: '{name}' exceeds maximum length of {max_chars} characters.",
         )
+    _assert_no_subject_id_token(cleaned, field_name=name)
     return cleaned
 
 
@@ -254,17 +345,27 @@ def _esc(value: Any, field_name: str = "display_value") -> str:
     return html.escape(str(value), quote=True)
 
 
-def _validate_positive_float(name: str, value: Any) -> float:
+def _validate_finite_float(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: '{name}' cannot be a boolean")
     if isinstance(value, (np.floating, np.integer)):
         value = float(value)
-    if not is_strict_number(value) or float(value) <= 0.0:
+    if not is_strict_number(value):
+        raise ContractError(
+            "INVALID_TIPPING_INPUT",
+            f"INVALID_TIPPING_INPUT: '{name}' must be a finite number",
+        )
+    return float(value)
+
+
+def _validate_positive_float(name: str, value: Any) -> float:
+    val = _validate_finite_float(name, value)
+    if val <= 0.0:
         raise ContractError(
             "INVALID_TIPPING_INPUT",
             f"INVALID_TIPPING_INPUT: '{name}' must be a finite positive number (> 0)",
         )
-    return float(value)
+    return val
 
 
 def ding_vanderweele_bounding_factor(rr_ud: float, rr_uy: float) -> float:
@@ -335,7 +436,6 @@ def _sample_hyperbola_points(
     """Sample symmetric exact points along ``BF(RR_UD, RR_UY) = RR*`` inside ``[1.0, axis_max]^2``."""
     if rr_star <= 1.0:
         return []
-    # Exact RR_UD where RR_UY(RR_UD; rr_star) == axis_max
     rr_ud_min = (rr_star * (axis_max - 1.0)) / (axis_max - rr_star)
     delta_min = rr_ud_min - rr_star
     delta_diag = e_diag - rr_star
@@ -390,6 +490,265 @@ def _check_context_gate(extra_context: dict[str, Any] | None) -> None:
         )
 
 
+def _is_offset_column_name(col_name: str) -> bool:
+    col_l = col_name.strip().lower()
+    return col_l.endswith("__assessed_day_offset") or col_l.endswith("_assessed_day_offset") or col_l.endswith("__assessed_day")
+
+
+def _assert_allowed_benchmark_covariate_name(name: str, *, context: str) -> str:
+    cleaned = _validate_scalar_str(f"{context}.covariate", name, max_chars=128)
+    if not cleaned:
+        raise ContractError("INVALID_BENCHMARK_COVARIATE", f"INVALID_BENCHMARK_COVARIATE: empty covariate name in '{context}'.")
+    low = cleaned.lower()
+    if low in _PROHIBITED_ROW_AND_ID_KEYS:
+        raise ContractError(
+            "ROW_LEVEL_DATA_PROHIBITED",
+            f"ROW_LEVEL_DATA_PROHIBITED: subject identifier field '{cleaned}' cannot be used as a benchmark covariate.",
+        )
+    if (
+        low in _PROHIBITED_BENCHMARK_COVARIATE_NAMES
+        or _is_offset_column_name(low)
+        or low.startswith("ps__")
+        or low.startswith("raw_weight__")
+        or low.startswith("weight__")
+    ):
+        raise ContractError(
+            "POST_TIME_ZERO_COVARIATE_PROHIBITED",
+            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: follow-up, treatment, weight, or identifier column '{cleaned}' cannot be used as a baseline covariate benchmark.",
+        )
+    return cleaned
+
+
+def _format_contrast_span_label_zh(
+    contrast_type: str,
+    *,
+    p25: float | None,
+    p75: float | None,
+    iqr_span: float | None,
+) -> str:
+    if contrast_type == "binary_1_vs_0":
+        return "1 vs 0（二元）"
+    assert p25 is not None and p75 is not None and iqr_span is not None
+    return f"P75 vs P25（IQR = {iqr_span:.4f}；[{p25:.4f}, {p75:.4f}]）"
+
+
+def _normalize_benchmark_records(
+    raw_benchmarks: list[dict[str, Any]] | None,
+    raw_skipped: list[dict[str, Any]] | None,
+    *,
+    axis_max: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate and canonicalize aggregate measured-covariate benchmark and skipped-covariate lists."""
+    norm_benchmarks: list[dict[str, Any]] = []
+    if raw_benchmarks is not None:
+        if not isinstance(raw_benchmarks, list):
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                "INVALID_TIPPING_INPUT: measured_covariate_benchmarks must be a list of aggregate dicts when provided.",
+            )
+        if len(raw_benchmarks) > _MAX_BENCHMARK_COVARIATES:
+            raise ContractError(
+                "TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED",
+                f"TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED: measured_covariate_benchmarks exceeds limit ({_MAX_BENCHMARK_COVARIATES}).",
+            )
+        seen_names: set[str] = set()
+        for idx, item in enumerate(raw_benchmarks):
+            ctx = f"measured_covariate_benchmarks[{idx}]"
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {ctx} must be a dict.")
+            assert_no_tipping_row_level_data(item, context=ctx)
+            cov_name = _assert_allowed_benchmark_covariate_name(item.get("covariate"), context=ctx)
+            if cov_name in seen_names:
+                raise ContractError(
+                    "INVALID_TIPPING_INPUT",
+                    f"INVALID_TIPPING_INPUT: duplicate covariate '{cov_name}' in measured_covariate_benchmarks.",
+                )
+            seen_names.add(cov_name)
+
+            raw_lbl = item.get("label")
+            lbl = _validate_scalar_str(f"{ctx}.label", raw_lbl) if raw_lbl is not None else cov_name
+            if not lbl:
+                lbl = cov_name
+
+            c_type = _validate_scalar_str(f"{ctx}.contrast_type", item.get("contrast_type"))
+            if c_type not in _ALLOWED_CONTRAST_TYPES:
+                raise ContractError(
+                    "INVALID_TIPPING_INPUT",
+                    f"INVALID_TIPPING_INPUT: {ctx}.contrast_type must be one of {sorted(_ALLOWED_CONTRAST_TYPES)}, got {c_type!r}.",
+                )
+
+            if c_type == "binary_1_vs_0":
+                cov_kind = "binary"
+                p25_val: float | None = None
+                p75_val: float | None = None
+                iqr_val: float | None = None
+            else:
+                cov_kind = "continuous"
+                if item.get("p25") is None or item.get("p75") is None:
+                    raise ContractError(
+                        "INVALID_TIPPING_INPUT",
+                        f"INVALID_TIPPING_INPUT: continuous benchmark '{cov_name}' requires finite p25 and p75.",
+                    )
+                p25_val = _validate_finite_float(f"{ctx}.p25", item.get("p25"))
+                p75_val = _validate_finite_float(f"{ctx}.p75", item.get("p75"))
+                derived_iqr = p75_val - p25_val
+                if derived_iqr <= 0.0:
+                    raise ContractError(
+                        "INVALID_TIPPING_INPUT",
+                        f"INVALID_TIPPING_INPUT: continuous benchmark '{cov_name}' requires p75 > p25 (got [{p25_val}, {p75_val}]).",
+                    )
+                if item.get("iqr_span") is not None:
+                    iqr_val = _validate_positive_float(f"{ctx}.iqr_span", item.get("iqr_span"))
+                    if abs(iqr_val - derived_iqr) > max(1e-4, 1e-4 * abs(derived_iqr)):
+                        raise ContractError(
+                            "INVALID_TIPPING_INPUT",
+                            f"INVALID_TIPPING_INPUT: '{cov_name}' iqr_span ({iqr_val}) does not match p75 - p25 ({derived_iqr}).",
+                        )
+                else:
+                    iqr_val = float(derived_iqr)
+
+            rr_cd = _validate_positive_float(f"{ctx}.rr_cd", item.get("rr_cd"))
+            rr_cy = _validate_positive_float(f"{ctx}.rr_cy", item.get("rr_cy"))
+            if rr_cd < 1.0 or rr_cy < 1.0:
+                raise ContractError(
+                    "INVALID_TIPPING_INPUT",
+                    f"INVALID_TIPPING_INPUT: '{cov_name}' rr_cd ({rr_cd}) and rr_cy ({rr_cy}) must be folded to >= 1.0.",
+                )
+
+            raw_rr_cd = (
+                _validate_positive_float(f"{ctx}.raw_rr_cd", item.get("raw_rr_cd"))
+                if item.get("raw_rr_cd") is not None
+                else rr_cd
+            )
+            raw_rr_cy = (
+                _validate_positive_float(f"{ctx}.raw_rr_cy", item.get("raw_rr_cy"))
+                if item.get("raw_rr_cy") is not None
+                else rr_cy
+            )
+
+            dir_cd = (
+                _validate_scalar_str(f"{ctx}.raw_direction_cd", item.get("raw_direction_cd"))
+                if item.get("raw_direction_cd") is not None
+                else ("neutral" if abs(raw_rr_cd - 1.0) <= 1e-12 else ("positive" if raw_rr_cd > 1.0 else "negative"))
+            )
+            dir_cy = (
+                _validate_scalar_str(f"{ctx}.raw_direction_cy", item.get("raw_direction_cy"))
+                if item.get("raw_direction_cy") is not None
+                else ("neutral" if abs(raw_rr_cy - 1.0) <= 1e-12 else ("positive" if raw_rr_cy > 1.0 else "negative"))
+            )
+            if dir_cd not in _ALLOWED_RAW_DIRECTIONS or dir_cy not in _ALLOWED_RAW_DIRECTIONS:
+                raise ContractError(
+                    "INVALID_TIPPING_INPUT",
+                    f"INVALID_TIPPING_INPUT: raw_direction must be one of {sorted(_ALLOWED_RAW_DIRECTIONS)}.",
+                )
+
+            bf_j = ding_vanderweele_bounding_factor(rr_cd, rr_cy)
+            span_lbl = _format_contrast_span_label_zh(c_type, p25=p25_val, p75=p75_val, iqr_span=iqr_val)
+            norm_benchmarks.append(
+                {
+                    "covariate": cov_name,
+                    "label": lbl,
+                    "covariate_type": cov_kind,
+                    "contrast_type": c_type,
+                    "contrast_span_label_zh": span_lbl,
+                    "p25": p25_val,
+                    "p75": p75_val,
+                    "iqr_span": iqr_val,
+                    "rr_cd": float(rr_cd),
+                    "rr_cy": float(rr_cy),
+                    "raw_rr_cd": float(raw_rr_cd),
+                    "raw_rr_cy": float(raw_rr_cy),
+                    "raw_direction_cd": dir_cd,
+                    "raw_direction_cy": dir_cy,
+                    "bounding_factor": float(bf_j),
+                    "clipped_to_axis_domain": bool(rr_cd > axis_max or rr_cy > axis_max),
+                }
+            )
+
+    norm_skipped: list[dict[str, Any]] = []
+    if raw_skipped is not None:
+        if not isinstance(raw_skipped, list):
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                "INVALID_TIPPING_INPUT: skipped_covariates must be a list of dicts when provided.",
+            )
+        if len(raw_skipped) > _MAX_BENCHMARK_COVARIATES:
+            raise ContractError(
+                "TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED",
+                f"TIPPING_PAYLOAD_COMPLEXITY_EXCEEDED: skipped_covariates exceeds limit ({_MAX_BENCHMARK_COVARIATES}).",
+            )
+        for idx, item in enumerate(raw_skipped):
+            ctx = f"skipped_covariates[{idx}]"
+            if not isinstance(item, dict):
+                raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {ctx} must be a dict.")
+            assert_no_tipping_row_level_data(item, context=ctx)
+            cov_name = _assert_allowed_benchmark_covariate_name(item.get("covariate"), context=ctx)
+            rcode = _validate_scalar_str(f"{ctx}.reason_code", item.get("reason_code"))
+            if rcode not in _ALLOWED_SKIP_REASON_CODES:
+                raise ContractError(
+                    "INVALID_TIPPING_INPUT",
+                    f"INVALID_TIPPING_INPUT: {ctx}.reason_code must be one of {sorted(_ALLOWED_SKIP_REASON_CODES)}, got {rcode!r}.",
+                )
+            detail = _validate_scalar_str(
+                f"{ctx}.detail",
+                item.get("detail") if item.get("detail") is not None else rcode,
+            )
+            norm_skipped.append(
+                {
+                    "covariate": cov_name,
+                    "reason_code": rcode,
+                    "detail": detail,
+                }
+            )
+
+    return norm_benchmarks, norm_skipped
+
+
+def _attach_benchmarks_to_contour(
+    contour: dict[str, Any],
+    raw_benchmarks: list[dict[str, Any]] | None,
+    raw_skipped: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Attach validated benchmark metadata without altering analytical curves, anchors, or axis_domain."""
+    domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
+    axis_max = float(domain.get("rr_ud_max") or 3.5)
+    norm_benchmarks, norm_skipped = _normalize_benchmark_records(
+        raw_benchmarks,
+        raw_skipped,
+        axis_max=axis_max,
+    )
+    included = len(norm_benchmarks) > 0
+    contour["measured_covariate_benchmarks_included"] = included
+    contour["benchmark_method"] = BENCHMARK_METHOD_CONDITIONAL_IQR
+    contour["measured_covariate_benchmarks"] = norm_benchmarks
+    contour["skipped_covariates"] = norm_skipped
+    contour["collinearity_warning"] = COLLINEARITY_WARNING_ZH
+    contour["disclaimer"] = TIPPING_CONTOUR_BENCHMARK_DISCLAIMER_ZH if included else TIPPING_CONTOUR_DISCLAIMER_ZH
+    return contour
+
+
+def load_benchmarks_from_json_payload(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse an aggregate covariate benchmark JSON payload (list or object) fail-closed against row-level data."""
+    assert_no_tipping_row_level_data(payload, context="benchmarks_json")
+    if isinstance(payload, list):
+        raw_bench = payload
+        raw_skip: list[dict[str, Any]] = []
+    elif isinstance(payload, dict):
+        if "measured_covariate_benchmarks" not in payload and "skipped_covariates" not in payload:
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                "INVALID_TIPPING_INPUT: benchmarks JSON object must contain 'measured_covariate_benchmarks' and/or 'skipped_covariates'.",
+            )
+        raw_bench = payload.get("measured_covariate_benchmarks") if payload.get("measured_covariate_benchmarks") is not None else []
+        raw_skip = payload.get("skipped_covariates") if payload.get("skipped_covariates") is not None else []
+    else:
+        raise ContractError(
+            "INVALID_TIPPING_INPUT",
+            "INVALID_TIPPING_INPUT: benchmarks JSON must be a JSON object or array of aggregate benchmark entries.",
+        )
+    return _normalize_benchmark_records(raw_bench, raw_skip, axis_max=3.5)
+
+
 def compute_tipping_point_contour(
     rr: Any,
     *,
@@ -400,8 +759,10 @@ def compute_tipping_point_contour(
     horizon_days: Any = None,
     contrast_label: str | None = None,
     extra_context: dict[str, Any] | None = None,
+    measured_covariate_benchmarks: list[dict[str, Any]] | None = None,
+    skipped_covariates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute pure analytical Ding & VanderWeele (2016) 2D tipping-point contour data (S1-Slice 1)."""
+    """Compute analytical Ding & VanderWeele (2016) 2D tipping-point contour data with optional conditional covariate benchmarks."""
     assert_tipping_contour_enabled()
     assert_no_tipping_row_level_data(
         {
@@ -413,6 +774,8 @@ def compute_tipping_point_contour(
             "horizon_days": horizon_days,
             "contrast_label": contrast_label,
             "extra_context": extra_context,
+            "measured_covariate_benchmarks": measured_covariate_benchmarks,
+            "skipped_covariates": skipped_covariates,
         },
         context="compute_tipping_point_contour",
     )
@@ -548,6 +911,7 @@ def compute_tipping_point_contour(
             f"EVALUE_DIAGONAL_MISMATCH: diagonal analytical solution diverged from emulatrx_tte.evalue (rel_err={max_rel_err:.3e}).",
         )
 
+    # Zero-drift invariant: axis_max and sampled hyperbola points depend ONLY on (evalue_point, rr_star_point, rr_star_ci).
     axis_max = _choose_nice_axis_max(evalue_point, rr_star_point)
     point_curve_points = (
         []
@@ -583,7 +947,7 @@ def compute_tipping_point_contour(
         )
     )
 
-    return {
+    contour: dict[str, Any] = {
         "schema_version": TIPPING_CONTOUR_SCHEMA_VERSION,
         "slice": TIPPING_CONTOUR_SLICE,
         "method": "ding_vanderweele_2016_analytical_bounding_factor",
@@ -608,6 +972,10 @@ def compute_tipping_point_contour(
         "diagonal_equivalence_max_rel_error": max_rel_err,
         "bounding_factor_identity_max_abs_error": float(bf_max_abs_err),
         "measured_covariate_benchmarks_included": False,
+        "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+        "measured_covariate_benchmarks": [],
+        "skipped_covariates": [],
+        "collinearity_warning": COLLINEARITY_WARNING_ZH,
         "point_status_note_zh": point_status_note_zh,
         "ci_status_note_zh": ci_status_note_zh,
         "disclaimer": TIPPING_CONTOUR_DISCLAIMER_ZH,
@@ -644,17 +1012,60 @@ def compute_tipping_point_contour(
         "point_curve_points": point_curve_points,
         "ci_curve_points": ci_curve_points,
     }
+    return _attach_benchmarks_to_contour(contour, measured_covariate_benchmarks, skipped_covariates)
+
+
+def _compact_benchmark_entry_for_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact, losslessly re-hydratable aggregate benchmark dict for ``estimates['tipping_point_sensitivity']``."""
+    entry: dict[str, Any] = {
+        "covariate": item["covariate"],
+        "contrast_type": item["contrast_type"],
+        "rr_cd": round(float(item["rr_cd"]), 8),
+        "rr_cy": round(float(item["rr_cy"]), 8),
+        "raw_rr_cd": round(float(item["raw_rr_cd"]), 8),
+        "raw_rr_cy": round(float(item["raw_rr_cy"]), 8),
+        "raw_direction_cd": item["raw_direction_cd"],
+        "raw_direction_cy": item["raw_direction_cy"],
+        "bounding_factor": round(float(item["bounding_factor"]), 8),
+    }
+    if item.get("label") and item["label"] != item["covariate"]:
+        entry["label"] = item["label"]
+    if item["contrast_type"] == "continuous_iqr_p75_vs_p25":
+        entry["p25"] = round(float(item["p25"]), 8)
+        entry["p75"] = round(float(item["p75"]), 8)
+        entry["iqr_span"] = round(float(item["iqr_span"]), 8)
+    return entry
+
+
+def _compact_skipped_entry_for_summary(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "covariate": item["covariate"],
+        "reason_code": item["reason_code"],
+    }
 
 
 def build_tipping_sensitivity_summary(contour: dict[str, Any]) -> dict[str, Any]:
     """Extract compact, backward-compatible ``tipping_point_sensitivity`` metadata (zero inline SVG bloat)."""
     assert_no_tipping_row_level_data(contour, context="build_tipping_sensitivity_summary")
+    bench_included = bool(contour.get("measured_covariate_benchmarks_included"))
+    raw_bench = contour.get("measured_covariate_benchmarks") if isinstance(contour.get("measured_covariate_benchmarks"), list) else []
+    raw_skip = contour.get("skipped_covariates") if isinstance(contour.get("skipped_covariates"), list) else []
+    bench_list = [_compact_benchmark_entry_for_summary(b) for b in raw_bench if isinstance(b, dict)]
+    skip_list = [_compact_skipped_entry_for_summary(s) for s in raw_skip if isinstance(s, dict)]
+
+    compact_disclaimer = (
+        "高 E-value 绝不证明不存在未测混杂，仅表示推向无效线（RR = 1.0）所需最小关联下界，不构成因果疗效证据；"
+        "条件偏关联协变量标尺受共线性分摊影响（Cinelli & Hazlett 批评），详见 collinearity_warning。"
+        if bench_included
+        else TIPPING_CONTOUR_DISCLAIMER_ZH
+    )
     summary: dict[str, Any] = {
         "schema_version": str(contour.get("schema_version") or TIPPING_CONTOUR_SCHEMA_VERSION),
-        "slice": TIPPING_CONTOUR_SLICE,
+        "slice": str(contour.get("slice") or TIPPING_CONTOUR_SLICE),
         "method": str(contour.get("method") or "ding_vanderweele_2016_analytical_bounding_factor"),
         "measure": contour.get("measure"),
         "measure_label": contour.get("measure_label"),
+        "contrast_label": contour.get("contrast_label"),
         "horizon_days": contour.get("horizon_days"),
         "effect_direction": contour.get("effect_direction"),
         "point_at_null": bool(contour.get("point_at_null")),
@@ -672,9 +1083,13 @@ def build_tipping_sensitivity_summary(contour: dict[str, Any]) -> dict[str, Any]
         "evalue_ci_limit": contour.get("evalue_ci_limit"),
         "diagonal_equivalence_max_rel_error": contour.get("diagonal_equivalence_max_rel_error"),
         "bounding_factor_identity_max_abs_error": contour.get("bounding_factor_identity_max_abs_error"),
-        "measured_covariate_benchmarks_included": False,
+        "measured_covariate_benchmarks_included": bench_included,
+        "benchmark_method": str(contour.get("benchmark_method") or BENCHMARK_METHOD_CONDITIONAL_IQR),
+        "measured_covariate_benchmarks": bench_list,
+        "skipped_covariates": skip_list,
+        "collinearity_warning": str(contour.get("collinearity_warning") or COLLINEARITY_WARNING_ZH),
         "ci_status_note_zh": contour.get("ci_status_note_zh"),
-        "disclaimer": str(contour.get("disclaimer") or TIPPING_CONTOUR_DISCLAIMER_ZH),
+        "disclaimer": compact_disclaimer,
         "artifacts": {
             "contour_json": TIPPING_CONTOUR_JSON_FILENAME,
             "contour_svg": TIPPING_CONTOUR_SVG_FILENAME,
@@ -683,8 +1098,966 @@ def build_tipping_sensitivity_summary(contour: dict[str, Any]) -> dict[str, Any]
         "contour_svg_artifact": TIPPING_CONTOUR_SVG_FILENAME,
     }
     if isinstance(contour.get("horizon_summaries"), list):
-        summary["horizon_summaries"] = contour["horizon_summaries"]
+        compact_horizons: list[dict[str, Any]] = []
+        for h_row in contour["horizon_summaries"]:
+            if not isinstance(h_row, dict):
+                continue
+            compact_horizons.append(
+                {
+                    k: v
+                    for k, v in h_row.items()
+                    if k != "ci_status_note_zh"
+                }
+            )
+        summary["horizon_summaries"] = compact_horizons
     return summary
+
+
+# ---------------------------------------------------------------------------
+# S1-Slice 2: Deterministic Conditional Partial-Association Covariate Engine
+# ---------------------------------------------------------------------------
+
+
+def _fit_logistic_newton(
+    Z: np.ndarray,
+    y: np.ndarray,
+    *,
+    max_iter: int = 60,
+    tol: float = 1e-9,
+) -> tuple[bool, np.ndarray, np.ndarray]:
+    """Deterministic unpenalized MLE logistic regression via Newton-Raphson with backtracking line search.
+
+    ``Z`` includes the leading intercept column ``1``. Returns ``(converged, coef, cov_matrix)``.
+    """
+    n, p = Z.shape
+    if n <= p or p < 1:
+        return False, np.full(p, np.nan), np.full((p, p), np.nan)
+
+    p_bar = float(np.clip(np.mean(y), 1e-6, 1.0 - 1e-6))
+    beta = np.zeros(p, dtype=np.float64)
+    beta[0] = math.log(p_bar / (1.0 - p_bar))
+
+    def _loglik(b: np.ndarray) -> float:
+        eta = Z @ b
+        # Stable log-likelihood: sum(y * eta - log(1 + exp(eta)))
+        pos = np.maximum(eta, 0.0)
+        log1p_exp = pos + np.log1p(np.exp(-np.abs(eta)))
+        return float(np.sum(y * eta - log1p_exp))
+
+    ll_curr = _loglik(beta)
+    converged = False
+    info_mat = np.zeros((p, p), dtype=np.float64)
+
+    for _ in range(max_iter):
+        eta = Z @ beta
+        if not np.all(np.isfinite(eta)) or float(np.max(np.abs(eta))) > 35.0:
+            return False, beta, np.full((p, p), np.nan)
+        prob = expit(eta)
+        grad = Z.T @ (y - prob)
+        w = prob * (1.0 - prob)
+        info_mat = (Z * w[:, None]).T @ Z
+
+        if not np.all(np.isfinite(info_mat)) or not np.all(np.isfinite(grad)):
+            return False, beta, np.full((p, p), np.nan)
+
+        grad_inf = float(np.max(np.abs(grad)))
+        if grad_inf < tol:
+            converged = True
+            break
+
+        try:
+            cond_num = float(np.linalg.cond(info_mat))
+        except np.linalg.LinAlgError:
+            return False, beta, np.full((p, p), np.nan)
+        if not math.isfinite(cond_num) or cond_num > 1e12:
+            return False, beta, np.full((p, p), np.nan)
+
+        try:
+            step = np.linalg.solve(info_mat, grad)
+        except np.linalg.LinAlgError:
+            return False, beta, np.full((p, p), np.nan)
+        if not np.all(np.isfinite(step)):
+            return False, beta, np.full((p, p), np.nan)
+
+        step_scale = float(np.max(np.abs(step)))
+        if step_scale > 5.0:
+            step = step * (5.0 / step_scale)
+
+        alpha_ls = 1.0
+        accepted = False
+        directional = float(np.dot(grad, step))
+        for _ls in range(25):
+            cand = beta + alpha_ls * step
+            ll_cand = _loglik(cand)
+            if math.isfinite(ll_cand) and ll_cand >= ll_curr + 1e-4 * alpha_ls * max(directional, 0.0):
+                beta = cand
+                ll_curr = ll_cand
+                accepted = True
+                break
+            alpha_ls *= 0.5
+        if not accepted:
+            return False, beta, np.full((p, p), np.nan)
+
+        if float(np.max(np.abs(alpha_ls * step))) < tol:
+            eta = Z @ beta
+            prob = expit(eta)
+            w = prob * (1.0 - prob)
+            info_mat = (Z * w[:, None]).T @ Z
+            converged = True
+            break
+
+    if not converged:
+        return False, beta, np.full((p, p), np.nan)
+
+    try:
+        cond_final = float(np.linalg.cond(info_mat))
+        if not math.isfinite(cond_final) or cond_final > 1e12:
+            return False, beta, np.full((p, p), np.nan)
+        cov = np.linalg.inv(info_mat)
+    except np.linalg.LinAlgError:
+        return False, beta, np.full((p, p), np.nan)
+
+    if not np.all(np.isfinite(cov)) or np.any(np.diag(cov) < 0.0):
+        return False, beta, np.full((p, p), np.nan)
+    return True, beta, cov
+
+
+def _fit_cox_breslow_newton(
+    Z: np.ndarray,
+    time_vec: np.ndarray,
+    event_vec: np.ndarray,
+    *,
+    max_iter: int = 60,
+    tol: float = 1e-9,
+) -> tuple[bool, np.ndarray, np.ndarray]:
+    """Deterministic unpenalized multivariable Breslow Cox PH solver via Newton-Raphson.
+
+    ``Z`` has shape ``(N, P)`` with no intercept column; ``event_vec`` is ``1.0`` for primary event and ``0.0`` otherwise.
+    Returns ``(converged, coef, cov_matrix)``.
+    """
+    n, p = Z.shape
+    ev_mask = event_vec > 0.5
+    n_events = int(np.sum(ev_mask))
+    if n <= p or p < 1 or n_events < max(2, p + 1):
+        return False, np.full(p, np.nan), np.full((p, p), np.nan)
+
+    # Sort descending by time so risk set {i : t_i >= u_m} is prefix 0..last_idx(u_m)
+    order_desc = np.argsort(-time_vec, kind="mergesort")
+    t_desc = time_vec[order_desc]
+    e_desc = ev_mask[order_desc]
+    Z_desc = Z[order_desc]
+
+    uniq_ev_times = np.unique(t_desc[e_desc])  # ascending unique event times
+    # For each unique event time u_m, find last index in descending t_desc where t_desc >= u_m
+    # Since -t_desc is ascending, searchsorted(-t_desc, -u_m, side="right") - 1 gives exact right boundary!
+    neg_t_asc = -t_desc
+    risk_end_idx = np.searchsorted(neg_t_asc, -uniq_ev_times, side="right") - 1
+
+    # Aggregate event counts d_m and event covariate sums s_m for each unique event time u_m
+    ev_times_only = t_desc[e_desc]
+    Z_ev_only = Z_desc[e_desc]
+    ev_group_idx = np.searchsorted(uniq_ev_times, ev_times_only)
+    d_m = np.bincount(ev_group_idx, minlength=len(uniq_ev_times)).astype(np.float64)
+    s_m = np.zeros((len(uniq_ev_times), p), dtype=np.float64)
+    np.add.at(s_m, ev_group_idx, Z_ev_only)
+
+    # Precompute outer products Z_i Z_i^T per row -> shape (N, P, P)
+    ZZ_desc = Z_desc[:, :, None] * Z_desc[:, None, :]
+
+    def _eval_obj(gamma: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        eta = Z_desc @ gamma
+        if not np.all(np.isfinite(eta)) or float(np.max(np.abs(eta))) > 35.0:
+            return -math.inf, np.full(p, np.nan), np.full((p, p), np.nan)
+        c_shift = float(np.max(eta))
+        w = np.exp(eta - c_shift)
+        S0_all = np.cumsum(w)
+        S1_all = np.cumsum(w[:, None] * Z_desc, axis=0)
+        S2_all = np.cumsum(w[:, None, None] * ZZ_desc, axis=0)
+
+        S0 = S0_all[risk_end_idx]
+        S1 = S1_all[risk_end_idx]
+        S2 = S2_all[risk_end_idx]
+        if np.any(S0 <= 0.0):
+            return -math.inf, np.full(p, np.nan), np.full((p, p), np.nan)
+
+        ll = float(np.sum(np.sum(s_m * gamma[None, :], axis=1) - d_m * (c_shift + np.log(S0))))
+        mean_Z = S1 / S0[:, None]
+        grad = np.sum(s_m - d_m[:, None] * mean_Z, axis=0)
+        cov_Z = (S2 / S0[:, None, None]) - (mean_Z[:, :, None] * mean_Z[:, None, :])
+        info = np.sum(d_m[:, None, None] * cov_Z, axis=0)
+        return ll, grad, info
+
+    gamma = np.zeros(p, dtype=np.float64)
+    ll_curr, grad, info_mat = _eval_obj(gamma)
+    if not math.isfinite(ll_curr):
+        return False, gamma, np.full((p, p), np.nan)
+
+    converged = False
+    for _ in range(max_iter):
+        if not np.all(np.isfinite(grad)) or not np.all(np.isfinite(info_mat)):
+            return False, gamma, np.full((p, p), np.nan)
+        if float(np.max(np.abs(grad))) < tol:
+            converged = True
+            break
+
+        try:
+            cond_num = float(np.linalg.cond(info_mat))
+        except np.linalg.LinAlgError:
+            return False, gamma, np.full((p, p), np.nan)
+        if not math.isfinite(cond_num) or cond_num > 1e12:
+            return False, gamma, np.full((p, p), np.nan)
+
+        try:
+            step = np.linalg.solve(info_mat, grad)
+        except np.linalg.LinAlgError:
+            return False, gamma, np.full((p, p), np.nan)
+        if not np.all(np.isfinite(step)):
+            return False, gamma, np.full((p, p), np.nan)
+
+        step_scale = float(np.max(np.abs(step)))
+        if step_scale > 5.0:
+            step = step * (5.0 / step_scale)
+
+        alpha_ls = 1.0
+        accepted = False
+        directional = float(np.dot(grad, step))
+        for _ls in range(25):
+            cand = gamma + alpha_ls * step
+            ll_cand, grad_cand, info_cand = _eval_obj(cand)
+            if math.isfinite(ll_cand) and ll_cand >= ll_curr + 1e-4 * alpha_ls * max(directional, 0.0):
+                gamma = cand
+                ll_curr = ll_cand
+                grad = grad_cand
+                info_mat = info_cand
+                accepted = True
+                break
+            alpha_ls *= 0.5
+        if not accepted:
+            return False, gamma, np.full((p, p), np.nan)
+
+        if float(np.max(np.abs(alpha_ls * step))) < tol:
+            converged = True
+            break
+
+    if not converged:
+        return False, gamma, np.full((p, p), np.nan)
+
+    try:
+        cond_final = float(np.linalg.cond(info_mat))
+        if not math.isfinite(cond_final) or cond_final > 1e12:
+            return False, gamma, np.full((p, p), np.nan)
+        cov = np.linalg.inv(info_mat)
+    except np.linalg.LinAlgError:
+        return False, gamma, np.full((p, p), np.nan)
+
+    if not np.all(np.isfinite(cov)) or np.any(np.diag(cov) < 0.0):
+        return False, gamma, np.full((p, p), np.nan)
+    return True, gamma, cov
+
+
+def _breslow_baseline_cumhaz_at_horizon(
+    eta_centered: np.ndarray,
+    time_vec: np.ndarray,
+    event_vec: np.ndarray,
+    horizon_t: float,
+) -> float:
+    """Compute Breslow baseline cumulative hazard ``Lambda_0(t*)`` for centered linear predictor ``eta_centered``."""
+    ev_mask = event_vec > 0.5
+    order_desc = np.argsort(-time_vec, kind="mergesort")
+    t_desc = time_vec[order_desc]
+    e_desc = ev_mask[order_desc]
+    eta_desc = eta_centered[order_desc]
+
+    uniq_ev_times = np.unique(t_desc[e_desc])
+    if len(uniq_ev_times) == 0:
+        return 0.0
+    eligible_times = uniq_ev_times[uniq_ev_times <= horizon_t + 1e-12]
+    if len(eligible_times) == 0:
+        eligible_times = uniq_ev_times
+
+    neg_t_asc = -t_desc
+    risk_end_idx = np.searchsorted(neg_t_asc, -eligible_times, side="right") - 1
+
+    ev_times_only = t_desc[e_desc]
+    in_h_mask = ev_times_only <= eligible_times[-1] + 1e-12
+    ev_group_idx = np.searchsorted(eligible_times, ev_times_only[in_h_mask])
+    d_m = np.bincount(ev_group_idx, minlength=len(eligible_times)).astype(np.float64)
+
+    w = np.exp(eta_desc)
+    S0_all = np.cumsum(w)
+    S0 = S0_all[risk_end_idx]
+    valid = S0 > 0.0
+    if not np.any(valid):
+        return 0.0
+    return float(np.sum(d_m[valid] / S0[valid]))
+
+
+def _has_binary_or_1d_separation(x: np.ndarray, is_binary: bool, target_bin: np.ndarray) -> bool:
+    """Detect 2x2 zero-cell quasi-separation for binary covariates or 1D hyperplane separation for continuous covariates."""
+    t1 = target_bin > 0.5
+    t0 = ~t1
+    if not np.any(t1) or not np.any(t0):
+        return True
+    if is_binary:
+        x1 = x > 0.5
+        x0 = ~x1
+        c00 = int(np.sum(x0 & t0))
+        c01 = int(np.sum(x0 & t1))
+        c10 = int(np.sum(x1 & t0))
+        c11 = int(np.sum(x1 & t1))
+        return min(c00, c01, c10, c11) == 0
+    x_t0 = x[t0]
+    x_t1 = x[t1]
+    return bool(float(np.max(x_t0)) <= float(np.min(x_t1)) or float(np.max(x_t1)) <= float(np.min(x_t0)))
+
+
+def _identify_worst_offending_index(
+    coef_delta: np.ndarray,
+    se_delta: np.ndarray,
+    Z_std: np.ndarray,
+) -> int:
+    """Pick the deterministic 0-based active covariate index responsible for separation, non-finite values, or collinearity."""
+    k = len(coef_delta)
+    for idx in range(k):
+        if not math.isfinite(float(coef_delta[idx])):
+            return idx
+    scores = np.zeros(k, dtype=np.float64)
+    for idx in range(k):
+        cd = abs(float(coef_delta[idx]))
+        sd = float(se_delta[idx]) if math.isfinite(float(se_delta[idx])) else 1e9
+        scores[idx] = max(cd, sd * 2.0)
+    best = int(np.argmax(scores))
+    if scores[best] > 0.0:
+        return best
+    # Fallback: highest R^2 against other columns in Z_std
+    worst_idx = k - 1
+    min_resid = math.inf
+    for idx in range(k):
+        others = [j for j in range(k) if j != idx]
+        if not others:
+            return 0
+        A = np.column_stack([np.ones(Z_std.shape[0]), Z_std[:, others]])
+        q, _ = np.linalg.qr(A, mode="reduced")
+        u = Z_std[:, idx]
+        unorm = float(np.linalg.norm(u))
+        if unorm <= 0.0:
+            return idx
+        u_unit = u / unorm
+        r = u_unit - q @ (q.T @ u_unit)
+        resid = float(np.dot(r, r))
+        if resid < min_resid:
+            min_resid = resid
+            worst_idx = idx
+    return worst_idx
+
+
+def estimate_measured_covariate_benchmarks(
+    cohort_df: pd.DataFrame,
+    *,
+    covariate_specs: list[dict[str, Any]],
+    treatment_vec: np.ndarray,
+    primary_event_vec: np.ndarray,
+    duration_vec: np.ndarray | None = None,
+    horizon_days: float | None = None,
+    landmark_day: float = 0.0,
+    axis_max: float = 3.5,
+) -> dict[str, Any]:
+    """Deterministically estimate conditional partial-association coordinates ``(RR_CD, RR_CY)`` for baseline covariates.
+
+    Never emits row-level patient records or subject identifiers; all degenerate/collinear/separated covariates
+    are isolated in ``skipped_covariates`` with explicit reason codes while surviving covariates are estimated cleanly.
+    """
+    assert_tipping_contour_enabled()
+    if not isinstance(cohort_df, pd.DataFrame):
+        raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: cohort_df must be a pandas DataFrame.")
+    if not isinstance(covariate_specs, list) or len(covariate_specs) > _MAX_BENCHMARK_COVARIATES:
+        raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: covariate_specs must be a bounded list.")
+
+    # Verify any CSV offset columns for anti-time-travel compliance
+    for col in cohort_df.columns:
+        col_s = str(col).strip()
+        for suffix in ("__assessed_day_offset", "_assessed_day_offset"):
+            if col_s.endswith(suffix) and len(col_s) > len(suffix):
+                target_cov = col_s[: -len(suffix)]
+                if any(str(sp.get("name", "")).strip() == target_cov for sp in covariate_specs if isinstance(sp, dict)):
+                    off_vals = pd.to_numeric(cohort_df[col], errors="coerce")
+                    if off_vals.notna().any() and float(off_vals.max()) > float(landmark_day):
+                        raise ContractError(
+                            "POST_TIME_ZERO_COVARIATE_PROHIBITED",
+                            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{target_cov}' has assessed_day_offset > landmark_day ({landmark_day}).",
+                        )
+
+    t_arr = np.asarray(treatment_vec, dtype=np.float64)
+    e_arr = np.asarray(primary_event_vec, dtype=np.float64)
+    n_rows = len(cohort_df)
+    if len(t_arr) != n_rows or len(e_arr) != n_rows:
+        raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: treatment_vec and primary_event_vec length mismatch.")
+
+    dur_arr: np.ndarray | None = None
+    if duration_vec is not None:
+        dur_arr = np.asarray(duration_vec, dtype=np.float64)
+        if len(dur_arr) != n_rows:
+            raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: duration_vec length mismatch.")
+
+    # Validate specs first (fail-closed on forbidden subject-ID or post-time_zero covariates)
+    ordered_cov_names: list[str] = []
+    normalized_specs: list[dict[str, Any]] = []
+    seen_covs: set[str] = set()
+    for idx, spec in enumerate(covariate_specs):
+        ctx = f"covariate_specs[{idx}]"
+        if not isinstance(spec, dict):
+            raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {ctx} must be a dict.")
+        cname = _assert_allowed_benchmark_covariate_name(spec.get("name"), context=ctx)
+        if cname in seen_covs:
+            continue
+        seen_covs.add(cname)
+        if spec.get("assessed_day_offset") is not None:
+            off_f = _validate_finite_float(f"{ctx}.assessed_day_offset", spec.get("assessed_day_offset"))
+            if off_f > float(landmark_day):
+                raise ContractError(
+                    "POST_TIME_ZERO_COVARIATE_PROHIBITED",
+                    f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{cname}' has assessed_day_offset={off_f:g} > landmark_day={landmark_day:g}.",
+                )
+        raw_desc = spec.get("label") or spec.get("description")
+        lbl = _validate_scalar_str(f"{ctx}.label", raw_desc) if isinstance(raw_desc, str) and raw_desc.strip() else cname
+        ordered_cov_names.append(cname)
+        normalized_specs.append({"name": cname, "label": lbl, "declared_type": spec.get("type")})
+
+    skipped_by_name: dict[str, dict[str, Any]] = {}
+
+    def _record_skip(cname: str, reason_code: str, detail: str) -> None:
+        if cname not in skipped_by_name:
+            skipped_by_name[cname] = {
+                "covariate": cname,
+                "reason_code": reason_code,
+                "detail": detail,
+            }
+
+    # Check global exposure/outcome variation
+    finite_outcome = (
+        np.all(np.isfinite(t_arr))
+        and np.all(np.isfinite(e_arr))
+        and (dur_arr is None or (np.all(np.isfinite(dur_arr)) and np.all(dur_arr >= 0.0)))
+    )
+    if not finite_outcome:
+        for sp in normalized_specs:
+            _record_skip(sp["name"], "NON_FINITE_ESTIMATE", "队列暴露或结局时间存在非有限数值（NaN/Inf），已跳过条件偏关联拟合。")
+        return {
+            "measured_covariate_benchmarks_included": False,
+            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+            "measured_covariate_benchmarks": [],
+            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+            "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        }
+
+    t_bin = (t_arr > 0.5).astype(np.float64)
+    e_bin = (e_arr > 0.5).astype(np.float64)
+    n_t1 = int(np.sum(t_bin > 0.5))
+    n_t0 = n_rows - n_t1
+    n_e1 = int(np.sum(e_bin > 0.5))
+    n_e0 = n_rows - n_e1
+    if n_rows < 6 or min(n_t1, n_t0) < 2 or n_e1 < 2 or (dur_arr is None and n_e0 < 2):
+        for sp in normalized_specs:
+            _record_skip(
+                sp["name"],
+                "COLLINEAR_OR_SEPARATED",
+                "有效样本量不足或暴露/主要结局事件缺乏双侧变异，无法拟合稳定的条件偏关联模型。",
+            )
+        return {
+            "measured_covariate_benchmarks_included": False,
+            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+            "measured_covariate_benchmarks": [],
+            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+            "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        }
+
+    # Step 1 & 2: Per-covariate finite, variance/IQR, contrast, and 1D separation checks
+    candidates: list[dict[str, Any]] = []
+    for sp in normalized_specs:
+        cname = sp["name"]
+        if cname not in cohort_df.columns:
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"分析队列中缺少基线协变量列 '{cname}'。")
+            continue
+        series_num = pd.to_numeric(cohort_df[cname], errors="coerce")
+        if series_num.isna().any():
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"基线协变量 '{cname}' 含缺失或非数值项。")
+            continue
+        x_raw = series_num.to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(x_raw)):
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"基线协变量 '{cname}' 含非有限数值（NaN/Inf）。")
+            continue
+
+        x_std_val = float(np.std(x_raw))
+        x_ptp_val = float(np.ptp(x_raw))
+        if not math.isfinite(x_std_val) or x_ptp_val <= 1e-12 or x_std_val <= 1e-12:
+            _record_skip(cname, "ZERO_VARIANCE_OR_ZERO_IQR", f"基线协变量 '{cname}' 在分析集中为零方差常数列。")
+            continue
+
+        uniq_vals = np.unique(x_raw)
+        is_bin = bool(len(uniq_vals) == 2 and np.allclose(np.sort(uniq_vals), [0.0, 1.0], atol=1e-12))
+        if is_bin:
+            cov_type = "binary"
+            contrast_type = "binary_1_vs_0"
+            p25_v: float | None = None
+            p75_v: float | None = None
+            iqr_v: float | None = None
+            x_lo = 0.0
+            x_hi = 1.0
+            delta_v = 1.0
+        else:
+            cov_type = "continuous"
+            contrast_type = "continuous_iqr_p75_vs_p25"
+            p25_v = float(np.percentile(x_raw, 25, method="linear"))
+            p75_v = float(np.percentile(x_raw, 75, method="linear"))
+            iqr_v = float(p75_v - p25_v)
+            if not math.isfinite(iqr_v) or iqr_v <= 1e-12:
+                _record_skip(
+                    cname,
+                    "ZERO_VARIANCE_OR_ZERO_IQR",
+                    f"连续基线协变量 '{cname}' 的四分位距 IQR 为 0（P75 == P25 = {p25_v:.4f}）。",
+                )
+                continue
+            x_lo = p25_v
+            x_hi = p75_v
+            delta_v = iqr_v
+
+        if _has_binary_or_1d_separation(x_raw, is_bin, t_bin) or _has_binary_or_1d_separation(x_raw, is_bin, e_bin):
+            _record_skip(
+                cname,
+                "COLLINEAR_OR_SEPARATED",
+                f"基线协变量 '{cname}' 与治疗暴露或主要结局存在完全/准完全分离。",
+            )
+            continue
+
+        x_mean = float(np.mean(x_raw))
+        candidates.append(
+            {
+                "name": cname,
+                "label": sp["label"],
+                "covariate_type": cov_type,
+                "contrast_type": contrast_type,
+                "p25": p25_v,
+                "p75": p75_v,
+                "iqr_span": iqr_v,
+                "x_lo": x_lo,
+                "x_hi": x_hi,
+                "delta": delta_v,
+                "x_raw": x_raw,
+                "x_mean": x_mean,
+                "x_scale": x_std_val,
+                "x_norm": (x_raw - x_mean) / x_std_val,
+            }
+        )
+
+    # Step 3: Sequential QR / Gram-Schmidt multicollinearity screen (including against treatment T)
+    active: list[dict[str, Any]] = []
+    basis_cols: list[np.ndarray] = [np.ones(n_rows, dtype=np.float64) / math.sqrt(float(n_rows))]
+    t_centered = t_bin - float(np.mean(t_bin))
+    t_unit = t_centered / float(np.linalg.norm(t_centered))
+
+    for cand in candidates:
+        u = cand["x_norm"]
+        u_norm = float(np.linalg.norm(u))
+        if not math.isfinite(u_norm) or u_norm <= 1e-12:
+            _record_skip(cand["name"], "ZERO_VARIANCE_OR_ZERO_IQR", f"基线协变量 '{cand['name']}' 标准化范数为 0。")
+            continue
+        u_unit = u / u_norm
+        B_mat = np.column_stack(basis_cols)
+        r_vec = u_unit - B_mat @ (B_mat.T @ u_unit)
+        resid_sq = float(np.dot(r_vec, r_vec))
+        # Also verify non-collinearity when treatment T is included in outcome conditioning set
+        B_with_t = np.column_stack([B_mat, t_unit - B_mat @ (B_mat.T @ t_unit)])
+        q_bt, _ = np.linalg.qr(B_with_t, mode="reduced")
+        r_bt = u_unit - q_bt @ (q_bt.T @ u_unit)
+        resid_bt_sq = float(np.dot(r_bt, r_bt))
+
+        if not math.isfinite(resid_sq) or not math.isfinite(resid_bt_sq) or min(resid_sq, resid_bt_sq) < 1e-5:
+            r2_est = 1.0 - max(0.0, min(resid_sq, resid_bt_sq))
+            _record_skip(
+                cand["name"],
+                "COLLINEAR_OR_SEPARATED",
+                f"基线协变量 '{cand['name']}' 与其他已入模变量高度共线或线性冗余（R^2 = {r2_est:.6f}）。",
+            )
+            continue
+
+        basis_cols.append(r_vec / math.sqrt(resid_sq))
+        active.append(cand)
+
+    # Step 4 & 5: Iterative joint conditional exposure & outcome fitting with multivariable separation guard
+    exp_beta: np.ndarray | None = None
+    out_params: np.ndarray | None = None
+
+    while active:
+        k_act = len(active)
+        if n_rows <= k_act + 3 or n_e1 <= k_act + 1:
+            dropped = active.pop()
+            _record_skip(
+                dropped["name"],
+                "COLLINEAR_OR_SEPARATED",
+                f"相对于事件数/样本量维度过高，已移除 '{dropped['name']}' 以避免奇异矩阵。",
+            )
+            continue
+
+        X_std = np.column_stack([c["x_norm"] for c in active])
+        deltas_std = np.array([c["delta"] / c["x_scale"] for c in active], dtype=np.float64)
+
+        # Exposure model: P(T = 1 | X_active)
+        Z_exp = np.column_stack([np.ones(n_rows, dtype=np.float64), X_std])
+        ok_exp, b_exp, cov_exp = _fit_logistic_newton(Z_exp, t_bin)
+        if not ok_exp:
+            bad_idx = _identify_worst_offending_index(
+                b_exp[1:] * deltas_std if len(b_exp) == k_act + 1 else np.full(k_act, np.nan),
+                np.sqrt(np.maximum(np.diag(cov_exp)[1:], 0.0)) * deltas_std if cov_exp.shape == (k_act + 1, k_act + 1) else np.full(k_act, np.nan),
+                X_std,
+            )
+            dropped = active.pop(bad_idx)
+            rcode = "NON_FINITE_ESTIMATE" if not np.all(np.isfinite(b_exp)) else "COLLINEAR_OR_SEPARATED"
+            _record_skip(
+                dropped["name"],
+                rcode,
+                f"条件暴露模型在协变量 '{dropped['name']}' 处出现多变量分离或奇异海森矩阵。",
+            )
+            continue
+
+        alpha_std = b_exp[1:]
+        se_alpha_std = np.sqrt(np.maximum(np.diag(cov_exp)[1:], 0.0))
+        alpha_contrast = alpha_std * deltas_std
+        se_alpha_contrast = se_alpha_std * deltas_std
+        if (
+            not np.all(np.isfinite(alpha_contrast))
+            or not np.all(np.isfinite(se_alpha_contrast))
+            or float(np.max(np.abs(alpha_contrast))) > 10.0
+            or float(np.max(se_alpha_contrast)) > 5.0
+        ):
+            bad_idx = _identify_worst_offending_index(alpha_contrast, se_alpha_contrast, X_std)
+            dropped = active.pop(bad_idx)
+            rcode = "NON_FINITE_ESTIMATE" if not np.all(np.isfinite(alpha_contrast)) else "COLLINEAR_OR_SEPARATED"
+            _record_skip(
+                dropped["name"],
+                rcode,
+                f"条件暴露模型在协变量 '{dropped['name']}' 处估计发散或准完全分离。",
+            )
+            continue
+
+        # Outcome model: survival cause-specific Cox PH or binary logistic regression conditional on (T, X_active)
+        if dur_arr is not None:
+            Z_out = np.column_stack([t_bin, X_std])
+            ok_out, g_out, cov_out = _fit_cox_breslow_newton(Z_out, dur_arr, e_bin)
+            beta_offset = 1
+        else:
+            Z_out = np.column_stack([np.ones(n_rows, dtype=np.float64), t_bin, X_std])
+            ok_out, g_out, cov_out = _fit_logistic_newton(Z_out, e_bin)
+            beta_offset = 2
+
+        if not ok_out:
+            bad_idx = _identify_worst_offending_index(
+                g_out[beta_offset:] * deltas_std if len(g_out) == k_act + beta_offset else np.full(k_act, np.nan),
+                (
+                    np.sqrt(np.maximum(np.diag(cov_out)[beta_offset:], 0.0)) * deltas_std
+                    if cov_out.shape == (k_act + beta_offset, k_act + beta_offset)
+                    else np.full(k_act, np.nan)
+                ),
+                X_std,
+            )
+            dropped = active.pop(bad_idx)
+            rcode = "NON_FINITE_ESTIMATE" if not np.all(np.isfinite(g_out)) else "COLLINEAR_OR_SEPARATED"
+            _record_skip(
+                dropped["name"],
+                rcode,
+                f"条件结局模型在协变量 '{dropped['name']}' 处出现多变量分离或奇异海森矩阵。",
+            )
+            continue
+
+        beta_std = g_out[beta_offset:]
+        se_beta_std = np.sqrt(np.maximum(np.diag(cov_out)[beta_offset:], 0.0))
+        beta_contrast = beta_std * deltas_std
+        se_beta_contrast = se_beta_std * deltas_std
+        if (
+            not np.all(np.isfinite(beta_contrast))
+            or not np.all(np.isfinite(se_beta_contrast))
+            or float(np.max(np.abs(beta_contrast))) > 10.0
+            or float(np.max(se_beta_contrast)) > 5.0
+        ):
+            bad_idx = _identify_worst_offending_index(beta_contrast, se_beta_contrast, X_std)
+            dropped = active.pop(bad_idx)
+            rcode = "NON_FINITE_ESTIMATE" if not np.all(np.isfinite(beta_contrast)) else "COLLINEAR_OR_SEPARATED"
+            _record_skip(
+                dropped["name"],
+                rcode,
+                f"条件结局模型在协变量 '{dropped['name']}' 处估计发散或准完全分离。",
+            )
+            continue
+
+        exp_beta = b_exp
+        out_params = g_out
+        break
+
+    if not active or exp_beta is None or out_params is None:
+        return {
+            "measured_covariate_benchmarks_included": False,
+            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+            "measured_covariate_benchmarks": [],
+            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+            "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        }
+
+    # Step 6: Standardized conditional risk-ratio g-computation projection & first-quadrant folding
+    X_std_final = np.column_stack([c["x_norm"] for c in active])
+    eta_exp_full = float(exp_beta[0]) + X_std_final @ exp_beta[1:]
+
+    if dur_arr is not None:
+        theta_t = float(out_params[0])
+        beta_vec_std = out_params[1:]
+        eta_out_raw = theta_t * t_bin + X_std_final @ beta_vec_std
+        eta_center = float(np.mean(eta_out_raw))
+        eta_out_centered = eta_out_raw - eta_center
+        eff_h = (
+            float(horizon_days) - float(landmark_day)
+            if (horizon_days is not None and float(horizon_days) > float(landmark_day))
+            else float(np.max(dur_arr))
+        )
+        lam0_h = _breslow_baseline_cumhaz_at_horizon(eta_out_centered, dur_arr, e_bin, eff_h)
+    else:
+        eta_out_full_bin = float(out_params[0]) + float(out_params[1]) * t_bin + X_std_final @ out_params[2:]
+        beta_vec_std = out_params[2:]
+        eta_center = 0.0
+        lam0_h = 0.0
+
+    raw_benchmarks_out: list[dict[str, Any]] = []
+    for j, cand in enumerate(active):
+        cname = cand["name"]
+        z_lo = (cand["x_lo"] - cand["x_mean"]) / cand["x_scale"]
+        z_hi = (cand["x_hi"] - cand["x_mean"]) / cand["x_scale"]
+        z_col = X_std_final[:, j]
+
+        # Conditional exposure risk ratio RR_CD,j
+        a_j = float(exp_beta[1 + j])
+        eta_exp_base = eta_exp_full - a_j * z_col
+        p_t_hi = float(np.mean(expit(eta_exp_base + a_j * z_hi)))
+        p_t_lo = float(np.mean(expit(eta_exp_base + a_j * z_lo)))
+
+        # Conditional outcome risk ratio RR_CY,j
+        b_j = float(beta_vec_std[j])
+        if dur_arr is not None:
+            eta_out_base = (theta_t * t_bin + X_std_final @ beta_vec_std - eta_center) - b_j * z_col
+            if lam0_h > 1e-15:
+                r_y_hi = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_hi, -35.0, 35.0)))))
+                r_y_lo = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_lo, -35.0, 35.0)))))
+            else:
+                r_y_hi = math.exp(b_j * (z_hi - z_lo))
+                r_y_lo = 1.0
+        else:
+            eta_bin_base = eta_out_full_bin - b_j * z_col
+            r_y_hi = float(np.mean(expit(eta_bin_base + b_j * z_hi)))
+            r_y_lo = float(np.mean(expit(eta_bin_base + b_j * z_lo)))
+
+        if (
+            not math.isfinite(p_t_hi)
+            or not math.isfinite(p_t_lo)
+            or p_t_hi <= 0.0
+            or p_t_lo <= 0.0
+            or not math.isfinite(r_y_hi)
+            or not math.isfinite(r_y_lo)
+            or r_y_hi <= 0.0
+            or r_y_lo <= 0.0
+        ):
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"基线协变量 '{cname}' 条件风险比数值非正或非有限。")
+            continue
+
+        raw_rr_cd = p_t_hi / p_t_lo
+        raw_rr_cy = r_y_hi / r_y_lo
+        if not math.isfinite(raw_rr_cd) or not math.isfinite(raw_rr_cy) or raw_rr_cd <= 0.0 or raw_rr_cy <= 0.0:
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"基线协变量 '{cname}' 条件风险比数值非有限。")
+            continue
+
+        if abs(raw_rr_cd - 1.0) <= 1e-12:
+            rr_cd = 1.0
+            dir_cd = "neutral"
+        elif raw_rr_cd > 1.0:
+            rr_cd = float(raw_rr_cd)
+            dir_cd = "positive"
+        else:
+            rr_cd = float(1.0 / raw_rr_cd)
+            dir_cd = "negative"
+
+        if abs(raw_rr_cy - 1.0) <= 1e-12:
+            rr_cy = 1.0
+            dir_cy = "neutral"
+        elif raw_rr_cy > 1.0:
+            rr_cy = float(raw_rr_cy)
+            dir_cy = "positive"
+        else:
+            rr_cy = float(1.0 / raw_rr_cy)
+            dir_cy = "negative"
+
+        raw_benchmarks_out.append(
+            {
+                "covariate": cname,
+                "label": cand["label"],
+                "covariate_type": cand["covariate_type"],
+                "contrast_type": cand["contrast_type"],
+                "p25": cand["p25"],
+                "p75": cand["p75"],
+                "iqr_span": cand["iqr_span"],
+                "rr_cd": rr_cd,
+                "rr_cy": rr_cy,
+                "raw_rr_cd": float(raw_rr_cd),
+                "raw_rr_cy": float(raw_rr_cy),
+                "raw_direction_cd": dir_cd,
+                "raw_direction_cy": dir_cy,
+            }
+        )
+
+    ordered_skipped = [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name]
+    norm_bench, norm_skip = _normalize_benchmark_records(raw_benchmarks_out, ordered_skipped, axis_max=axis_max)
+    return {
+        "measured_covariate_benchmarks_included": len(norm_bench) > 0,
+        "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+        "measured_covariate_benchmarks": norm_bench,
+        "skipped_covariates": norm_skip,
+        "collinearity_warning": COLLINEARITY_WARNING_ZH,
+    }
+
+
+def _estimate_benchmarks_from_protocol_and_cohort(
+    protocol_obj: dict[str, Any],
+    cohort_path: Path,
+    *,
+    horizon_days: float | None = None,
+    contrast_label: str | None = None,
+    axis_max: float = 3.5,
+) -> dict[str, Any] | None:
+    """Resolve baseline covariates, exposure T, and primary outcome Y from a TTE v1 or CCW v1 protocol + CSV."""
+    try:
+        df = pd.read_csv(cohort_path)
+    except Exception as exc:
+        raise ContractError("COHORT_IO_ERROR", f"COHORT_IO_ERROR: failed to read cohort CSV '{cohort_path.name}': {exc}") from exc
+
+    if len(df) == 0:
+        return None
+
+    proto_ver = str(protocol_obj.get("protocol_version") or "").strip()
+    is_ccw = proto_ver == "tte-ccw-v1" or isinstance(protocol_obj.get("grace_period_spec"), dict)
+
+    if is_ccw:
+        cov_block = protocol_obj.get("covariates")
+        if not isinstance(cov_block, dict) or not isinstance(cov_block.get("baseline_covariates"), list):
+            return None
+        # Strictly baseline covariates ONLY (never time_varying_covariates)
+        cov_specs = [dict(c) for c in cov_block["baseline_covariates"] if isinstance(c, dict)]
+        gp = protocol_obj.get("grace_period_spec") if isinstance(protocol_obj.get("grace_period_spec"), dict) else {}
+        grace_days = float(gp.get("grace_period_days") or 0.0)
+        if "initiation_day" not in df.columns or "duration_day" not in df.columns or "event_code" not in df.columns:
+            return None
+        init_series = pd.to_numeric(df["initiation_day"], errors="coerce")
+        dur_series = pd.to_numeric(df["duration_day"], errors="coerce")
+        ev_series = pd.to_numeric(df["event_code"], errors="coerce")
+        t_vec = (init_series.notna() & (init_series <= grace_days)).to_numpy(dtype=np.float64)
+        e_vec = (ev_series == 1).to_numpy(dtype=np.float64)
+        d_vec = dur_series.to_numpy(dtype=np.float64)
+        return estimate_measured_covariate_benchmarks(
+            df,
+            covariate_specs=cov_specs,
+            treatment_vec=t_vec,
+            primary_event_vec=e_vec,
+            duration_vec=d_vec,
+            horizon_days=horizon_days,
+            landmark_day=0.0,
+            axis_max=axis_max,
+        )
+
+    # Static / Landmark / Simulated / User-cohort TTE v1
+    tz = protocol_obj.get("time_zero") if isinstance(protocol_obj.get("time_zero"), dict) else {}
+    landmark_day = float(tz.get("landmark_day") or 0.0)
+    raw_covs = protocol_obj.get("covariates")
+    if isinstance(raw_covs, list) and raw_covs:
+        cov_specs = [dict(c) for c in raw_covs if isinstance(c, dict)]
+    else:
+        cov_specs = [
+            {"name": str(col).strip()}
+            for col in df.columns
+            if str(col).strip().lower() not in _PROHIBITED_BENCHMARK_COVARIATE_NAMES
+            and not _is_offset_column_name(str(col))
+            and not str(col).strip().lower().startswith(("ps__", "raw_weight__", "weight__"))
+        ]
+    if not cov_specs:
+        return None
+
+    strategies = [s for s in (protocol_obj.get("treatment_strategies") or []) if isinstance(s, dict) and "id" in s]
+    arm_ids = [str(s["id"]) for s in strategies]
+    act_id: str | None = None
+    ref_id: str | None = None
+    if contrast_label and "__vs__" in contrast_label:
+        cand_act, cand_ref = contrast_label.split("__vs__", 1)
+        if not arm_ids or (cand_act in arm_ids and cand_ref in arm_ids):
+            act_id, ref_id = cand_act, cand_ref
+    if (act_id is None or ref_id is None) and len(arm_ids) >= 2:
+        ref_id = arm_ids[0]
+        act_id = arm_ids[1]
+
+    work_df = df
+    if "treatment_arm" in work_df.columns and act_id is not None and ref_id is not None:
+        arm_str = work_df["treatment_arm"].astype(str).str.strip()
+        # Apply landmark survival filter if reading raw cohort.csv rather than post-landmark weighted_cohort.csv
+        if "duration_since_landmark_day" not in work_df.columns and landmark_day > 0.0 and "duration_day" in work_df.columns:
+            dur_pre = pd.to_numeric(work_df["duration_day"], errors="coerce")
+            keep_mask = arm_str.isin([act_id, ref_id]) & (dur_pre > landmark_day)
+        else:
+            keep_mask = arm_str.isin([act_id, ref_id])
+        work_df = work_df.loc[keep_mask].reset_index(drop=True)
+        t_vec = (work_df["treatment_arm"].astype(str).str.strip() == act_id).to_numpy(dtype=np.float64)
+    elif "treatment_idx" in work_df.columns:
+        t_num = pd.to_numeric(work_df["treatment_idx"], errors="coerce")
+        keep_mask = t_num.isin([0, 1])
+        work_df = work_df.loc[keep_mask].reset_index(drop=True)
+        t_vec = (pd.to_numeric(work_df["treatment_idx"], errors="coerce") == 1).to_numpy(dtype=np.float64)
+    elif "treatment" in work_df.columns:
+        t_num = pd.to_numeric(work_df["treatment"], errors="coerce")
+        keep_mask = t_num.isin([0, 1])
+        work_df = work_df.loc[keep_mask].reset_index(drop=True)
+        t_vec = (pd.to_numeric(work_df["treatment"], errors="coerce") == 1).to_numpy(dtype=np.float64)
+    else:
+        return None
+
+    if len(work_df) == 0:
+        return None
+
+    outcomes = protocol_obj.get("outcomes") if isinstance(protocol_obj.get("outcomes"), dict) else {}
+    primary_code = int(outcomes.get("primary_event_code", 1))
+    if "event_code" in work_df.columns:
+        ev_series = pd.to_numeric(work_df["event_code"], errors="coerce")
+        e_vec = (ev_series == primary_code).to_numpy(dtype=np.float64)
+    elif "outcome_event" in work_df.columns:
+        ev_series = pd.to_numeric(work_df["outcome_event"], errors="coerce")
+        e_vec = (ev_series == 1).to_numpy(dtype=np.float64)
+    else:
+        return None
+
+    d_vec_opt: np.ndarray | None = None
+    eff_landmark = landmark_day
+    if "duration_since_landmark_day" in work_df.columns:
+        d_vec_opt = pd.to_numeric(work_df["duration_since_landmark_day"], errors="coerce").to_numpy(dtype=np.float64)
+        eff_landmark = landmark_day
+    elif "duration_day" in work_df.columns:
+        d_raw = pd.to_numeric(work_df["duration_day"], errors="coerce").to_numpy(dtype=np.float64)
+        d_vec_opt = d_raw - landmark_day
+        eff_landmark = landmark_day
+
+    return estimate_measured_covariate_benchmarks(
+        work_df,
+        covariate_specs=cov_specs,
+        treatment_vec=t_vec,
+        primary_event_vec=e_vec,
+        duration_vec=d_vec_opt,
+        horizon_days=horizon_days,
+        landmark_day=eff_landmark,
+        axis_max=axis_max,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Offline SVG & HTML Card Rendering
+# ---------------------------------------------------------------------------
 
 
 def render_tipping_point_contour_svg(
@@ -717,12 +2090,20 @@ def render_tipping_point_contour_svg(
     c_warn_bg = _safe_svg_color(pal.get("warn_bg"), "#fffbeb")
     c_warn_border = _safe_svg_color(pal.get("warn_border"), "#d97706")
     c_warn_ink = _safe_svg_color(pal.get("warn_ink"), "#92400e")
+    c_bench_bin = _safe_svg_color(pal.get("benchmark_binary"), "#4338ca")
+    c_bench_cont = _safe_svg_color(pal.get("benchmark_continuous"), "#7c3aed")
+    c_bench_fill = _safe_svg_color(pal.get("benchmark_fill"), "#eef2ff")
 
     domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
     axis_min = 1.0
     axis_max = float(domain.get("rr_ud_max") or 3.5)
     if not math.isfinite(axis_max) or axis_max <= 1.05:
         axis_max = 3.5
+
+    raw_bench_list = contour.get("measured_covariate_benchmarks") if isinstance(contour.get("measured_covariate_benchmarks"), list) else None
+    raw_skip_list = contour.get("skipped_covariates") if isinstance(contour.get("skipped_covariates"), list) else None
+    bench_items, skip_items = _normalize_benchmark_records(raw_bench_list, raw_skip_list, axis_max=axis_max)
+    has_benchmarks = bool(contour.get("measured_covariate_benchmarks_included")) and len(bench_items) > 0
 
     measure_lbl = _validate_scalar_str("measure_label", str(contour.get("measure_label") or contour.get("measure") or "RR_CIF"))
     rr_obs = _validate_positive_float("rr_observed", contour.get("rr_observed"))
@@ -738,7 +2119,7 @@ def render_tipping_point_contour_svg(
     raw_ci_hi = _finite_scalar_or_none(contour.get("raw_ci_high"))
 
     width = 680
-    height = 486
+    height = 532 if (has_benchmarks or len(skip_items) > 0) else 486
     p_left = 68.0
     p_top = 48.0
     plot_side = 352.0
@@ -753,18 +2134,18 @@ def render_tipping_point_contour_svg(
         clamped = min(max(float(val), axis_min), axis_max)
         return p_bottom - ((clamped - axis_min) / (axis_max - axis_min)) * plot_side
 
-    title_zh = f"Ding & VanderWeele 未测混杂二维临界翻转等高线矩阵（{measure_lbl}）"
+    title_suffix = " + 已测基线协变量条件偏关联标尺" if has_benchmarks else ""
+    title_zh = f"Ding & VanderWeele 未测混杂二维临界翻转等高线矩阵{title_suffix}（{measure_lbl}）"
     xmlns_attr = ' xmlns="http://www.w3.org/2000/svg"' if include_xmlns else ""
     elems: list[str] = [
         f'<svg{xmlns_attr} class="inline-svg tipping-contour-svg" '
         f'viewBox="0 0 {width} {height}" role="img" aria-label="{_esc(title_zh, "title")}">',
         f"<title>{_esc(title_zh, 'title')}</title>",
         f'<rect x="0" y="0" width="{width}" height="{height}" fill="{c_bg}" rx="8"/>',
-        f'<text x="20" y="25" font-size="12.5" font-weight="700" fill="{c_ink}">{_esc(title_zh, "title")}</text>',
+        f'<text x="20" y="25" font-size="12.2" font-weight="700" fill="{c_ink}">{_esc(title_zh, "title")}</text>',
         f'<rect x="{p_left:.1f}" y="{p_top:.1f}" width="{plot_side:.1f}" height="{plot_side:.1f}" fill="{c_panel}" stroke="{c_border}" stroke-width="1"/>',
     ]
 
-    # Shaded tipping region above point-estimate hyperbola: BF(RR_UD, RR_UY) >= RR*_point
     pt_pts = contour.get("point_curve_points") if isinstance(contour.get("point_curve_points"), list) else []
     ci_pts = contour.get("ci_curve_points") if isinstance(contour.get("ci_curve_points"), list) else []
 
@@ -873,6 +2254,68 @@ def render_tipping_point_contour_svg(
             f"E_点=({ev_pt:.2f}, {ev_pt:.2f})</text>"
         )
 
+    # Overlay S1-Slice 2 measured baseline covariate empirical benchmarks
+    if has_benchmarks:
+        placed_labels: list[tuple[float, float]] = []
+        candidate_offsets = (
+            (7.0, -6.0),
+            (7.0, 11.0),
+            (-7.0, -6.0),
+            (-7.0, 11.0),
+            (7.0, -17.0),
+            (7.0, 21.0),
+        )
+        for b_item in bench_items:
+            bx = x_px(b_item["rr_cd"])
+            by = y_px(b_item["rr_cy"])
+            is_bin_b = b_item["contrast_type"] == "binary_1_vs_0"
+            is_clipped = bool(b_item.get("clipped_to_axis_domain"))
+            stroke_c = c_bench_bin if is_bin_b else c_bench_cont
+            dash_attr = ' stroke-dasharray="2,1.5"' if is_clipped else ""
+            tip_title = (
+                f"{b_item['covariate']} [{b_item['contrast_span_label_zh']}]: "
+                f"RR_CD={b_item['rr_cd']:.4f}, RR_CY={b_item['rr_cy']:.4f}, BF={b_item['bounding_factor']:.4f}"
+                + (" (超出坐标轴上限已贴边标注)" if is_clipped else "")
+            )
+            if is_bin_b:
+                r_d = 5.0
+                pts_d = f"{bx:.2f},{by - r_d:.2f} {bx + r_d:.2f},{by:.2f} {bx:.2f},{by + r_d:.2f} {bx - r_d:.2f},{by:.2f}"
+                elems.append(
+                    f'<polygon class="tipping-benchmark-marker tipping-benchmark-binary" points="{pts_d}" '
+                    f'fill="{c_bench_fill}" stroke="{stroke_c}" stroke-width="1.6"{dash_attr}>'
+                    f"<title>{_esc(tip_title, 'benchmark_title')}</title></polygon>"
+                )
+            else:
+                elems.append(
+                    f'<circle class="tipping-benchmark-marker tipping-benchmark-continuous" cx="{bx:.2f}" cy="{by:.2f}" r="4.3" '
+                    f'fill="{c_bench_fill}" stroke="{stroke_c}" stroke-width="1.6"{dash_attr}>'
+                    f"<title>{_esc(tip_title, 'benchmark_title')}</title></circle>"
+                )
+
+            short_cov = b_item["covariate"]
+            if len(short_cov) > 22:
+                short_cov = short_cov[:20] + ".."
+            tag_suffix = " (IQR↗)" if (not is_bin_b and is_clipped) else (" (↗)" if is_clipped else ("" if is_bin_b else " (IQR)"))
+            disp_tag = f"{short_cov}{tag_suffix}"
+
+            chosen_lx = min(max(bx + 7.0, p_left + 6.0), p_right - 6.0)
+            chosen_ly = min(max(by - 6.0, p_top + 12.0), p_bottom - 8.0)
+            chosen_anchor = "start"
+            for dx, dy in candidate_offsets:
+                cand_anchor = "end" if dx < 0 or (bx > p_right - 78.0 and dx > 0) else "start"
+                eff_dx = -abs(dx) if cand_anchor == "end" else abs(dx)
+                lx = min(max(bx + eff_dx, p_left + 6.0), p_right - 6.0)
+                ly = min(max(by + dy, p_top + 13.0), p_bottom - 8.0)
+                if all(abs(lx - px) > 42.0 or abs(ly - py) > 10.5 for px, py in placed_labels):
+                    chosen_lx, chosen_ly, chosen_anchor = lx, ly, cand_anchor
+                    break
+            placed_labels.append((chosen_lx, chosen_ly))
+            elems.append(
+                f'<text class="tipping-benchmark-label" x="{chosen_lx:.2f}" y="{chosen_ly:.2f}" '
+                f'text-anchor="{chosen_anchor}" font-size="8.4" font-weight="600" fill="{stroke_c}">'
+                f"{_esc(disp_tag, 'benchmark_label')}</text>"
+            )
+
     # Degenerate in-plot badges when point_at_null or ci_crosses_null
     if point_at_null:
         elems.append(
@@ -936,11 +2379,11 @@ def render_tipping_point_contour_svg(
     )
     elems.append(
         f'<text x="{p_left + plot_side / 2:.1f}" y="{p_bottom + 34:.1f}" text-anchor="middle" font-size="10.2" font-weight="600" fill="{c_ink}">'
-        "RR_UD：未测混杂因素 U 与治疗/暴露分配的关联风险比</text>"
+        "RR_UD / RR_CD：混杂因素与治疗暴露分配关联风险比</text>"
     )
     elems.append(
         f'<text x="18" y="{p_top + plot_side / 2:.1f}" text-anchor="middle" font-size="10.2" font-weight="600" fill="{c_ink}" '
-        f'transform="rotate(-90 18 {p_top + plot_side / 2:.1f})">RR_UY：未测混杂因素 U 与临床结局的关联风险比</text>'
+        f'transform="rotate(-90 18 {p_top + plot_side / 2:.1f})">RR_UY / RR_CY：混杂因素与临床结局关联风险比</text>'
     )
 
     # Right-hand analytical summary & legend card
@@ -950,7 +2393,7 @@ def render_tipping_point_contour_svg(
         f'<rect x="{rx:.1f}" y="{p_top:.1f}" width="{rw:.1f}" height="{plot_side:.1f}" rx="6" fill="{c_panel}" stroke="{c_border}" stroke-width="1"/>'
     )
     elems.append(
-        f'<text x="{rx + 12:.1f}" y="{p_top + 22:.1f}" font-size="11" font-weight="700" fill="{c_ink}">纯解析偏倚因子参数摘要</text>'
+        f'<text x="{rx + 12:.1f}" y="{p_top + 20:.1f}" font-size="10.8" font-weight="700" fill="{c_ink}">纯解析偏倚因子与条件标尺摘要</text>'
     )
     if ci_lo is not None and ci_hi is not None:
         ci_disp = f"[{float(ci_lo):.4f}, {float(ci_hi):.4f}]"
@@ -987,22 +2430,22 @@ def render_tipping_point_contour_svg(
     ]
     for l_idx, line_txt in enumerate(summary_lines):
         elems.append(
-            f'<text x="{rx + 12:.1f}" y="{p_top + 44 + l_idx * 19:.1f}" font-size="9.6" fill="{c_axis}">{_esc(line_txt, "summary_line")}</text>'
+            f'<text x="{rx + 12:.1f}" y="{p_top + 39 + l_idx * 17.5:.1f}" font-size="9.3" fill="{c_axis}">{_esc(line_txt, "summary_line")}</text>'
         )
 
     # Legend items
-    ly = p_top + 190.0
+    ly = p_top + 166.0
     elems.append(
         f'<line x1="{rx + 12:.1f}" y1="{ly:.1f}" x2="{rx + rw - 12:.1f}" y2="{ly:.1f}" stroke="{c_grid}" stroke-width="1"/>'
     )
     elems.append(
-        f'<line x1="{rx + 12:.1f}" y1="{ly + 18:.1f}" x2="{rx + 34:.1f}" y2="{ly + 18:.1f}" stroke="{c_point}" stroke-width="2.6"/>'
+        f'<line x1="{rx + 12:.1f}" y1="{ly + 16:.1f}" x2="{rx + 34:.1f}" y2="{ly + 16:.1f}" stroke="{c_point}" stroke-width="2.6"/>'
     )
     elems.append(
-        f'<text x="{rx + 40:.1f}" y="{ly + 21.5:.1f}" font-size="9.4" fill="{c_ink}">点估计翻转边界 (BF = RR*)</text>'
+        f'<text x="{rx + 40:.1f}" y="{ly + 19.5:.1f}" font-size="9.1" fill="{c_ink}">点估计翻转边界 (BF = RR*)</text>'
     )
     elems.append(
-        f'<line x1="{rx + 12:.1f}" y1="{ly + 38:.1f}" x2="{rx + 34:.1f}" y2="{ly + 38:.1f}" stroke="{c_ci}" stroke-width="2.1" stroke-dasharray="5,3"/>'
+        f'<line x1="{rx + 12:.1f}" y1="{ly + 34:.1f}" x2="{rx + 34:.1f}" y2="{ly + 34:.1f}" stroke="{c_ci}" stroke-width="2.1" stroke-dasharray="5,3"/>'
     )
     if ci_crosses_null is True:
         ci_leg_txt = "95% CI 已含 1.0 (不绘双曲线)"
@@ -1020,44 +2463,196 @@ def render_tipping_point_contour_svg(
         ci_leg_txt = "95% CI 未传入"
         ci_leg_color = c_ink
     elems.append(
-        f'<text x="{rx + 40:.1f}" y="{ly + 41.5:.1f}" font-size="9.4" fill="{ci_leg_color}">{_esc(ci_leg_txt, "ci_legend")}</text>'
+        f'<text x="{rx + 40:.1f}" y="{ly + 37.5:.1f}" font-size="9.1" fill="{ci_leg_color}">{_esc(ci_leg_txt, "ci_legend")}</text>'
     )
     elems.append(
-        f'<line x1="{rx + 12:.1f}" y1="{ly + 58:.1f}" x2="{rx + 34:.1f}" y2="{ly + 58:.1f}" stroke="{c_border}" stroke-width="1.3" stroke-dasharray="4,4"/>'
+        f'<line x1="{rx + 12:.1f}" y1="{ly + 52:.1f}" x2="{rx + 34:.1f}" y2="{ly + 52:.1f}" stroke="{c_border}" stroke-width="1.3" stroke-dasharray="4,4"/>'
     )
     elems.append(
-        f'<text x="{rx + 40:.1f}" y="{ly + 61.5:.1f}" font-size="9.4" fill="{c_muted}">对称对角线 RR_UD = RR_UY</text>'
+        f'<text x="{rx + 40:.1f}" y="{ly + 55.5:.1f}" font-size="9.1" fill="{c_muted}">对称对角线 RR_UD = RR_UY</text>'
     )
 
-    # Explicit Slice 1 scope box inside right panel
-    elems.append(
-        f'<rect x="{rx + 10:.1f}" y="{p_bottom - 86:.1f}" width="{rw - 20:.1f}" height="76" rx="5" fill="{c_bg}" stroke="{c_border}" stroke-width="1"/>'
-    )
-    elems.append(
-        f'<text x="{rx + 18:.1f}" y="{p_bottom - 68:.1f}" font-size="9.2" font-weight="700" fill="{c_point_dark}">范围锁：S1-Slice 1（纯解析解）</text>'
-    )
-    elems.append(
-        f'<text x="{rx + 18:.1f}" y="{p_bottom - 52:.1f}" font-size="8.7" fill="{c_muted}">BF = (RR_UD·RR_UY)/(RR_UD+RR_UY-1)</text>'
-    )
-    elems.append(
-        f'<text x="{rx + 18:.1f}" y="{p_bottom - 36:.1f}" font-size="8.7" fill="{c_muted}">无模型假设精确闭式双曲线</text>'
-    )
-    elems.append(
-        f'<text x="{rx + 18:.1f}" y="{p_bottom - 20:.1f}" font-size="8.7" fill="{c_muted}">不含已测协变量经验标尺卡</text>'
-    )
+    if has_benchmarks:
+        dx_m = rx + 23.0
+        dy_bin = ly + 70.0
+        elems.append(
+            f'<polygon points="{dx_m:.1f},{dy_bin - 4.5:.1f} {dx_m + 4.5:.1f},{dy_bin:.1f} {dx_m:.1f},{dy_bin + 4.5:.1f} {dx_m - 4.5:.1f},{dy_bin:.1f}" '
+            f'fill="{c_bench_fill}" stroke="{c_bench_bin}" stroke-width="1.5"/>'
+        )
+        elems.append(
+            f'<text x="{rx + 40:.1f}" y="{dy_bin + 3.2:.1f}" font-size="8.9" fill="{c_ink}">二元基线协变量标尺 (1 vs 0)</text>'
+        )
+        dy_cont = ly + 87.0
+        elems.append(
+            f'<circle cx="{dx_m:.1f}" cy="{dy_cont:.1f}" r="4.0" fill="{c_bench_fill}" stroke="{c_bench_cont}" stroke-width="1.5"/>'
+        )
+        elems.append(
+            f'<text x="{rx + 40:.1f}" y="{dy_cont + 3.2:.1f}" font-size="8.9" fill="{c_ink}">连续基线协变量标尺 (P75 vs P25)</text>'
+        )
 
-    # Bottom mandatory anti-misinterpretation disclaimer strip inside SVG
+    # Scope & benchmark summary box inside right panel
     elems.append(
-        f'<text x="20" y="{height - 25}" font-size="8.8" font-weight="700" fill="{c_warn_ink}">'
-        "反误读声明：高 E-value 绝不证明不存在未测混杂，仅表示将当前观测比率关联推向无效线（RR = 1.0）所需的最小未测混杂关联强度数学下界，</text>"
+        f'<rect x="{rx + 10:.1f}" y="{p_bottom - 82:.1f}" width="{rw - 20:.1f}" height="72" rx="5" fill="{c_bg}" stroke="{c_border}" stroke-width="1"/>'
     )
-    elems.append(
-        f'<text x="20" y="{height - 10}" font-size="8.8" fill="{c_muted}">'
-        "不构成真实临床因果疗效证据；当前仅输出无模型假设的纯解析 Ding &amp; VanderWeele 二维临界翻转等高线（S1-Slice 1），不含已测协变量经验标尺。</text>"
-    )
+    if has_benchmarks:
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 65:.1f}" font-size="9.0" font-weight="700" fill="{c_point_dark}">范围：S1-Slice 2（解析线 + 条件标尺）</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 50:.1f}" font-size="8.5" fill="{c_muted}">已投射基线标尺：{len(bench_items)} 项（跳过退化：{len(skip_items)} 项）</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 35:.1f}" font-size="8.5" fill="{c_muted}">连续变量统一 IQR（P75 vs P25）跨度</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 20:.1f}" font-size="8.5" fill="{c_warn_ink}">共线性可能分摊低估（Cinelli 警示）</text>'
+        )
+    elif len(skip_items) > 0:
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 65:.1f}" font-size="9.0" font-weight="700" fill="{c_warn_ink}">协变量全部退化：已回退纯解析线</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 49:.1f}" font-size="8.5" fill="{c_muted}">跳过退化协变量：{len(skip_items)} 项（零伪坐标）</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 34:.1f}" font-size="8.5" fill="{c_muted}">BF = (RR_UD·RR_UY)/(RR_UD+RR_UY-1)</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 19:.1f}" font-size="8.5" fill="{c_muted}">纯解析双曲线保持 100% 零漂移</text>'
+        )
+    else:
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 65:.1f}" font-size="9.0" font-weight="700" fill="{c_point_dark}">纯解析闭式双曲线（未传入协变量标尺）</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 49:.1f}" font-size="8.5" fill="{c_muted}">BF = (RR_UD·RR_UY)/(RR_UD+RR_UY-1)</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 34:.1f}" font-size="8.5" fill="{c_muted}">无模型假设精确闭式双曲线</text>'
+        )
+        elems.append(
+            f'<text x="{rx + 18:.1f}" y="{p_bottom - 19:.1f}" font-size="8.5" fill="{c_muted}">当前未叠加已测协变量经验标尺</text>'
+        )
+
+    # Bottom mandatory anti-misinterpretation & Cinelli & Hazlett collinearity disclaimer strip inside SVG
+    if has_benchmarks or len(skip_items) > 0:
+        elems.append(
+            '<text x="20" y="458" font-size="8.4" font-weight="700" fill="' + c_warn_ink + '">'
+            "反误读声明：高 E-value 绝不证明不存在未测混杂，仅表示将当前观测比率关联推向无效线（RR = 1.0）所需的最小未测混杂关联强度数学下界，不构成真实临床因果疗效证据。</text>"
+        )
+        elems.append(
+            '<text x="20" y="474" font-size="8.3" font-weight="700" fill="' + c_warn_ink + '">'
+            "Cinelli &amp; Hazlett 共线性防误读警示：已测协变量标尺采用条件偏关联估算（连续变量按 P75 vs P25 四分位距对比），仅作相对量级直觉参考；</text>"
+        )
+        elems.append(
+            '<text x="20" y="489" font-size="8.3" fill="' + c_muted + '">'
+            "高度共线性协变量的条件关联可能被其他变量分摊低估（Cinelli &amp; Hazlett 批评），绝不构成未测混杂强度上界或因果无混杂证明。</text>"
+        )
+        if skip_items:
+            skip_summary_txt = "已自动跳过退化基线协变量：" + "、".join(
+                f"{s['covariate']} ({s['reason_code']})" for s in skip_items[:5]
+            )
+            if len(skip_items) > 5:
+                skip_summary_txt += f" 等共 {len(skip_items)} 项"
+            elems.append(
+                f'<text x="20" y="505" font-size="8.1" fill="{c_muted}">{_esc(skip_summary_txt, "skip_summary")}</text>'
+            )
+    else:
+        elems.append(
+            f'<text x="20" y="{height - 25}" font-size="8.7" font-weight="700" fill="{c_warn_ink}">'
+            "反误读声明：高 E-value 绝不证明不存在未测混杂，仅表示将当前观测比率关联推向无效线（RR = 1.0）所需的最小未测混杂关联强度数学下界，</text>"
+        )
+        elems.append(
+            f'<text x="20" y="{height - 10}" font-size="8.7" fill="{c_muted}">'
+            "不构成真实临床因果疗效证据；当前未叠加有效已测基线协变量条件偏关联标尺，仅展示无模型假设的纯解析 Ding &amp; VanderWeele 二维临界翻转等高线。</text>"
+        )
 
     elems.append("</svg>")
     return "\n".join(elems)
+
+
+def _render_benchmark_html_table_block(
+    bench_items: list[dict[str, Any]],
+    skip_items: list[dict[str, Any]],
+    collinearity_warning: str,
+) -> str:
+    """Render an offline A4-print-safe HTML covariate benchmark table + Cinelli & Hazlett warning block."""
+    if not bench_items and not skip_items:
+        return ""
+
+    dir_badge = {
+        "positive": "正向 (≥1)",
+        "negative": "负向折返 (1/RR)",
+        "neutral": "中性 (=1.0)",
+    }
+
+    table_html = ""
+    if bench_items:
+        rows_html: list[str] = []
+        for item in bench_items:
+            cov_disp = f"<code>{_esc(item['covariate'], 'covariate')}</code>"
+            if item.get("label") and item["label"] != item["covariate"]:
+                cov_disp += f"<br><span style=\"font-size:0.78rem;color:#475569\">{_esc(item['label'], 'label')}</span>"
+            clip_note = (
+                '<br><span style="font-size:0.76rem;color:#b45309">↗ 超出绘轴上限已贴边标注</span>'
+                if item.get("clipped_to_axis_domain")
+                else ""
+            )
+            rows_html.append(
+                "<tr>"
+                f"<td>{cov_disp}</td>"
+                f"<td>{_esc(item['contrast_span_label_zh'], 'contrast_span')}</td>"
+                f"<td><code>{item['rr_cd']:.4f}</code><br><span style=\"font-size:0.76rem;color:#475569\">原始: {item['raw_rr_cd']:.4f} · {_esc(dir_badge.get(item['raw_direction_cd'], item['raw_direction_cd']), 'dir_cd')}</span></td>"
+                f"<td><code>{item['rr_cy']:.4f}</code><br><span style=\"font-size:0.76rem;color:#475569\">原始: {item['raw_rr_cy']:.4f} · {_esc(dir_badge.get(item['raw_direction_cy'], item['raw_direction_cy']), 'dir_cy')}</span>{clip_note}</td>"
+                f"<td><code>{item['bounding_factor']:.4f}</code></td>"
+                "</tr>"
+            )
+        table_html = (
+            '<div class="tipping-benchmark-table-wrap" style="margin-top:10px">'
+            '<div style="font-weight:700;font-size:0.88rem;color:#0f172a;margin-bottom:4px">'
+            "已测基线协变量条件偏关联经验标尺表（<code>conditional_partial_association_iqr</code>）"
+            "</div>"
+            '<table class="tipping-covariate-benchmark-table" '
+            'style="width:100%;border-collapse:collapse;font-size:0.82rem;margin:4px 0 8px">'
+            "<thead><tr style=\"background:#f1f5f9;color:#0f172a;text-align:left\">"
+            '<th style="padding:6px 8px;border:1px solid #cbd5e1">基线协变量</th>'
+            '<th style="padding:6px 8px;border:1px solid #cbd5e1">对比跨度（二元 1 vs 0 / 连续 P75 vs P25 IQR）</th>'
+            '<th style="padding:6px 8px;border:1px solid #cbd5e1">条件暴露关联 RR_CD</th>'
+            '<th style="padding:6px 8px;border:1px solid #cbd5e1">条件结局关联 RR_CY</th>'
+            '<th style="padding:6px 8px;border:1px solid #cbd5e1">隐含偏倚因子 BF</th>'
+            "</tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody>"
+            "</table>"
+            "</div>"
+        )
+
+    skip_html = ""
+    if skip_items:
+        skip_lis = "".join(
+            f"<li><code>{_esc(s['covariate'], 'skip_cov')}</code> — "
+            f"<code>{_esc(s['reason_code'], 'skip_code')}</code>：{_esc(s['detail'], 'skip_detail')}</li>"
+            for s in skip_items
+        )
+        fallback_prefix = (
+            "全部候选基线协变量均触发退化保护（已安全回退为仅展示纯解析双曲线，零伪坐标投射）："
+            if not bench_items
+            else "已自动排除退化/共线/分离基线协变量（失败关闭保护，不投射伪坐标）："
+        )
+        skip_html = (
+            '<div class="tipping-skipped-covariates" '
+            'style="margin-top:6px;padding:7px 10px;background:#f8fafc;border:1px dashed #94a3b8;border-radius:5px;font-size:0.80rem;color:#334155">'
+            f"<strong>{_esc(fallback_prefix, 'skip_heading')}</strong>"
+            f"<ul style=\"margin:4px 0 0;padding-left:18px\">{skip_lis}</ul>"
+            "</div>"
+        )
+
+    warn_html = (
+        '<div class="tipping-collinearity-warning" role="note" '
+        'style="margin-top:8px;padding:8px 11px;background:#fffbeb;border-left:4px solid #d97706;font-size:0.83rem;color:#92400e">'
+        f"<strong>⚠️ Cinelli &amp; Hazlett 共线性防误读警示：</strong>{_esc(collinearity_warning, 'collinearity_warning')}"
+        "</div>"
+    )
+    return f"{table_html}{skip_html}{warn_html}"
 
 
 def render_tipping_point_contour_html_card(
@@ -1066,7 +2661,7 @@ def render_tipping_point_contour_html_card(
     *,
     heading_zh: str | None = None,
 ) -> str:
-    """Render an offline, A4-print-safe HTML card embedding the 2D tipping-point contour SVG and disclaimers.
+    """Render an offline, A4-print-safe HTML card embedding the 2D tipping-point contour SVG, covariate benchmarks, and warnings.
 
     Fail-closed security contract:
     - Always computes the authoritative inline SVG directly from ``render_tipping_point_contour_svg(contour)``.
@@ -1130,17 +2725,39 @@ def render_tipping_point_contour_html_card(
             "</div>"
         )
 
-    disclaimer_txt = str(contour.get("disclaimer") or TIPPING_CONTOUR_DISCLAIMER_ZH)
+    domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
+    axis_max = float(domain.get("rr_ud_max") or 3.5)
+    raw_bench = contour.get("measured_covariate_benchmarks") if isinstance(contour.get("measured_covariate_benchmarks"), list) else None
+    raw_skip = contour.get("skipped_covariates") if isinstance(contour.get("skipped_covariates"), list) else None
+    bench_items, skip_items = _normalize_benchmark_records(raw_bench, raw_skip, axis_max=axis_max)
+    has_bench = bool(contour.get("measured_covariate_benchmarks_included")) and len(bench_items) > 0
+    collinearity_warn = _validate_scalar_str(
+        "collinearity_warning",
+        str(contour.get("collinearity_warning") or COLLINEARITY_WARNING_ZH),
+    )
+    benchmark_block_html = _render_benchmark_html_table_block(
+        bench_items if has_bench else [],
+        skip_items,
+        collinearity_warn,
+    )
+
+    slice_tag = _validate_scalar_str("slice", str(contour.get("slice") or TIPPING_CONTOUR_SLICE))
+    cap_mode_zh = "解析等高线 + 已测基线协变量条件偏关联标尺" if has_bench else "纯解析 Ding &amp; VanderWeele 二维临界翻转等高线"
+    disclaimer_txt = str(
+        contour.get("disclaimer")
+        or (TIPPING_CONTOUR_BENCHMARK_DISCLAIMER_ZH if has_bench else TIPPING_CONTOUR_DISCLAIMER_ZH)
+    )
     return (
         f"{heading_html}"
-        '<figure class="chart-card tipping-contour-card" data-tipping-contour-slice="S1-Slice-1" '
+        f'<figure class="chart-card tipping-contour-card" data-tipping-contour-slice="{_esc(slice_tag, "slice")}" '
         'style="display:block;width:100%;max-width:100%;margin:12px 0;padding:12px 14px;border:1px solid #cbd5e1;'
         'border-radius:7px;background:#ffffff;break-inside:avoid;page-break-inside:avoid">'
         '<figcaption style="font-weight:700;margin-bottom:6px;color:#0f172a">'
-        f"未测混杂敏感性分析：纯解析 Ding &amp; VanderWeele 二维临界翻转等高线（<code>{_esc(contour.get('measure_label') or contour.get('measure') or 'RR_CIF')}</code> · S1-Slice 1）"
+        f"未测混杂敏感性分析：{cap_mode_zh}（<code>{_esc(contour.get('measure_label') or contour.get('measure') or 'RR_CIF')}</code> · {_esc(slice_tag, 'slice')}）"
         "</figcaption>"
         f"{ci_note}"
         f"{svg_html}"
+        f"{benchmark_block_html}"
         '<div class="tipping-boundary-disclaimer" '
         'style="margin-top:8px;padding:8px 11px;background:#f8fafc;border-left:4px solid #0f766e;font-size:0.83rem;color:#334155">'
         f"<strong>非因果反误读与范围边界声明：</strong>{_esc(disclaimer_txt, 'disclaimer')}"
@@ -1236,8 +2853,6 @@ def _normalize_bootstrap_ci_for_estimate(
                 "ci_status_note_zh": note,
             },
         )
-    # Bootstrap percentile intervals on small samples may sit slightly to one side of plug-in CIF ratio
-    # (handled identically to ccw.py line 3513: min(lo, rr), max(hi, rr) when lo <= hi and both > 0)
     return min(f_lo, rr_val), max(f_hi, rr_val), None
 
 
@@ -1260,12 +2875,7 @@ def _validate_explicit_scale_allowlist(
     default_measure: str,
     strict: bool,
 ) -> str | None:
-    """Strictly validate any explicit scale fields against ``_ALLOWED_RATIO_MEASURES`` without rewriting.
-
-    Strictly distinguishes absent scale keys (which fall back to ``default_measure`` only when an explicit
-    risk-ratio value key is matched) from scale keys explicitly present with ``None`` (JSON ``null``),
-    non-string, blank, or non-allowlisted values (which always fail closed).
-    """
+    """Strictly validate any explicit scale fields against ``_ALLOWED_RATIO_MEASURES`` without rewriting."""
     resolved: str | None = None
     for raw_key, raw_val in payload.items():
         key_norm = str(raw_key).strip().lower()
@@ -1298,6 +2908,36 @@ def _validate_explicit_scale_allowlist(
             return None
         resolved = norm
     return resolved if resolved is not None else default_measure
+
+
+def _maybe_reattach_embedded_benchmarks(
+    contour: dict[str, Any],
+    estimates: dict[str, Any],
+    *,
+    strict: bool,
+) -> dict[str, Any]:
+    """Re-hydrate validated aggregate benchmarks persisted inside ``estimates['tipping_point_sensitivity']``."""
+    embedded = estimates.get("tipping_point_sensitivity")
+    if not isinstance(embedded, dict):
+        return contour
+    emb_h = _positive_scalar_or_none(embedded.get("horizon_days"))
+    con_h = _positive_scalar_or_none(contour.get("horizon_days"))
+    if emb_h is not None and con_h is not None and abs(emb_h - con_h) > 1e-6:
+        return contour
+    raw_bench = embedded.get("measured_covariate_benchmarks")
+    raw_skip = embedded.get("skipped_covariates")
+    if not isinstance(raw_bench, list) and not isinstance(raw_skip, list):
+        return contour
+    try:
+        return _attach_benchmarks_to_contour(
+            contour,
+            raw_bench if isinstance(raw_bench, list) else [],
+            raw_skip if isinstance(raw_skip, list) else [],
+        )
+    except ContractError:
+        if strict:
+            raise
+        return contour
 
 
 def extract_tipping_contour_from_estimates(
@@ -1428,7 +3068,7 @@ def extract_tipping_contour_from_estimates(
             chosen["ci_meta"],
         )
         contour["horizon_summaries"] = horizon_summaries
-        return contour
+        return _maybe_reattach_embedded_benchmarks(contour, estimates, strict=strict)
 
     # 2. Bilateral Grace-Period CCW (ccw_estimates.json -> horizon_estimates)
     ccw_rows = estimates.get("horizon_estimates")
@@ -1532,9 +3172,9 @@ def extract_tipping_contour_from_estimates(
             chosen["ci_meta"],
         )
         contour["horizon_summaries"] = horizon_summaries
-        return contour
+        return _maybe_reattach_embedded_benchmarks(contour, estimates, strict=strict)
 
-    # 3. Direct scalar ratio dictionary fallback (strictly allowlisted ratio scales ONLY; never rewrites csHR/HR/OR/sHR/RD/unknown)
+    # 3. Direct scalar ratio dictionary fallback (strictly allowlisted ratio scales ONLY)
     if any(k in estimates for k in ("rr_cif", "risk_ratio", "rr")):
         raw_rr = (
             estimates.get("rr_cif")
@@ -1556,7 +3196,7 @@ def extract_tipping_contour_from_estimates(
         raw_ci_lo = estimates.get("ci_low", estimates.get("ci_lower"))
         raw_ci_hi = estimates.get("ci_high", estimates.get("ci_upper"))
         if strict:
-            return compute_tipping_point_contour(
+            base_c = compute_tipping_point_contour(
                 raw_rr,
                 ci_low=raw_ci_lo,
                 ci_high=raw_ci_hi,
@@ -1564,6 +3204,7 @@ def extract_tipping_contour_from_estimates(
                 measure_label=measure_label,
                 horizon_days=horizon_days if horizon_days is not None else estimates.get("horizon_days"),
             )
+            return _maybe_reattach_embedded_benchmarks(base_c, estimates, strict=True)
         lo_val, hi_val, ci_meta = _normalize_bootstrap_ci_for_estimate(
             rr_val,
             raw_ci_lo,
@@ -1573,7 +3214,7 @@ def extract_tipping_contour_from_estimates(
         )
         raw_h = horizon_days if horizon_days is not None else estimates.get("horizon_days")
         h_val = _positive_scalar_or_none(raw_h) if raw_h is not None else None
-        return _apply_ci_degradation_meta(
+        base_c = _apply_ci_degradation_meta(
             compute_tipping_point_contour(
                 rr_val,
                 ci_low=lo_val,
@@ -1584,6 +3225,7 @@ def extract_tipping_contour_from_estimates(
             ),
             ci_meta,
         )
+        return _maybe_reattach_embedded_benchmarks(base_c, estimates, strict=False)
 
     if strict:
         raise ContractError(
@@ -1736,13 +3378,68 @@ def _inspect_run_dir_gate_and_estimates(
     return True, [], est_file, est_obj
 
 
+def estimate_run_dir_covariate_benchmarks(
+    run_dir: Path,
+    *,
+    horizon_days: float | None = None,
+    contrast_label: str | None = None,
+    axis_max: float = 3.5,
+) -> dict[str, Any] | None:
+    """Locate protocol and eligible baseline cohort inside a passed ``run_dir`` and compute conditional benchmarks."""
+    assert_tipping_contour_enabled()
+    proto_file = _first_existing_file(
+        run_dir,
+        (
+            "normalized_protocol.json",
+            "bundle/normalized_protocol.json",
+            "protocol_check/normalized_protocol.json",
+            "protocol.json",
+        ),
+    )
+    if proto_file is None:
+        return None
+    _, proto_obj = read_strict_json(proto_file, max_bytes=256 * 1024, io_error_code="PROTOCOL_IO_ERROR")
+    if not isinstance(proto_obj, dict):
+        return None
+
+    proto_ver = str(proto_obj.get("protocol_version") or "").strip()
+    is_ccw = proto_ver == "tte-ccw-v1" or isinstance(proto_obj.get("grace_period_spec"), dict)
+    if is_ccw:
+        cohort_file = _first_existing_file(run_dir, ("cohort.csv", "bundle/cohort.csv"))
+    else:
+        cohort_file = _first_existing_file(
+            run_dir,
+            (
+                "weighted_cohort.csv",
+                "diagnostics/weighted_cohort.csv",
+                "bundle/weighted_cohort.csv",
+                "screen/eligible_cohort.csv",
+                "standardized_cohort.csv",
+                "bundle/standardized_cohort.csv",
+                "cohort.csv",
+                "cohort/cohort.csv",
+            ),
+        )
+    if cohort_file is None:
+        return None
+
+    return _estimate_benchmarks_from_protocol_and_cohort(
+        proto_obj,
+        cohort_file,
+        horizon_days=horizon_days,
+        contrast_label=contrast_label,
+        axis_max=axis_max,
+    )
+
+
 def load_tipping_contour_from_run_dir(
     run_dir: Path,
     *,
     horizon_days: float | None = None,
     measure_label: str | None = None,
+    include_benchmarks: bool = True,
 ) -> dict[str, Any]:
-    """Read-only extraction of 2D tipping-point contour from a persisted run directory.
+    """Read-only extraction of 2D tipping-point contour (and baseline covariate benchmarks) from a persisted run directory.
 
     Raises ``GateBlockedError`` (CLI exit 3) when upstream diagnostic gate is blocked.
     """
@@ -1770,6 +3467,24 @@ def load_tipping_contour_from_run_dir(
         strict=True,
     )
     assert contour is not None
+
+    if not include_benchmarks:
+        return _attach_benchmarks_to_contour(contour, None, None)
+
+    domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
+    axis_max = float(domain.get("rr_ud_max") or 3.5)
+    bench_res = estimate_run_dir_covariate_benchmarks(
+        run_dir,
+        horizon_days=contour.get("horizon_days"),
+        contrast_label=contour.get("contrast_label"),
+        axis_max=axis_max,
+    )
+    if bench_res is not None:
+        _attach_benchmarks_to_contour(
+            contour,
+            bench_res["measured_covariate_benchmarks"],
+            bench_res["skipped_covariates"],
+        )
     return contour
 
 
@@ -1796,6 +3511,21 @@ def attach_tipping_contour_to_bundle_dir(
     if contour is None:
         return None
 
+    domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
+    axis_max = float(domain.get("rr_ud_max") or 3.5)
+    bench_res = estimate_run_dir_covariate_benchmarks(
+        bundle_dir,
+        horizon_days=contour.get("horizon_days"),
+        contrast_label=contour.get("contrast_label"),
+        axis_max=axis_max,
+    )
+    if bench_res is not None:
+        _attach_benchmarks_to_contour(
+            contour,
+            bench_res["measured_covariate_benchmarks"],
+            bench_res["skipped_covariates"],
+        )
+
     svg_text = render_tipping_point_contour_svg(contour)
     summary = build_tipping_sensitivity_summary(contour)
 
@@ -1806,7 +3536,7 @@ def attach_tipping_contour_to_bundle_dir(
 
     updated_rel_files: list[str] = [TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME]
 
-    # Attach lightweight backward-compatible summary to estimates.json / ccw_estimates.json
+    # Attach lightweight backward-compatible summary (including aggregate benchmark coordinates) to estimates.json / ccw_estimates.json
     resolved_root = bundle_dir.resolve()
     for cand_rel in ("estimates.json", "ccw_estimates.json", "estimates/estimates.json"):
         cand = bundle_dir / cand_rel
@@ -1832,8 +3562,8 @@ def attach_tipping_contour_to_bundle_dir(
 
     # Inject inline 2D tipping contour card into CCW offline HTML report (while keeping frozen ccw.py untouched)
     ccw_card_html = (
-        '<div class="section-card" data-tipping-contour-ccw-host="S1-Slice-1">'
-        "<h2>未测混杂二维临界翻转等高线矩阵（纯解析 Ding &amp; VanderWeele · S1-Slice 1）</h2>"
+        f'<div class="section-card" data-tipping-contour-ccw-host="{TIPPING_CONTOUR_SLICE}">'
+        f"<h2>未测混杂二维临界翻转等高线矩阵与基线协变量条件偏关联标尺（Ding &amp; VanderWeele · {TIPPING_CONTOUR_SLICE}）</h2>"
         + render_tipping_point_contour_html_card(contour, svg_markup=svg_text)
         + "</div>"
     )
@@ -1842,7 +3572,7 @@ def attach_tipping_contour_to_bundle_dir(
         if os.path.lexists(ccw_html_path) and not os.path.islink(ccw_html_path) and ccw_html_path.is_file():
             _assert_contained_in_dir(bundle_dir, ccw_html_path)
             raw_html = ccw_html_path.read_text(encoding="utf-8")
-            if 'data-tipping-contour-slice="S1-Slice-1"' not in raw_html:
+            if 'class="chart-card tipping-contour-card"' not in raw_html:
                 anchor = "</div>\n<script>"
                 if anchor in raw_html:
                     patched_html = raw_html.replace(anchor, f"  {ccw_card_html}\n{anchor}", 1)
@@ -1905,6 +3635,10 @@ def tipping_contour_command(
     measure_label: str | None = None,
     horizon_days: float | None = None,
     run_dir: Path | None = None,
+    benchmarks_json: Path | None = None,
+    cohort_csv: Path | None = None,
+    protocol_json: Path | None = None,
+    no_benchmarks: bool = False,
     out_json: Path | None = None,
     out_svg: Path | None = None,
 ) -> dict[str, Any]:
@@ -1928,6 +3662,21 @@ def tipping_contour_command(
             "INVALID_TIPPING_CLI_ARGS",
             "INVALID_TIPPING_CLI_ARGS: '--ci-low' and '--ci-high' cannot be combined with '--run-dir'.",
         )
+    if benchmarks_json is not None and cohort_csv is not None:
+        raise ContractError(
+            "INVALID_TIPPING_CLI_ARGS",
+            "INVALID_TIPPING_CLI_ARGS: '--benchmarks-json' and '--cohort' cannot be combined.",
+        )
+    if no_benchmarks and (benchmarks_json is not None or cohort_csv is not None):
+        raise ContractError(
+            "INVALID_TIPPING_CLI_ARGS",
+            "INVALID_TIPPING_CLI_ARGS: '--no-benchmarks' cannot be combined with '--benchmarks-json' or '--cohort'.",
+        )
+    if cohort_csv is not None and protocol_json is None and run_dir is None:
+        raise ContractError(
+            "INVALID_TIPPING_CLI_ARGS",
+            "INVALID_TIPPING_CLI_ARGS: '--cohort' requires '--protocol <path>' when '--run-dir' is not supplied.",
+        )
 
     if not isinstance(measure_type, str) or isinstance(measure_type, bool) or measure_type.strip().upper() not in _ALLOWED_RATIO_MEASURES:
         raise ContractError(
@@ -1941,6 +3690,7 @@ def tipping_contour_command(
             run_dir,
             horizon_days=horizon_days,
             measure_label=measure_label,
+            include_benchmarks=(not no_benchmarks and benchmarks_json is None and cohort_csv is None),
         )
     else:
         contour = compute_tipping_point_contour(
@@ -1950,6 +3700,50 @@ def tipping_contour_command(
             measure=measure_type,
             measure_label=measure_label,
             horizon_days=horizon_days,
+        )
+
+    domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
+    axis_max = float(domain.get("rr_ud_max") or 3.5)
+
+    if benchmarks_json is not None:
+        _, raw_payload = read_strict_json(benchmarks_json, max_bytes=1024 * 1024, io_error_code="BENCHMARKS_IO_ERROR")
+        b_list, s_list = load_benchmarks_from_json_payload(raw_payload)
+        _attach_benchmarks_to_contour(contour, b_list, s_list)
+    elif cohort_csv is not None:
+        if protocol_json is not None:
+            _, proto_obj = read_strict_json(protocol_json, max_bytes=256 * 1024, io_error_code="PROTOCOL_IO_ERROR")
+        else:
+            assert run_dir is not None
+            proto_file = _first_existing_file(
+                run_dir,
+                (
+                    "normalized_protocol.json",
+                    "bundle/normalized_protocol.json",
+                    "protocol_check/normalized_protocol.json",
+                    "protocol.json",
+                ),
+            )
+            if proto_file is None:
+                raise ContractError("MISSING_PROTOCOL_IN_RUN_DIR", f"No protocol found in {run_dir}")
+            _, proto_obj = read_strict_json(proto_file, max_bytes=256 * 1024, io_error_code="PROTOCOL_IO_ERROR")
+        if not isinstance(proto_obj, dict):
+            raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: protocol JSON must be an object.")
+        est_b = _estimate_benchmarks_from_protocol_and_cohort(
+            proto_obj,
+            cohort_csv,
+            horizon_days=contour.get("horizon_days"),
+            contrast_label=contour.get("contrast_label"),
+            axis_max=axis_max,
+        )
+        if est_b is None:
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                f"INVALID_TIPPING_INPUT: unable to resolve baseline covariates, treatment, and outcome from '{cohort_csv.name}'.",
+            )
+        _attach_benchmarks_to_contour(
+            contour,
+            est_b["measured_covariate_benchmarks"],
+            est_b["skipped_covariates"],
         )
 
     svg_bytes = (render_tipping_point_contour_svg(contour) + "\n").encode("utf-8")
@@ -1972,9 +3766,12 @@ def tipping_contour_command(
 
 
 __all__ = [
+    "BENCHMARK_METHOD_CONDITIONAL_IQR",
     "CI_CROSSES_NULL_NOTE_ZH",
+    "COLLINEARITY_WARNING_ZH",
     "POINT_AT_NULL_NOTE_ZH",
     "TIPPING_CONTOUR_ARTIFACTS",
+    "TIPPING_CONTOUR_BENCHMARK_DISCLAIMER_ZH",
     "TIPPING_CONTOUR_DISCLAIMER_ZH",
     "TIPPING_CONTOUR_ENV_FLAG",
     "TIPPING_CONTOUR_JSON_FILENAME",
@@ -1988,8 +3785,11 @@ __all__ = [
     "compute_tipping_point_contour",
     "ding_vanderweele_bounding_factor",
     "ding_vanderweele_hyperbola_rr_uy",
+    "estimate_measured_covariate_benchmarks",
+    "estimate_run_dir_covariate_benchmarks",
     "extract_tipping_contour_from_estimates",
     "is_tipping_contour_enabled",
+    "load_benchmarks_from_json_payload",
     "load_tipping_contour_from_run_dir",
     "render_tipping_point_contour_html_card",
     "render_tipping_point_contour_svg",

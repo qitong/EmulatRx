@@ -829,6 +829,7 @@ def _render_chapter2_html(
     protocol: dict[str, Any],
     estimates: dict[str, Any] | None,
     curve_series: list[dict[str, Any]],
+    tipping_contour: dict[str, Any] | None = None,
 ) -> str:
     if not gate_passed or not isinstance(estimates, dict):
         fail_lis = "".join(
@@ -1055,17 +1056,28 @@ def _render_chapter2_html(
 
     tipping_html = ""
     from .tipping_point import (
+        TIPPING_CONTOUR_SLICE,
         extract_tipping_contour_from_estimates,
         is_tipping_contour_enabled,
         render_tipping_point_contour_html_card,
     )
 
     if is_tipping_contour_enabled():
-        tip_contour = extract_tipping_contour_from_estimates(estimates, strict=False)
+        tip_contour = (
+            tipping_contour
+            if isinstance(tipping_contour, dict)
+            else extract_tipping_contour_from_estimates(estimates, strict=False)
+        )
         if tip_contour is not None:
+            has_cov_bench = bool(tip_contour.get("measured_covariate_benchmarks_included"))
+            heading_24 = (
+                f"2.4 未测混杂敏感性分析：Ding & VanderWeele 二维临界翻转等高线与基线协变量条件偏关联标尺（{TIPPING_CONTOUR_SLICE}）"
+                if has_cov_bench
+                else f"2.4 未测混杂敏感性分析：纯解析 Ding & VanderWeele 二维临界翻转等高线矩阵（{TIPPING_CONTOUR_SLICE}）"
+            )
             tipping_html = render_tipping_point_contour_html_card(
                 tip_contour,
-                heading_zh="2.4 未测混杂敏感性分析：纯解析 Ding & VanderWeele 二维临界翻转等高线矩阵（S1-Slice 1）",
+                heading_zh=heading_24,
             )
 
     return f"{ladder_html}{attribution_html}{horizon_html}{mw_html}<h3>2.3 加权累计发生率（CIF）双臂阶梯曲线</h3>{cif_svg_html}{tipping_html}"
@@ -1404,6 +1416,7 @@ def render_executive_dossier(
     dep_versions: dict[str, Any] | None = None,
     confirm_arm_mismatch: bool = False,
     confirm_protocol_mismatch: bool = False,
+    tipping_contour: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministically render the self-contained Chinese clinician executive dossier HTML."""
     assert_executive_dossier_enabled()
@@ -1427,6 +1440,7 @@ def render_executive_dossier(
         "dep_versions": dep_versions,
         "confirm_arm_mismatch": confirm_arm_mismatch,
         "confirm_protocol_mismatch": confirm_protocol_mismatch,
+        "tipping_contour": tipping_contour,
     }
     assert_no_dossier_row_level_data(all_inputs, context="render_executive_dossier")
 
@@ -1441,6 +1455,7 @@ def render_executive_dossier(
         ("benchmark_result", benchmark_result),
         ("artifact_sha256_map", artifact_sha256_map),
         ("dep_versions", dep_versions),
+        ("tipping_contour", tipping_contour),
     ):
         if payload is not None and not isinstance(payload, dict):
             raise ContractError("INVALID_TYPE", f"{ctx_name} must be a JSON object when provided")
@@ -1499,6 +1514,7 @@ def render_executive_dossier(
     )
     eff_estimates = estimates if gate_passed else None
     eff_curves = list(curve_series or []) if gate_passed else []
+    eff_tipping = tipping_contour if gate_passed else None
 
     nco_alert, nco_alert_msg = _detect_nco_alert(benchmark_result)
 
@@ -1624,6 +1640,7 @@ def render_executive_dossier(
         protocol=normalized,
         estimates=eff_estimates,
         curve_series=eff_curves,
+        tipping_contour=eff_tipping,
     )
 
     # Chapter 3
@@ -2295,6 +2312,45 @@ def render_executive_dossier_from_run_dir(
         ((diag_obj or {}).get("gate_status") if isinstance(diag_obj, dict) else None, "diagnostics.gate_status"),
         fallback="",
     )
+
+    tip_contour_obj: dict[str, Any] | None = None
+    from .tipping_point import (
+        _attach_benchmarks_to_contour,
+        estimate_run_dir_covariate_benchmarks,
+        extract_tipping_contour_from_estimates,
+        is_tipping_contour_enabled,
+    )
+
+    gate_passed_hint, _, _ = _detect_gate_passed(
+        gate_status=gate_status or None,
+        diagnostics=diag_obj,
+        estimates=est_obj,
+    )
+    if gate_passed_hint and is_tipping_contour_enabled() and isinstance(est_obj, dict):
+        tip_file = _first_existing_file(run_dir, ("tipping_point_contour.json", "bundle/tipping_point_contour.json"))
+        if tip_file is not None:
+            _, loaded_tip = read_strict_json(tip_file, max_bytes=2 * 1024 * 1024, io_error_code="TIPPING_IO_ERROR")
+            if isinstance(loaded_tip, dict):
+                tip_contour_obj = loaded_tip
+        if tip_contour_obj is None:
+            cand_tip = extract_tipping_contour_from_estimates(est_obj, strict=False)
+            if cand_tip is not None:
+                if not cand_tip.get("measured_covariate_benchmarks_included") and not cand_tip.get("skipped_covariates"):
+                    domain = cand_tip.get("axis_domain") if isinstance(cand_tip.get("axis_domain"), dict) else {}
+                    ax_max = float(domain.get("rr_ud_max") or 3.5)
+                    b_res = estimate_run_dir_covariate_benchmarks(
+                        run_dir,
+                        horizon_days=cand_tip.get("horizon_days"),
+                        contrast_label=cand_tip.get("contrast_label"),
+                        axis_max=ax_max,
+                    )
+                    if b_res is not None:
+                        _attach_benchmarks_to_contour(
+                            cand_tip,
+                            b_res["measured_covariate_benchmarks"],
+                            b_res["skipped_covariates"],
+                        )
+                tip_contour_obj = cand_tip
     schema_tmp, _, _, norm_proto_tmp = _normalize_any_protocol(proto_obj)
     curves = _load_curves_from_run_dir(run_dir, schema=schema_tmp, normalized_protocol=norm_proto_tmp)
 
@@ -2339,6 +2395,7 @@ def render_executive_dossier_from_run_dir(
         dep_versions=dep_versions,
         confirm_arm_mismatch=eff_confirm_arm,
         confirm_protocol_mismatch=eff_confirm_proto,
+        tipping_contour=tip_contour_obj,
     )
 
 
