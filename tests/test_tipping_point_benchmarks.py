@@ -12,15 +12,18 @@ if _TESTS_DIR not in sys.path:
 
 import json
 import math
+import os
+import subprocess
 import tempfile
 
 import numpy as np
 import pandas as pd
 
 from emulatrx_tte._common import ContractError
-from emulatrx_tte.executive_dossier import render_executive_dossier
+from emulatrx_tte.executive_dossier import assert_no_dossier_row_level_data, render_executive_dossier
 from emulatrx_tte.tipping_point import (
     _breslow_baseline_cumhaz_at_horizon,
+    _competing_indicator_from_codes,
     _estimate_benchmarks_from_protocol_and_cohort,
     assert_no_tipping_row_level_data,
     build_tipping_sensitivity_summary,
@@ -34,12 +37,14 @@ from emulatrx_tte.tipping_point import (
 )
 from test_tipping_point_contour import (  # noqa: E402
     PREVIEW_PROTOCOL,
+    ROOT,
     TippingPointCovariateBenchmarksSlice2Tests,
 )
 
 __all__ = [
     "TippingPointCovariateBenchmarksSlice2Tests",
     "CodexRound1BlockingBenchmarkRegressionTests",
+    "CodexRound2BlockingBenchmarkRegressionTests",
 ]
 
 
@@ -253,7 +258,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         # 1. Explicit competing_event_vec
         result = estimate_measured_covariate_benchmarks(
             frame,
-            covariate_specs=[{"name": "x_bin", "type": "binary", "label": "binary marker"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0, "label": "binary marker"}],
             treatment_vec=treat,
             primary_event_vec=(event == 1).astype(np.float64),
             competing_event_vec=(event == 2).astype(np.float64),
@@ -277,7 +282,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         frame_ev_col = pd.DataFrame({"x_bin": x.astype(int), "event": event})
         res_ev_col = estimate_measured_covariate_benchmarks(
             frame_ev_col,
-            covariate_specs=[{"name": "x_bin", "type": "binary"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
             treatment_vec=treat,
             primary_event_vec=(event == 1).astype(np.float64),
             duration_vec=dur,
@@ -290,7 +295,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         )
         res_multistate = estimate_measured_covariate_benchmarks(
             pd.DataFrame({"x_bin": x.astype(int)}),
-            covariate_specs=[{"name": "x_bin", "type": "binary"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
             treatment_vec=treat,
             primary_event_vec=event.astype(np.float64),
             duration_vec=dur,
@@ -346,7 +351,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         # 4. Zero competing events (count == 0) smoothly reduces to standard 1 - exp(-Lambda_1(t*) * exp(eta_1))
         no_comp_res = estimate_measured_covariate_benchmarks(
             pd.DataFrame({"x_bin": x.astype(int)}),
-            covariate_specs=[{"name": "x_bin", "type": "binary"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
             treatment_vec=treat,
             primary_event_vec=(event == 1).astype(np.float64),
             competing_event_vec=np.zeros(n, dtype=np.float64),
@@ -376,7 +381,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         frame = pd.DataFrame({"x_bin": x.astype(int), "duration_day": duration, "event_code": event.astype(int)})
         result = estimate_measured_covariate_benchmarks(
             frame,
-            covariate_specs=[{"name": "x_bin", "type": "binary", "label": "binary marker"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0, "label": "binary marker"}],
             treatment_vec=treat,
             primary_event_vec=event,
             duration_vec=duration,
@@ -399,7 +404,7 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         comp_frame = pd.DataFrame({"x_bin": x.astype(int), "duration_day": comp_dur, "event_code": comp_ev})
         comp_res = estimate_measured_covariate_benchmarks(
             comp_frame,
-            covariate_specs=[{"name": "x_bin", "type": "binary"}],
+            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
             treatment_vec=treat,
             primary_event_vec=(comp_ev == 1).astype(np.float64),
             competing_event_vec=(comp_ev == 2).astype(np.float64),
@@ -412,6 +417,348 @@ class CodexRound1BlockingBenchmarkRegressionTests(unittest.TestCase):
         self.assertEqual(comp_res["skipped_covariates"][0]["reason_code"], "NO_EVENTS_BY_HORIZON")
         self.assertEqual(comp_res["rr_cy_standardization"]["n_primary_events_by_horizon"], 0)
         self.assertGreater(comp_res["rr_cy_standardization"]["n_competing_events_by_horizon"], 0)
+
+
+class CodexRound2BlockingBenchmarkRegressionTests(unittest.TestCase):
+    """Codex round-2 blocking regressions for required pre-time-zero timing, SYN-*/SIM-* grammar, event codes, and competing separation."""
+
+    def test_r2_b1_missing_or_post_time_zero_assessed_day_offset_fails_closed(self) -> None:
+        rng = np.random.default_rng(20261216)
+        n = 120
+        frame = pd.DataFrame(
+            {
+                "lab_day30": rng.normal(2.5, 0.7, size=n),
+                "baseline_age": rng.normal(62.0, 9.0, size=n),
+                "treatment_arm": np.where(rng.random(n) < 0.5, "act", "ctrl"),
+                "duration_day": rng.uniform(35.0, 240.0, size=n),
+                "event_code": rng.choice([0, 1, 2], size=n, p=[0.35, 0.45, 0.20]),
+            }
+        )
+        base_proto = {
+            "protocol_version": "1.0",
+            "time_zero": {"landmark_day": 0},
+            "treatment_strategies": [{"id": "ctrl"}, {"id": "act"}],
+            "outcomes": {"primary_event_code": 1, "competing_event_codes": [2]},
+        }
+        t_vec = (frame["treatment_arm"].to_numpy() == "act").astype(np.float64)
+        e_vec = (frame["event_code"].to_numpy() == 1).astype(np.float64)
+        d_vec = frame["duration_day"].to_numpy(dtype=np.float64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cohort_path = tmp_dir / "cohort.csv"
+            frame.to_csv(cohort_path, index=False)
+
+            # 1. Missing assessed_day_offset on protocol/CLI/direct estimator fails closed (zero output files)
+            missing_offset_proto = {
+                **base_proto,
+                "covariates": [{"name": "lab_day30", "type": "continuous"}],
+            }
+            proto_path = tmp_dir / "missing_offset_proto.json"
+            proto_path.write_text(json.dumps(missing_offset_proto), encoding="utf-8")
+
+            with self.assertRaises(ContractError):
+                _estimate_benchmarks_from_protocol_and_cohort(missing_offset_proto, cohort_path, horizon_days=180.0)
+            with self.assertRaises(ValueError):
+                tipping_contour_command(
+                    rr=0.75,
+                    horizon_days=180.0,
+                    cohort_csv=cohort_path,
+                    protocol_json=proto_path,
+                )
+            with self.assertRaises(ContractError):
+                estimate_measured_covariate_benchmarks(
+                    frame,
+                    covariate_specs=[{"name": "lab_day30", "type": "continuous"}],
+                    treatment_vec=t_vec,
+                    primary_event_vec=e_vec,
+                    duration_vec=d_vec,
+                    horizon_days=180.0,
+                )
+
+            out_json = tmp_dir / "no_write.json"
+            out_svg = tmp_dir / "no_write.svg"
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "emulatrx_tte",
+                    "tipping-contour",
+                    "--rr",
+                    "0.75",
+                    "--horizon-days",
+                    "180",
+                    "--cohort",
+                    str(cohort_path),
+                    "--protocol",
+                    str(proto_path),
+                    "--out-json",
+                    str(out_json),
+                    "--out-svg",
+                    str(out_svg),
+                ],
+                cwd=str(ROOT),
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_proc.returncode, 0)
+            self.assertFalse(out_json.exists())
+            self.assertFalse(out_svg.exists())
+
+            # 2. Invalid or post-baseline assessed_day_offset (bool, str, non-int float, > 0) all fail closed
+            for bad_offset in (None, True, False, "0", 0.5, 1, 30):
+                with self.subTest(bad_offset=bad_offset):
+                    bad_proto = {
+                        **base_proto,
+                        "covariates": [{"name": "lab_day30", "type": "continuous", "assessed_day_offset": bad_offset}],
+                    }
+                    with self.assertRaises(ValueError):
+                        _estimate_benchmarks_from_protocol_and_cohort(bad_proto, cohort_path, horizon_days=180.0)
+
+            # 3. String reference in ps_covariates without matching protocol["covariates"] entry with assessed_day_offset <= 0 fails closed
+            dangling_ps_proto = {
+                **base_proto,
+                "covariates": [{"name": "baseline_age", "type": "continuous", "assessed_day_offset": 0}],
+                "ps_covariates": ["baseline_age", "lab_day30"],
+            }
+            with self.assertRaises(ContractError):
+                _estimate_benchmarks_from_protocol_and_cohort(dangling_ps_proto, cohort_path, horizon_days=180.0)
+
+            # 4. Explicit pre-time-zero assessed_day_offset <= 0 (e.g. -30 or 0) succeeds cleanly
+            valid_proto = {
+                **base_proto,
+                "covariates": [{"name": "baseline_age", "type": "continuous", "assessed_day_offset": -30}],
+                "ps_covariates": ["baseline_age"],
+            }
+            ok_res = _estimate_benchmarks_from_protocol_and_cohort(valid_proto, cohort_path, horizon_days=180.0)
+            assert ok_res is not None
+            self.assertIs(ok_res["measured_covariate_benchmarks_included"], True)
+            self.assertEqual([b["covariate"] for b in ok_res["measured_covariate_benchmarks"]], ["baseline_age"])
+
+    def test_r2_b2_separator_prefixed_syn_and_sim_tokens_rejected_in_json_svg_and_dossier(self) -> None:
+        tokens = ("SYN-_ABC", "SYN--ABC", "SIM-_XYZ", "SIM-_01", "SYN-ABC", "SYN-0001", "syn-_abc", "SYN-*ABC")
+        for token in tokens:
+            with self.subTest(token=token):
+                with self.assertRaises(ContractError) as tip_scan:
+                    assert_no_tipping_row_level_data({"label": token}, context="contour_json")
+                self.assertEqual(tip_scan.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+                with self.assertRaises(ContractError) as dos_scan:
+                    assert_no_dossier_row_level_data({"nested": {"note": token}}, context="dossier_input")
+                self.assertEqual(dos_scan.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+                with self.assertRaises(ContractError) as contour_err:
+                    compute_tipping_point_contour(
+                        1.35,
+                        measured_covariate_benchmarks=[
+                            {
+                                "covariate": "age_years",
+                                "label": token,
+                                "contrast_type": "binary_1_vs_0",
+                                "rr_cd": 1.25,
+                                "rr_cy": 1.40,
+                            }
+                        ],
+                    )
+                self.assertEqual(contour_err.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+                contour = compute_tipping_point_contour(1.35, measure="RR_CIF", horizon_days=180.0)
+                contour["measure_label"] = token
+                with self.assertRaises(ContractError) as svg_err:
+                    render_tipping_point_contour_svg(contour)
+                self.assertEqual(svg_err.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+                with self.assertRaises(ContractError) as html_err:
+                    render_tipping_point_contour_html_card(contour)
+                self.assertEqual(html_err.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+                with self.assertRaises(ContractError) as dossier_err:
+                    render_executive_dossier(
+                        PREVIEW_PROTOCOL,
+                        gate_status="passed",
+                        estimates={"rr_cif_primary": 0.74},
+                        tipping_contour=contour,
+                    )
+                self.assertEqual(dossier_err.exception.code, "ROW_LEVEL_DATA_PROHIBITED")
+
+        # Normal words and documentation wildcard SYN-* do not false-positive
+        assert_no_tipping_row_level_data({"note": "photosyn-thesis baseline_age SYN-* 合成样表"}, context="safe_words")
+        assert_no_dossier_row_level_data({"note": "photosyn-thesis baseline_age SYN-* 合成样表"}, context="safe_words")
+
+    def test_r2_b3_competing_event_codes_reject_censor_zero_primary_one_and_non_int_with_value_error(self) -> None:
+        rng = np.random.default_rng(77)
+        n = 120
+        frame = pd.DataFrame(
+            {
+                "x_bin": rng.binomial(1, 0.5, size=n),
+                "treatment_arm": np.where(rng.random(n) < 0.5, "act", "ctrl"),
+                "duration_day": rng.uniform(10.0, 200.0, size=n),
+                "event_code": rng.choice([0, 1], size=n, p=[0.6, 0.4]),
+            }
+        )
+        ev_series = frame["event_code"]
+        t_vec = (frame["treatment_arm"].to_numpy() == "act").astype(np.float64)
+        e_vec = (frame["event_code"].to_numpy() == 1).astype(np.float64)
+        d_vec = frame["duration_day"].to_numpy(dtype=np.float64)
+
+        invalid_code_lists = ([0], [1], [-1], [True], [False], [2.5], ["2"], [2, 0], [2, 1], [2, 2])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cohort_path = tmp_dir / "cohort01.csv"
+            frame.to_csv(cohort_path, index=False)
+
+            for bad_codes in invalid_code_lists:
+                with self.subTest(bad_codes=bad_codes):
+                    with self.assertRaises(ValueError):
+                        _competing_indicator_from_codes(ev_series, primary_code=1, competing_codes=bad_codes)
+                    with self.assertRaises(ValueError):
+                        estimate_measured_covariate_benchmarks(
+                            frame,
+                            covariate_specs=[{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
+                            treatment_vec=t_vec,
+                            primary_event_vec=e_vec,
+                            duration_vec=d_vec,
+                            competing_event_codes=bad_codes,
+                            horizon_days=180.0,
+                        )
+                    bad_proto = {
+                        "protocol_version": "1.0",
+                        "time_zero": {"landmark_day": 0},
+                        "treatment_strategies": [{"id": "ctrl"}, {"id": "act"}],
+                        "outcomes": {"primary_event_code": 1, "censor_code": 0, "competing_event_codes": bad_codes},
+                        "covariates": [{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
+                    }
+                    with self.assertRaises(ValueError):
+                        _estimate_benchmarks_from_protocol_and_cohort(bad_proto, cohort_path, horizon_days=180.0)
+
+            # CLI fail-closed check for competing_event_codes=[0] (non-zero exit, zero files written)
+            proto_zero = {
+                "protocol_version": "1.0",
+                "time_zero": {"landmark_day": 0},
+                "treatment_strategies": [{"id": "ctrl"}, {"id": "act"}],
+                "outcomes": {"primary_event_code": 1, "censor_code": 0, "competing_event_codes": [0]},
+                "covariates": [{"name": "x_bin", "type": "binary", "assessed_day_offset": 0}],
+            }
+            proto_zero_path = tmp_dir / "proto_censor_as_competing.json"
+            proto_zero_path.write_text(json.dumps(proto_zero), encoding="utf-8")
+            out_json = tmp_dir / "bad_out.json"
+            out_svg = tmp_dir / "bad_out.svg"
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "emulatrx_tte",
+                    "tipping-contour",
+                    "--rr",
+                    "0.80",
+                    "--horizon-days",
+                    "180",
+                    "--cohort",
+                    str(cohort_path),
+                    "--protocol",
+                    str(proto_zero_path),
+                    "--out-json",
+                    str(out_json),
+                    "--out-svg",
+                    str(out_svg),
+                ],
+                cwd=str(ROOT),
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_proc.returncode, 0)
+            self.assertFalse(out_json.exists())
+            self.assertFalse(out_svg.exists())
+
+    def test_r2_b4_competing_event_zero_cell_and_cox_separation_skip_with_collinear_or_separated(self) -> None:
+        rng = np.random.default_rng(20261217)
+        n = 6000
+        x_sep = rng.binomial(1, 0.5, size=n).astype(np.float64)
+        z_valid = rng.binomial(1, 0.5, size=n).astype(np.float64)
+        treat = rng.binomial(1, 0.5, size=n).astype(np.float64)
+
+        t1 = rng.exponential(1.0 / (0.15 + 0.05 * z_valid))
+        # Zero competing hazard when x_sep == 0 -> strictly 0 competing events at x_sep == 0, >1,500 at x_sep == 1
+        t2 = np.where(x_sep > 0.5, rng.exponential(1.0 / 0.80, size=n), np.inf)
+        dur = np.minimum(np.minimum(t1, t2), 4.0)
+        event = np.zeros(n, dtype=np.int64)
+        event[(t1 <= t2) & (t1 <= 4.0)] = 1
+        event[(t2 < t1) & (t2 <= 4.0)] = 2
+
+        n_comp_x0 = int(np.sum((event == 2) & (x_sep < 0.5)))
+        n_comp_x1 = int(np.sum((event == 2) & (x_sep > 0.5)))
+        self.assertEqual(n_comp_x0, 0)
+        self.assertGreater(n_comp_x1, 1000)
+
+        frame = pd.DataFrame(
+            {
+                "x_sep": x_sep.astype(int),
+                "z_valid": z_valid.astype(int),
+                "treatment": treat.astype(int),
+                "duration_day": dur,
+                "event_code": event,
+            }
+        )
+
+        # 1. Sole separated covariate -> skipped with COLLINEAR_OR_SEPARATED, zero benchmarks emitted
+        sole_res = estimate_measured_covariate_benchmarks(
+            frame,
+            covariate_specs=[{"name": "x_sep", "type": "binary", "assessed_day_offset": 0}],
+            treatment_vec=treat,
+            primary_event_vec=(event == 1).astype(np.float64),
+            competing_event_vec=(event == 2).astype(np.float64),
+            duration_vec=dur,
+            horizon_days=4.0,
+        )
+        self.assertIs(sole_res["measured_covariate_benchmarks_included"], False)
+        self.assertEqual(sole_res["measured_covariate_benchmarks"], [])
+        self.assertEqual(len(sole_res["skipped_covariates"]), 1)
+        self.assertEqual(sole_res["skipped_covariates"][0]["covariate"], "x_sep")
+        self.assertEqual(sole_res["skipped_covariates"][0]["reason_code"], "COLLINEAR_OR_SEPARATED")
+
+        # 2. Paired alongside valid covariate z_valid -> x_sep skipped with COLLINEAR_OR_SEPARATED, z_valid estimated cleanly
+        joint_res = estimate_measured_covariate_benchmarks(
+            frame,
+            covariate_specs=[
+                {"name": "x_sep", "type": "binary", "assessed_day_offset": 0},
+                {"name": "z_valid", "type": "binary", "assessed_day_offset": 0},
+            ],
+            treatment_vec=treat,
+            primary_event_vec=(event == 1).astype(np.float64),
+            competing_event_vec=(event == 2).astype(np.float64),
+            duration_vec=dur,
+            horizon_days=4.0,
+        )
+        self.assertIs(joint_res["measured_covariate_benchmarks_included"], True)
+        self.assertEqual([b["covariate"] for b in joint_res["measured_covariate_benchmarks"]], ["z_valid"])
+        self.assertEqual(
+            [(s["covariate"], s["reason_code"]) for s in joint_res["skipped_covariates"]],
+            [("x_sep", "COLLINEAR_OR_SEPARATED")],
+        )
+
+        # 3. Continuous quasi-separated competing-event covariate (no ridge fallback) -> skipped with COLLINEAR_OR_SEPARATED
+        x_cont_sep = np.where(event == 2, rng.uniform(5.0, 10.0, size=n), rng.uniform(-10.0, 0.0, size=n))
+        frame_cont = frame.assign(x_cont_sep=x_cont_sep)
+        cont_res = estimate_measured_covariate_benchmarks(
+            frame_cont,
+            covariate_specs=[
+                {"name": "x_cont_sep", "type": "continuous", "assessed_day_offset": 0},
+                {"name": "z_valid", "type": "binary", "assessed_day_offset": 0},
+            ],
+            treatment_vec=treat,
+            primary_event_vec=(event == 1).astype(np.float64),
+            competing_event_vec=(event == 2).astype(np.float64),
+            duration_vec=dur,
+            horizon_days=4.0,
+        )
+        self.assertIs(cont_res["measured_covariate_benchmarks_included"], True)
+        self.assertEqual([b["covariate"] for b in cont_res["measured_covariate_benchmarks"]], ["z_valid"])
+        self.assertEqual(
+            [(s["covariate"], s["reason_code"]) for s in cont_res["skipped_covariates"]],
+            [("x_cont_sep", "COLLINEAR_OR_SEPARATED")],
+        )
 
 if __name__ == "__main__":
     unittest.main()

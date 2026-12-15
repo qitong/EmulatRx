@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 from ._common import (
@@ -84,7 +85,7 @@ def _assert_cli_cohort_syn_ids(cohort_path: Path) -> None:
                     )
                 for col_idx, col_label in matched_id_cols:
                     val = str(row[col_idx]).strip()
-                    if not val.startswith("SYN-") or len(val) <= 4:
+                    if not re.fullmatch(r"SYN-[A-Za-z0-9_-]+", val):
                         raise ContractError(
                             "SYNTHETIC_INSTANCE_ONLY",
                             f"纯合成隔离实例拒绝非 SYN-* 受试者标识（列 {col_label}: {val!r}）。",
