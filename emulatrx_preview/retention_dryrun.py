@@ -1573,7 +1573,7 @@ def _validate_run_timestamps(
     state: str,
     eval_now_utc: datetime,
 ) -> tuple[datetime | None, str, str | None]:
-    """Validate ALL present timestamp fields in ``status.json`` for format, future skew, and ordering.
+    """Validate ALL present timestamp fields in ``status.json`` for format, future skew, ordering, and B2 completeness.
 
     Returns ``(anchor_dt, anchor_field_used, error_reason_code_or_None)``.
     """
@@ -1592,24 +1592,18 @@ def _validate_run_timestamps(
         parsed_ts[key] = dt
 
     if is_inflight:
-        if "queued_utc" in parsed_ts:
-            anchor_dt = parsed_ts["queued_utc"]
-            anchor_field = "status.queued_utc"
-        elif "started_utc" in parsed_ts:
-            anchor_dt = parsed_ts["started_utc"]
-            anchor_field = "status.started_utc"
-        else:
-            return None, "none", "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP"
+        anchor_hint = (
+            "status.queued_utc"
+            if "queued_utc" in parsed_ts
+            else ("status.started_utc" if "started_utc" in parsed_ts else "none")
+        )
     else:
-        if "finished_utc" not in parsed_ts:
-            return None, "none", "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
-        anchor_dt = parsed_ts["finished_utc"]
-        anchor_field = "status.finished_utc"
+        anchor_hint = "status.finished_utc" if "finished_utc" in parsed_ts else "none"
 
     # Every present persisted timestamp must be within +60s future clock-skew tolerance.
     for _k, dt in parsed_ts.items():
         if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
-            return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+            return None, anchor_hint, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
 
     # Enforce strict chronological ordering across all present lifecycle timestamps.
     ordered_pairs = (
@@ -1622,7 +1616,22 @@ def _validate_run_timestamps(
     for earlier_key, later_key in ordered_pairs:
         if earlier_key in parsed_ts and later_key in parsed_ts:
             if parsed_ts[later_key] < parsed_ts[earlier_key]:
-                return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+                return None, anchor_hint, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+
+    if is_inflight:
+        if "queued_utc" in parsed_ts:
+            anchor_dt = parsed_ts["queued_utc"]
+            anchor_field = "status.queued_utc"
+        elif "started_utc" in parsed_ts:
+            anchor_dt = parsed_ts["started_utc"]
+            anchor_field = "status.started_utc"
+        else:
+            return None, "none", "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP"
+    else:
+        if "queued_utc" not in parsed_ts or "finished_utc" not in parsed_ts:
+            return None, "none", "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
+        anchor_dt = parsed_ts["finished_utc"]
+        anchor_field = "status.finished_utc"
 
     return anchor_dt, anchor_field, None
 
@@ -1961,13 +1970,14 @@ def _evaluate_single_run(
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
     elif state in ("completed", "blocked") and handback_state == "acked":
-        decision = "WOULD_EVICT_TTL"
         if delta > float(terminal_ttl_seconds):
+            decision = "WOULD_EVICT_TTL"
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
         else:
+            decision = "KEEP_WITHIN_TTL"
             reason_code = "ACKED_ELIGIBLE_FOR_EVICTION"
-            est_reclaim = _format_utc_z(eval_now_utc)
+            est_reclaim = _format_utc_z(ttl_reclaim_dt)
     else:
         if delta > float(terminal_ttl_seconds):
             decision = "WOULD_EVICT_TTL"
@@ -2210,6 +2220,31 @@ def _evaluate_single_session(
                 "estimated_reclaim_utc": None,
                 "decision": "FAIL_CLOSED_SKIP",
                 "reason_code": "TIMESTAMP_CLOCK_SKEW_OR_FUTURE",
+            },
+        }
+
+    if any(req_key not in parsed_sess_by_key for req_key in SESSION_META_TIMESTAMP_KEYS):
+        return {
+            "_raw_id": session_id,
+            "_namespace": namespace,
+            "_anchor_dt": None,
+            "_is_anomaly": True,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "session",
+                "state": "unknown",
+                "handback_state": "not_applicable",
+                "anchor_field_used": "none",
+                "age_seconds": None,
+                "referenced_by_protected_run_count": ref_count,
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "FAIL_CLOSED_SKIP",
+                "reason_code": "MISSING_OR_INVALID_SESSION_TIMESTAMP",
             },
         }
 
@@ -3182,7 +3217,12 @@ def _scan_namespace_readonly(
     surviving_runs = [rw for rw in run_wrappers if rw["entry"]["decision"] not in EVICTION_DECISIONS]
     if len(surviving_runs) > SOFT_MAX_RUNS_PER_USER:
         excess_runs = len(surviving_runs) - SOFT_MAX_RUNS_PER_USER
-        soft_run_candidates = [rw for rw in deletable_runs if rw["entry"]["decision"] == "KEEP_WITHIN_TTL"]
+        soft_run_candidates = [
+            rw
+            for rw in deletable_runs
+            if rw["entry"]["decision"] == "KEEP_WITHIN_TTL"
+            and rw["entry"]["handback_state"] != "pending_ack"
+        ]
         for rw in soft_run_candidates[:excess_runs]:
             rw["entry"]["decision"] = "WOULD_EVICT_SOFT_QUOTA"
             rw["entry"]["reason_code"] = "SOFT_QUOTA_EVICTABLE_OLDEST"

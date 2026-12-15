@@ -10,7 +10,7 @@
 ## 1. 核心运行态规格与默认安全边界
 
 ### 1.1 168 小时（7 天）滚动留存窗口与防 24 小时误淘汰
-1. **服务运行态默认留存窗口**：`emulatrx_preview/tte_runner.py`（`DEFAULT_RUNTIME_RETENTION_SECONDS = 604800`）与 `compose.preview.yaml` 默认 `EMULATRX_RETENTION_SECONDS="604800"`（168 小时 = 7 天）。在整段 168 小时留存窗口内，在线状态查询、产物下载与分块导出（`_path` / `_session_path`）全程可读，不再因 24 小时 `st_mtime` 提前报 `404`。
+1. **服务运行态默认留存窗口**：`emulatrx_preview/tte_runner.py`（`DEFAULT_RUNTIME_RETENTION_SECONDS = 604800`）与 `compose.preview.yaml` 默认 `EMULATRX_RETENTION_SECONDS="604800"`（168 小时 = 7 天）。在整段 168 小时留存窗口内，在线状态查询、产物下载与分块导出（`_path` / `_session_path`）全程可读（即便已显式调用 `acknowledge_tte_handback` 收妥，亦保留满 168 小时而不提前按 TTL 淘汰，仅在单租户总运行数超 `100` 软配额时方可参与软配额淘汰），不再因 24 小时 `st_mtime` 或早期 ACK 提前报 `404`。
 2. **保留 `PR #46` 独立只读 CLI 4h 回退**：`emulatrx_preview/retention_dryrun.py` 与 `scripts/retention_dryrun.py` 维持纯只读零删盘（0 处 `rmtree`/`unlink`/`remove`/`rmdir` AST 调用），在未传入 `retention_seconds` 参数且未设置 `EMULATRX_RETENTION_SECONDS` 时继续回退 `DEFAULT_RETENTION_SECONDS = 14400`（4 小时），保障 `tests/test_tte_retention_dryrun_slice1.py` 13 项既有门禁 100% 不变。
 3. **动态硬天花板防冲突**：未显式指定 `EMULATRX_RETENTION_HARD_CEILING_SECONDS` 时，自动按 `hard_ceiling_seconds = 86400 if retention_seconds <= 14400 else max(86400, retention_seconds + 86400)` 计算（`168h` 下为 `691200s` = 192 小时 / 8 天；`4h` 参数化测试下仍为 `86400s` = 24 小时），绝不在 168h 模式下于第 24 小时提前强制淘汰。
 
@@ -21,7 +21,7 @@
    - `EMULATRX_DISABLE_STARTUP_PURGE`：继续默认 `"1"`（导入模块、容器启动、重启或回滚阶段 **0 次 `rmtree`/`unlink`**，仅将残留 `queued`/`running`/`adopting` 标记为 `interrupted` 并落盘 `finished_utc`）。
 2. **移除请求写路径跨租户同步清理**：彻底移除 `save_session_cohort`、`adopt_ccw_directory`、`start`、`start_simulated_cohort`、`start_user_cohort` 等 5 处用户请求写路径中的全局 `self.cleanup()`，以及全部 `shutil.rmtree(..., ignore_errors=True)` 静默吞异常调用。
 3. **每小时后台守护巡检**：在 `emulatrx_preview/app.py` 的 `lifespan` 中按 `EMULATRX_RETENTION_SWEEP_INTERVAL_SECONDS`（默认 `3600` 秒 = 1 小时；设为 `<= 0` 时关闭后台循环以供确定性单测使用）异步执行分租户持锁留存清理；在途 `queued`/`running`/`adopting` 任务 100% 受保护绝不删除。
-4. **零公网清理管理面暴露**：不新增任何 HTTP 或 MCP 清理路由；受控本机维护统一经由 `scripts/retention_cleanup.py`（CLI 默认 `--dry-run`，显式 `--apply` 执行审计清理，并支持显式一次性开关 `--purge-legacy-missing-timestamps` 清理升级前缺失持久化 UTC 且 `st_mtime > retention_seconds` 的历史演示目录）。
+4. **零公网清理管理面暴露**：不新增任何 HTTP 或 MCP 清理路由；受控本机维护统一经由 `scripts/retention_cleanup.py`（CLI 默认 `--dry-run`，显式 `--apply` 执行审计清理，并在非合成硬锁模式下支持显式一次性开关 `--purge-legacy-missing-timestamps` 清理升级前无损坏 JSON、无畸形/倒退时间戳且 `st_mtime >= retention_seconds` 的历史无时间戳演示目录；`EMULATRX_SYNTHETIC_INSTANCE_ONLY=1` 下严格禁用该开关并失败关闭）。
 
 ---
 
@@ -34,7 +34,7 @@
 2. **会话态 `session_meta.json` 与单次上传票据**：
    - 新建会话写入 `created_utc`、`updated_utc`、`last_referenced_utc`；更新备注、`save_session_pico_overrides` 及 `start_user_cohort` / `adopt_ccw_directory` 绑定 `run_id` 时原子刷新 `last_referenced_utc`；
    - `issue_upload_ticket` 仅签发 `0600` `upload_tickets/<ticket>.json`（含 `created_utc`、`expires_utc`、`expires_at`、`user_namespace`），**不再预先创建无 `session_meta.json` 的空 `sessions/<session_id>` 目录**；未消费超 `600s` 的过期票据纳入零 PII 审计回收（`EXPIRED_UPLOAD_TICKET_ORPHAN`）。
-3. **缺时间戳失败关闭**：正常运行态与 Dry-Run 下，凡缺失合法带时区 UTC ISO-8601 时间戳、未来时钟漂移 `> 60s` 或时间倒退的目录一律 `FAIL_CLOSED_SKIP`（零 `st_mtime` 猜测回退、零删除）。
+3. **缺时间戳失败关闭**：正常运行态与 Dry-Run 下，终态运行必须同时具备合法 `queued_utc` 与 `finished_utc`（`finished_utc >= queued_utc`），会话必须同时具备合法 `created_utc`、`updated_utc` 与 `last_referenced_utc`（`>= created_utc`）；任一必填持久化 UTC 字段缺失、畸形、未来时钟漂移 `> 60s` 或时间倒退的目录一律 `FAIL_CLOSED_SKIP`（零 `st_mtime` 猜测回退、零删除）。
 
 ---
 
@@ -49,9 +49,9 @@
 
 1. **同租户双锁（`threading.RLock` + 卷外 `fcntl.flock`）**：
    - 跨进程锁文件严格置于卷外 `EMULATRX_RETENTION_LOCK_DIR`（默认 `/tmp/emulatrx-retention-locks`，按 `sha256(runs_realpath + namespace).lock` 隔离，绝不在 `EMULATRX_RUNS_DIR` 内写 `.flock`）；
-   - 补齐 `get`、`get_session`、`read_artifact_snapshot`、`read_artifact`、Web 产物下载（`read_artifact_bytes`）与临床总报告路由（`read_executive_dossier_html`）的同租户共享锁保护，彻底消除读删竞态半截文件；锁获取超时立即 `LOCK_ACQUISITION_TIMEOUT` 停删（`0` 删除）。
+   - 补齐 `get`、`get_session`、`read_artifact_snapshot`、`read_artifact`、Web HTML 报告页渲染（`show_run` / `result_view`、`show_report`、`show_cohort`、`api_get_dual_run`、CCW 单主体轨迹页）、Web 产物下载（`read_artifact_bytes`）与临床总报告路由（`read_executive_dossier_html`）的同租户共享锁保护，彻底消除读删竞态半截文件或 `FileNotFoundError` `HTTP 500`；已淘汰对象统一干净返回 `HTTP 404`，锁获取超时立即 `LOCK_ACQUISITION_TIMEOUT` 停删（`0` 删除）。
 2. **开箱即用 `0600` 零 PII 审计先写后删（fail-closed）**：
-   - 审计目录 `EMULATRX_AUDIT_DIR` 默认置于卷外（`compose.preview.yaml` 为 `/data/tte_retention_audit`，未配置时为 `/tmp/emulatrx-retention-audit/<runs_hash>`，权限 `0700`），按日滚动 `retention_events-YYYY-MM-DD.jsonl`（权限 `0600`，30 天留存）；
+   - 审计目录 `EMULATRX_AUDIT_DIR` 严格置于 `EMULATRX_RUNS_DIR` 卷外（严禁指向 `<runs>/_audit` 或任何与 `EMULATRX_RUNS_DIR` 重叠路径；`compose.preview.yaml` 独立挂载 `${EMULATRX_HOST_AUDIT_DIR:-/opt/emulatrx-preview/retention-audit}:/var/lib/emulatrx-retention-audit` 并设为 `/var/lib/emulatrx-retention-audit`，未配置时为 `/tmp/emulatrx-retention-audit/<runs_hash>`，权限 `0700`），按日滚动 `retention_events-YYYY-MM-DD.jsonl`（权限 `0600`，30 天留存）；
    - 若显式配置 `EMULATRX_AUDIT_SALT_FILE`，严格校验非软链、`0400`/`0600` 私密权限与 `32..256` 可打印 ASCII 长度，不合规立即 `AUDIT_SALT_INVALID` 停删；若未显式配置 `EMULATRX_AUDIT_SALT_FILE`，自动在 `0700` `EMULATRX_AUDIT_DIR` 内原子持久化/复用 `0600` 32 字节随机十六进制 `.audit_salt`；
    - 任何物理 `rmtree`/`unlink` 或 `30m` 超时中断写状态前，必须先完成严格 7 字段白名单（`event_utc`、`policy_version`、`event_code`、`reason_code`、`tenant_hash`、`object_hash`、`object_type`）`0600` JSONL 追加与 `os.fsync`——审计或盐异常时 **100% 停删（`0` 次物理删除）**。
 3. **`:8602` 与 `:8614` 兼容守卫**：

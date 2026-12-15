@@ -320,6 +320,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_a1,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 session_id=sid_a1,
@@ -340,6 +341,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_b",
                 rid_b1,
                 state="completed",
+                queued_utc=t1h_s,
                 started_utc=t1h_s,
                 finished_utc=t1h_s,
                 session_id=sid_b1,
@@ -564,8 +566,8 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
             for idx, ns in enumerate(("default", "syn_tenant_a", "syn_tenant_b"), start=1):
                 sid = _hex32(idx * 10 + 1, "c")
                 rid = _hex32(idx * 10 + 2, "c")
-                _make_synthetic_session(runs_dir, ns, sid, updated_utc=t0_s)
-                _make_synthetic_run(runs_dir, ns, rid, state="completed", started_utc=t0_s, finished_utc=t0_s)
+                _make_synthetic_session(runs_dir, ns, sid, created_utc=t0_s, updated_utc=t0_s, last_referenced_utc=t0_s)
+                _make_synthetic_run(runs_dir, ns, rid, state="completed", queued_utc=t0_s, started_utc=t0_s, finished_utc=t0_s)
 
             tickets_dir = runs_dir / "upload_tickets"
             tickets_dir.mkdir(mode=0o700)
@@ -685,6 +687,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 sid_ref,
                 created_utc=_iso_z(T0_UTC),
                 updated_utc=_iso_z(T0_UTC),
+                last_referenced_utc=_iso_z(T0_UTC),
                 run_ids=[rid_unacked],
             )
             # Protected inflight run (< 30m before eval_dt = t0+120m -> queued at t0+95m, but even if oldest mtime t0!).
@@ -703,6 +706,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_unacked,
                 state="completed",
+                queued_utc=_iso_z(T0_UTC),
                 started_utc=_iso_z(T0_UTC),
                 finished_utc=_iso_z(T0_UTC + timedelta(minutes=1)),
                 session_id=sid_ref,
@@ -720,6 +724,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                     "syn_tenant_a",
                     rid,
                     state="failed",
+                    queued_utc=_iso_z(T0_UTC),
                     started_utc=_iso_z(T0_UTC),
                     finished_utc=fin_s,
                 )
@@ -730,17 +735,33 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 sid = _hex32(500 + idx, "e")
                 deletable_sids.append(sid)
                 upd_s = _iso_z(T0_UTC + timedelta(minutes=5 + idx))
-                _make_synthetic_session(runs_dir_a, "syn_tenant_a", sid, updated_utc=upd_s)
+                _make_synthetic_session(
+                    runs_dir_a,
+                    "syn_tenant_a",
+                    sid,
+                    created_utc=upd_s,
+                    updated_utc=upd_s,
+                    last_referenced_utc=upd_s,
+                )
 
             # Neighbor syn_tenant_b with 1 run + 1 session (zero cross-tenant impact).
-            _make_synthetic_session(runs_dir_a, "syn_tenant_b", _hex32(901, "b"), updated_utc=_iso_z(T0_UTC + timedelta(minutes=10)))
+            b_ts = _iso_z(T0_UTC + timedelta(minutes=10))
+            _make_synthetic_session(
+                runs_dir_a,
+                "syn_tenant_b",
+                _hex32(901, "b"),
+                created_utc=b_ts,
+                updated_utc=b_ts,
+                last_referenced_utc=b_ts,
+            )
             _make_synthetic_run(
                 runs_dir_a,
                 "syn_tenant_b",
                 _hex32(902, "b"),
                 state="completed",
+                queued_utc=_iso_z(T0_UTC),
                 started_utc=_iso_z(T0_UTC),
-                finished_utc=_iso_z(T0_UTC + timedelta(minutes=10)),
+                finished_utc=b_ts,
             )
 
             rep_a = evaluate_retention_dryrun(
@@ -783,7 +804,14 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
             for s_idx in range(80):
                 sid = _hex32(1000 + s_idx, "f")
                 prot_sids.append(sid)
-                _make_synthetic_session(runs_dir_b, "syn_tenant_a", sid, created_utc=_iso_z(T0_UTC), updated_utc=_iso_z(T0_UTC))
+                _make_synthetic_session(
+                    runs_dir_b,
+                    "syn_tenant_a",
+                    sid,
+                    created_utc=_iso_z(T0_UTC),
+                    updated_utc=_iso_z(T0_UTC),
+                    last_referenced_utc=_iso_z(T0_UTC),
+                )
 
             for r_idx in range(4):
                 rid = _hex32(2000 + r_idx, "f")
@@ -802,13 +830,22 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                     "syn_tenant_a",
                     rid,
                     state="completed",
+                    queued_utc=_iso_z(T0_UTC),
                     started_utc=_iso_z(T0_UTC),
                     finished_utc=_iso_z(T0_UTC + timedelta(minutes=5)),
                     session_id=linked_sid,
                     acked=False,
                 )
 
-            _make_synthetic_session(runs_dir_b, "syn_tenant_b", _hex32(3001, "b"), updated_utc=_iso_z(T0_UTC + timedelta(minutes=5)))
+            b5_ts = _iso_z(T0_UTC + timedelta(minutes=5))
+            _make_synthetic_session(
+                runs_dir_b,
+                "syn_tenant_b",
+                _hex32(3001, "b"),
+                created_utc=b5_ts,
+                updated_utc=b5_ts,
+                last_referenced_utc=b5_ts,
+            )
 
             rep_b = evaluate_retention_dryrun(
                 runs_dir_b,
@@ -848,6 +885,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_dl_no_ack,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 acked=False,
@@ -858,6 +896,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_early_ack,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 acked=True,
@@ -868,6 +907,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_24h_cap,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 acked=False,
@@ -899,7 +939,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1) At t0 + 31m: rid_early_ack is ACKED_ELIGIBLE_FOR_EVICTION with estimated_reclaim_utc;
+            # 1) At t0 + 31m: rid_early_ack stays KEEP_WITHIN_TTL (ACKED_ELIGIBLE_FOR_EVICTION for soft quota, NOT evicted before TTL!);
             #    rid_dl_no_ack remains pending_ack & KEEP_PROTECTED; ticket (>600s) is EXPIRED_UPLOAD_TICKET_ORPHAN.
             rep_31m = evaluate_retention_dryrun(
                 runs_dir,
@@ -911,9 +951,9 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
             idx_31m = self._index_objects(rep_31m)
             early_obj = idx_31m[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "run", rid_early_ack)]
             self.assertEqual(early_obj["handback_state"], "acked")
-            self.assertEqual(early_obj["decision"], "WOULD_EVICT_TTL")
+            self.assertEqual(early_obj["decision"], "KEEP_WITHIN_TTL")
             self.assertEqual(early_obj["reason_code"], "ACKED_ELIGIBLE_FOR_EVICTION")
-            self.assertIsNotNone(early_obj["estimated_reclaim_utc"])
+            self.assertEqual(early_obj["estimated_reclaim_utc"], _iso_z(T0_UTC + timedelta(hours=4)))
 
             no_ack_31m = idx_31m[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "run", rid_dl_no_ack)]
             self.assertEqual(no_ack_31m["handback_state"], "pending_ack")
@@ -949,6 +989,9 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
             no_ack_4h01s = self._index_objects(rep_4h01s)[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "run", rid_dl_no_ack)]
             self.assertEqual(no_ack_4h01s["decision"], "WOULD_EVICT_TTL")
             self.assertEqual(no_ack_4h01s["reason_code"], "EXPIRED_4H_TERMINAL_TTL")
+            early_4h01s = self._index_objects(rep_4h01s)[hash_object(FIXED_TEST_SALT, "syn_tenant_a", "run", rid_early_ack)]
+            self.assertEqual(early_4h01s["decision"], "WOULD_EVICT_TTL")
+            self.assertEqual(early_4h01s["reason_code"], "EXPIRED_4H_TERMINAL_TTL")
 
             # 3) Refresh rid_24h_cap st_mtime to t0 + 20h; verify 23h59m vs 24h + 1s unresettable hard ceiling.
             mtime_20h = (T0_UTC + timedelta(hours=20)).timestamp()
@@ -1248,6 +1291,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 _hex32(1, "3"),
                 state="completed",
+                queued_utc=_iso_z(T0_UTC),
                 started_utc=_iso_z(T0_UTC),
                 finished_utc=_iso_z(T0_UTC),
             )
@@ -1410,6 +1454,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_a",
                 rid_race,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 acked=True,
@@ -1420,6 +1465,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                 "syn_tenant_b",
                 rid_b_ok,
                 state="completed",
+                queued_utc=t0_s,
                 started_utc=t0_s,
                 finished_utc=t0_s,
                 acked=False,

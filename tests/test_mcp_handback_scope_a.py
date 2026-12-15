@@ -262,7 +262,15 @@ class HandbackScopeATests(unittest.TestCase):
         first_session = self.runner._sessions_parent("tte1") / ("a" * 32)
         first_session.mkdir()
         (first_session / "session_meta.json").write_text(
-            json.dumps({"session_id": first_session.name, "user_namespace": "tte1", "created_utc": t0_iso, "updated_utc": t0_iso}),
+            json.dumps(
+                {
+                    "session_id": first_session.name,
+                    "user_namespace": "tte1",
+                    "created_utc": t0_iso,
+                    "updated_utc": t0_iso,
+                    "last_referenced_utc": t0_iso,
+                }
+            ),
             encoding="utf-8",
         )
         old = time.time() - 1000
@@ -274,10 +282,18 @@ class HandbackScopeATests(unittest.TestCase):
         referenced_status["queued_utc"] = "2026-12-15T00:06:00Z"
         self.runner._write_status(referenced_path, referenced_status)
 
+        acked_fresh_id, acked_fresh_path = self.make_run()
+        st_fresh = self.runner._status(acked_fresh_path)
+        st_fresh["queued_utc"] = "2026-12-15T00:01:00Z"
+        st_fresh["finished_utc"] = "2026-12-15T00:02:00Z"
+        self.runner._write_status(acked_fresh_path, st_fresh)
+        fresh_man = self.bound("tte1", self.runner.artifact_manifest, acked_fresh_id)
+        self.bound("tte1", self.runner.acknowledge_handback, acked_fresh_id, manifest_sha256=fresh_man["manifest_sha256"], client_saved_confirmed=True)
+
         evictable_run_id, evictable_run_path = self.make_run()
         st_ev = self.runner._status(evictable_run_path)
-        st_ev["queued_utc"] = "2026-12-15T00:01:00Z"
-        st_ev["finished_utc"] = "2026-12-15T00:02:00Z"
+        st_ev["queued_utc"] = "2026-12-07T00:01:00Z"
+        st_ev["finished_utc"] = "2026-12-07T00:02:00Z"
         self.runner._write_status(evictable_run_path, st_ev)
         ev_man = self.bound("tte1", self.runner.artifact_manifest, evictable_run_id)
         self.bound("tte1", self.runner.acknowledge_handback, evictable_run_id, manifest_sha256=ev_man["manifest_sha256"], client_saved_confirmed=True)
@@ -285,7 +301,15 @@ class HandbackScopeATests(unittest.TestCase):
         evictable_sess = self.runner._sessions_parent("tte1") / ("b" * 32)
         evictable_sess.mkdir()
         (evictable_sess / "session_meta.json").write_text(
-            json.dumps({"session_id": evictable_sess.name, "user_namespace": "tte1", "created_utc": "2026-12-07T00:00:00Z", "updated_utc": "2026-12-07T00:00:00Z"}),
+            json.dumps(
+                {
+                    "session_id": evictable_sess.name,
+                    "user_namespace": "tte1",
+                    "created_utc": "2026-12-07T00:00:00Z",
+                    "updated_utc": "2026-12-07T00:00:00Z",
+                    "last_referenced_utc": "2026-12-07T00:00:00Z",
+                }
+            ),
             encoding="utf-8",
         )
         other_rid, other_rpath = self.make_run(ns="tte2")
@@ -304,6 +328,7 @@ class HandbackScopeATests(unittest.TestCase):
         self.assertTrue(oldest_path.exists())
         self.assertTrue(first_session.exists())
         self.assertTrue(referenced_path.exists(), referenced_id)
+        self.assertTrue(acked_fresh_path.exists(), acked_fresh_id)
         self.assertFalse(evictable_run_path.exists())
         self.assertFalse(evictable_sess.exists())
         self.assertTrue(other_rpath.exists(), other_rid)

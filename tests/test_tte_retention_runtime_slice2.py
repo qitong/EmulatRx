@@ -56,6 +56,7 @@ from emulatrx_preview.isolation_guard import (
 )
 from emulatrx_preview.retention_dryrun import (
     DEFAULT_RETENTION_SECONDS,
+    compute_scope_a_handback_state_readonly,
     evaluate_retention_dryrun,
     hash_object,
     hash_tenant,
@@ -71,6 +72,7 @@ from emulatrx_preview.tte_runner import (
     TTERunner,
     create_out_of_volume_tenant_snapshot,
     evaluate_or_apply_retention,
+    resolve_audit_dir,
     retention_cleanup_cli_main,
     verify_out_of_volume_tenant_snapshot,
 )
@@ -212,18 +214,28 @@ def _seed_synthetic_run(
     (rdir / "status.json").write_bytes((json.dumps(status, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
 
     if acked_utc is not None and state in ("completed", "blocked"):
-        runner = TTERunner(runs_root, clock_fn=lambda: datetime.fromisoformat(acked_utc.replace("Z", "+00:00")))
-        tok = CURRENT_USER_NAMESPACE.set(namespace)
+        _hb_state, manifest_sha = compute_scope_a_handback_state_readonly(rdir, run_id, namespace, status)
+        assert manifest_sha is not None
+        receipt: dict[str, object] = {
+            "run_id": run_id,
+            "user_namespace": namespace,
+            "manifest_sha256": manifest_sha,
+            "client_saved_confirmed": True,
+            "verified_artifact_count": None,
+            "client_note": client_note,
+            "acked_utc": acked_utc,
+        }
+        body_bytes = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        receipt["ack_receipt_sha256"] = hashlib.sha256(body_bytes).hexdigest()
+        ack_path = rdir / "handback_ack.json"
+        fd = os.open(ack_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            man = runner.artifact_manifest(run_id)
-            runner.acknowledge_handback(
-                run_id,
-                manifest_sha256=man["manifest_sha256"],
-                client_saved_confirmed=True,
-                client_note=client_note,
+            os.write(
+                fd,
+                (json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"),
             )
         finally:
-            CURRENT_USER_NAMESPACE.reset(tok)
+            os.close(fd)
     return rdir
 
 
@@ -624,7 +636,7 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
                     break
         self.assertEqual(self._bound("syn_user_a", runner.get_handback_status, rid_dl_no_ack)["handback_state"], "pending_ack")
 
-        # Explicit ACK on rid_early_ack at t0 + 10m returns estimated_reclaim_utc and makes next cycle evictable.
+        # Explicit ACK on rid_early_ack at t0 + 10m returns full TTL estimated_reclaim_utc (t0 + 4h) and does NOT bypass TTL!
         clock.set_to(T0_UTC + timedelta(minutes=10))
         man_early = self._bound("syn_user_a", runner.artifact_manifest, rid_early_ack)
         ack_receipt = self._bound(
@@ -634,11 +646,11 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
             manifest_sha256=man_early["manifest_sha256"],
             client_saved_confirmed=True,
         )
-        self.assertEqual(ack_receipt["estimated_reclaim_utc"], _iso_z(T0_UTC + timedelta(minutes=10)))
+        self.assertEqual(ack_receipt["estimated_reclaim_utc"], _iso_z(T0_UTC + timedelta(hours=4)))
 
         # At t0 + 30m + 1s:
         # - rid_inflight transitions running -> interrupted with persisted finished_utc and INFLIGHT_MARKED_INTERRUPTED audit (NOT deleted!)
-        # - rid_early_ack is evicted (EVICTED_TTL / ACKED_ELIGIBLE_FOR_EVICTION)
+        # - rid_early_ack (<4h TTL, even though ACKed) stays online readable (NOT deleted before TTL!)
         # - rid_24h is force-evicted (FORCED_EVICTION / HARD_CAP_24H_FORCED_EVICTION)
         # - rid_dl_no_ack (<4h pending_ack) is KEEP_PROTECTED!
         eval_30m = T0_UTC + timedelta(minutes=30, seconds=1)
@@ -646,14 +658,23 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         rep = runner.cleanup(namespace="syn_user_a")
         assert rep is not None
         self.assertEqual(rep["summary"]["actual_interrupted_count"], 1)
-        self.assertEqual(rep["summary"]["actual_deleted_count"], 2)
+        self.assertEqual(rep["summary"]["actual_deleted_count"], 1)
         self.assertTrue(rdir_inf.is_dir())
         st_inf = json.loads((rdir_inf / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st_inf["state"], "interrupted")
         self.assertEqual(st_inf["finished_utc"], _iso_z(eval_30m))
         self.assertTrue(rdir_no_ack.is_dir())
-        self.assertFalse(rdir_early_ack.exists())
+        self.assertTrue(rdir_early_ack.is_dir())
         self.assertFalse(rdir_24h.exists())
+
+        # Advance past 4h TTL (t0 + 4h + 1s): rid_early_ack and rid_dl_no_ack are now evicted via EVICTED_TTL!
+        clock.set_to(T0_UTC + timedelta(hours=4, seconds=1))
+        rep_4h = runner.cleanup(namespace="syn_user_a")
+        assert rep_4h is not None
+        self.assertEqual(rep_4h["summary"]["actual_deleted_count"], 2)
+        self.assertFalse(rdir_early_ack.exists())
+        self.assertFalse(rdir_no_ack.exists())
+        self.assertTrue(rdir_inf.is_dir())
 
         events = [
             json.loads(ln)
@@ -726,9 +747,14 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         rep_soft = runner.cleanup(namespace="syn_user_a")
         assert rep_soft is not None
         self.assertEqual(rep_soft["summary"]["protected_eviction_candidates"], 0)
+        self.assertEqual(rep_soft["summary"]["actual_deleted_count"], 2)
         self.assertTrue(rdir_inf.is_dir())
         self.assertTrue(rdir_unacked.is_dir())
         self.assertTrue(sdir_ref.is_dir())
+        # Oldest acked run was evicted by 100-run soft quota (101 -> 100), while remaining 98 acked runs stay online!
+        self.assertFalse(acked_run_dirs[0].exists())
+        self.assertTrue(acked_run_dirs[1].is_dir())
+        self.assertTrue(acked_run_dirs[-1].is_dir())
         # Oldest unprotected session was evicted by 60-session soft quota (61 -> 60).
         self.assertFalse(unreferenced_sess_dirs[0].exists())
         self.assertTrue(unreferenced_sess_dirs[-1].is_dir())
@@ -739,7 +765,14 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         runner_cap = TTERunner(runs_dir_b, clock_fn=clock)
         for idx in range(HARD_PROTECTED_MAX_SESSIONS_PER_USER):
             sid = _hex32(100 + idx, "7")
-            _seed_synthetic_session(runs_dir_b, "syn_user_a", sid, created_utc=t0_s, updated_utc=t0_s)
+            _seed_synthetic_session(
+                runs_dir_b,
+                "syn_user_a",
+                sid,
+                created_utc=t0_s,
+                updated_utc=t0_s,
+                last_referenced_utc=t0_s,
+            )
         for idx in range(HARD_PROTECTED_MAX_RUNS_PER_USER):
             rid = _hex32(100 + idx, "8")
             linked_sid = _hex32(100 + idx, "7") if idx < HARD_PROTECTED_MAX_SESSIONS_PER_USER else None
@@ -848,8 +881,8 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         self.assertTrue(rdir_skew.is_dir())
         self.assertTrue(sdir_no_meta.is_dir())
 
-        # 4) Explicit CLI opt-in --purge-legacy-missing-timestamps evicts ONLY ancient missing-timestamp dirs
-        #    while keeping clock-skewed anomalies untouched!
+        # 4) Explicit CLI opt-in --purge-legacy-missing-timestamps evicts ONLY genuinely missing-timestamp dirs
+        #    while keeping malformed-timestamp (rdir_bad_iso) and clock-skewed (rdir_skew) anomalies untouched!
         rc_opt, out_opt, err_opt = self._run_cleanup_cli(
             [
                 "--apply",
@@ -864,10 +897,10 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         )
         self.assertEqual(rc_opt, 0, err_opt)
         rep_opt = json.loads(out_opt)
-        self.assertGreaterEqual(rep_opt["summary"]["actual_deleted_count"], 3)
+        self.assertEqual(rep_opt["summary"]["actual_deleted_count"], 2)
         self.assertFalse(rdir_no_fin.exists())
-        self.assertFalse(rdir_bad_iso.exists())
         self.assertFalse(sdir_no_meta.exists())
+        self.assertTrue(rdir_bad_iso.is_dir())
         self.assertTrue(rdir_skew.is_dir())
 
     def test_07_auto_salt_out_of_box_vs_explicit_bad_salt_readonly_audit_pause_dryrun_symlink_and_zero_pii(self) -> None:
@@ -1081,7 +1114,14 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
     def test_10_out_of_volume_tenant_snapshot_roundtrip_and_tamper_fail_closed(self) -> None:
         t0_s = _iso_z(T0_UTC)
         _seed_synthetic_run(self.runs_dir, "syn_user_a", _hex32(1, "b"), state="completed", queued_utc=t0_s, finished_utc=t0_s)
-        _seed_synthetic_session(self.runs_dir, "syn_user_a", _hex32(2, "b"), created_utc=t0_s, updated_utc=t0_s)
+        _seed_synthetic_session(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(2, "b"),
+            created_utc=t0_s,
+            updated_utc=t0_s,
+            last_referenced_utc=t0_s,
+        )
 
         archive_path = self.base / "snap_user_a.tar.gz"
         receipt_path = self.base / "snap_user_a.receipt.json"
@@ -1297,7 +1337,14 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
         now_utc = datetime.now(timezone.utc).replace(microsecond=0)
         now_s = _iso_z(now_utc)
         for idx in range(HARD_PROTECTED_MAX_SESSIONS_PER_USER):
-            _seed_synthetic_session(self.runs_dir, "syn_user_a", _hex32(idx, "d"), created_utc=now_s, updated_utc=now_s)
+            _seed_synthetic_session(
+                self.runs_dir,
+                "syn_user_a",
+                _hex32(idx, "d"),
+                created_utc=now_s,
+                updated_utc=now_s,
+                last_referenced_utc=now_s,
+            )
         for idx in range(HARD_PROTECTED_MAX_RUNS_PER_USER):
             _seed_synthetic_run(
                 self.runs_dir,
@@ -1429,6 +1476,557 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
                     json={"sample_id": "t2dm_cv_carolina"},
                 )
                 self.assertEqual(r_sess_b.status_code, 200, r_sess_b.text)
+
+    def test_13_codex_b1_ack_preserves_168h_retention_window(self) -> None:
+        """Codex Round-1 B1: Run ACKed at +1h and swept at +72h (<168h) performs 0 deletions and stays readable; swept at +168h+60s is deleted & audited."""
+        clock = FakeClock(T0_UTC)
+        t0_s = _iso_z(T0_UTC)
+        rid = _hex32(1301, "a")
+        rdir = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            rid,
+            state="completed",
+            queued_utc=t0_s,
+            finished_utc=t0_s,
+        )
+        runner = TTERunner(self.runs_dir, clock_fn=clock)
+
+        # Explicitly ACK at +1h.
+        clock.set_to(T0_UTC + timedelta(hours=1))
+        manifest = self._bound("syn_user_a", runner.artifact_manifest, rid)
+        ack_res = self._bound(
+            "syn_user_a",
+            runner.acknowledge_handback,
+            rid,
+            manifest_sha256=manifest["manifest_sha256"],
+            client_saved_confirmed=True,
+        )
+        self.assertEqual(ack_res["handback_state"], "acked")
+        self.assertEqual(ack_res["estimated_reclaim_utc"], _iso_z(T0_UTC + timedelta(hours=168)))
+
+        # Sweep at +72h (<168h) via both dry-run and runtime Apply: 0 deletions, run stays online readable!
+        t_72h = T0_UTC + timedelta(hours=72)
+        clock.set_to(t_72h)
+        dry_72h = evaluate_retention_dryrun(
+            self.runs_dir,
+            namespace="syn_user_a",
+            now_utc=_iso_z(t_72h),
+            retention_seconds=604800,
+            env=dict(os.environ),
+        )
+        self.assertEqual(dry_72h["summary"]["would_evict_ttl_count"], 0)
+        self.assertEqual(dry_72h["summary"]["keep_within_ttl_count"], 1)
+        self.assertEqual(dry_72h["objects"][0]["decision"], "KEEP_WITHIN_TTL")
+
+        rep_72h = runner.cleanup(namespace="syn_user_a")
+        assert rep_72h is not None
+        self.assertEqual(rep_72h["summary"]["actual_deleted_count"], 0)
+        self.assertEqual(rep_72h["summary"]["audit_events_written"], 0)
+        self.assertTrue(rdir.is_dir())
+        got_72h = self._bound("syn_user_a", runner.get, rid)
+        self.assertEqual(got_72h["state"], "completed")
+        raw_dossier, _, _ = self._bound("syn_user_a", runner.read_artifact_bytes, rid, "clinician_executive_dossier.html")
+        self.assertIn(b"synthetic dossier", raw_dossier)
+
+        # Sweep at +168h + 60s: deleted and audited!
+        clock.set_to(T0_UTC + timedelta(hours=168, seconds=60))
+        rep_168h = runner.cleanup(namespace="syn_user_a")
+        assert rep_168h is not None
+        self.assertEqual(rep_168h["summary"]["actual_deleted_count"], 1)
+        self.assertEqual(rep_168h["summary"]["audit_events_written"], 1)
+        self.assertFalse(rdir.exists())
+        with self.assertRaises(ContractError) as nf_ctx:
+            self._bound("syn_user_a", runner.get, rid)
+        self.assertEqual(nf_ctx.exception.code, "RUN_NOT_FOUND")
+        events = [
+            json.loads(ln)
+            for ln in (self.audit_dir / "retention_events.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event_code"], "EVICTED_TTL")
+
+    def test_14_codex_b2_partial_b2_timestamps_fail_closed_skip(self) -> None:
+        """Codex Round-1 B2: 9-day-old run with only finished_utc and 9-day-old session with only created_utc both yield FAIL_CLOSED_SKIP with 0 deletions."""
+        clock = FakeClock(T0_UTC + timedelta(days=9))
+        t0_s = _iso_z(T0_UTC)
+        ancient_mtime = (T0_UTC - timedelta(days=20)).timestamp()
+
+        # 1) 9-day-old run with finished_utc ONLY (missing queued_utc).
+        rdir_only_fin = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1401, "b"),
+            state="completed",
+            queued_utc=None,
+            finished_utc=t0_s,
+        )
+        # 2) 9-day-old session with created_utc ONLY (missing updated_utc and last_referenced_utc).
+        sdir_only_created = _seed_synthetic_session(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1402, "b"),
+            created_utc=t0_s,
+            updated_utc=None,
+            last_referenced_utc=None,
+        )
+        # 3) 9-day-old session missing ONLY last_referenced_utc.
+        sdir_no_last_ref = _seed_synthetic_session(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1403, "b"),
+            created_utc=t0_s,
+            updated_utc=t0_s,
+            last_referenced_utc=None,
+        )
+        for p in (rdir_only_fin, sdir_only_created, sdir_no_last_ref):
+            os.utime(p, (ancient_mtime, ancient_mtime))
+
+        runner = TTERunner(self.runs_dir, clock_fn=clock)
+        rep = runner.cleanup(namespace="syn_user_a")
+        assert rep is not None
+        self.assertEqual(rep["gate_verdict"], "FAIL_CLOSED_BLOCKED")
+        self.assertEqual(rep["summary"]["fail_closed_anomalies"], 3)
+        self.assertEqual(rep["summary"]["actual_deleted_count"], 0)
+        for obj in rep["objects"]:
+            self.assertEqual(obj["decision"], "FAIL_CLOSED_SKIP")
+        self.assertTrue(rdir_only_fin.is_dir())
+        self.assertTrue(sdir_only_created.is_dir())
+        self.assertTrue(sdir_no_last_ref.is_dir())
+
+    def test_15_codex_b3_legacy_purge_blocked_under_synthetic_hardlock_and_malformed_timestamps(self) -> None:
+        """Codex Round-1 B3: --purge-legacy-missing-timestamps fails closed under EMULATRX_SYNTHETIC_INSTANCE_ONLY=1 and never deletes malformed timestamps or corrupt JSON."""
+        ancient_mtime = (T0_UTC - timedelta(days=30)).timestamp()
+        eval_day10 = _iso_z(T0_UTC + timedelta(days=10))
+
+        # Part A: Synthetic hardlock (EMULATRX_SYNTHETIC_INSTANCE_ONLY=1) blocks legacy purge in both CLI and Python API with 0 deletions!
+        synth_vol = self.base / "synth_b3_vol"
+        synth_vol.mkdir(mode=0o700)
+        rdir_synth_legacy = _seed_synthetic_run(
+            synth_vol,
+            "default",
+            _hex32(1501, "c"),
+            state="completed",
+            queued_utc=None,
+            finished_utc=None,
+        )
+        os.utime(rdir_synth_legacy, (ancient_mtime, ancient_mtime))
+        synth_env = {
+            "EMULATRX_RUNS_DIR": str(synth_vol),
+            "EMULATRX_AUDIT_DIR": str(self.base / "synth_b3_audit"),
+            "EMULATRX_RETENTION_LOCK_DIR": str(self.base / "synth_b3_locks"),
+            "EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1",
+            "EMULATRX_DISABLE_STARTUP_PURGE": "1",
+            "EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME": "1",
+        }
+        for flag_mode in ("--apply", "--dry-run"):
+            rc_syn, _out_syn, err_syn = self._run_cleanup_cli(
+                [
+                    flag_mode,
+                    "--runs-dir",
+                    str(synth_vol),
+                    "--namespace",
+                    "default",
+                    "--now-utc",
+                    eval_day10,
+                    "--purge-legacy-missing-timestamps",
+                ],
+                env=synth_env,
+            )
+            self.assertEqual(rc_syn, 2)
+            self.assertEqual(json.loads(err_syn)["error_code"], "SYNTHETIC_INSTANCE_ONLY")
+            self.assertTrue(rdir_synth_legacy.is_dir())
+
+        with self.assertRaises(RetentionCleanupError) as py_syn_ctx:
+            evaluate_or_apply_retention(
+                synth_vol,
+                apply=True,
+                namespace="default",
+                now_utc=eval_day10,
+                purge_legacy_missing_timestamps=True,
+                env=synth_env,
+            )
+        self.assertEqual(py_syn_ctx.exception.code, "SYNTHETIC_INSTANCE_ONLY")
+        self.assertTrue(rdir_synth_legacy.is_dir())
+
+        # Part B: Under :8602 mode (EMULATRX_SYNTHETIC_INSTANCE_ONLY=0), malformed timestamps & corrupt JSON remain FAIL_CLOSED_SKIP (0 deletions),
+        # while genuinely timestamp-less >168h legacy dir IS purged with audit.
+        rdir_bad_ts = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1502, "c"),
+            state="completed",
+            queued_utc=None,
+            finished_utc="bad-ts",
+        )
+        rdir_corrupt_json = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1503, "c"),
+            state="completed",
+        )
+        (rdir_corrupt_json / "status.json").write_text("{corrupt-json\n", encoding="utf-8")
+
+        sdir_bad_ts = _seed_synthetic_session(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1504, "c"),
+            created_utc="not-a-date",
+        )
+        rdir_genuine_legacy = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1505, "c"),
+            state="completed",
+            queued_utc=None,
+            finished_utc=None,
+        )
+        sdir_genuine_legacy = _seed_synthetic_session(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1506, "c"),
+            created_utc=None,
+            updated_utc=None,
+            last_referenced_utc=None,
+        )
+        for p in (rdir_bad_ts, rdir_corrupt_json, sdir_bad_ts, rdir_genuine_legacy, sdir_genuine_legacy):
+            os.utime(p, (ancient_mtime, ancient_mtime))
+
+        rc_8602, out_8602, err_8602 = self._run_cleanup_cli(
+            [
+                "--apply",
+                "--runs-dir",
+                str(self.runs_dir),
+                "--namespace",
+                "syn_user_a",
+                "--now-utc",
+                eval_day10,
+                "--purge-legacy-missing-timestamps",
+            ],
+            env={"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "0"},
+        )
+        self.assertEqual(rc_8602, 0, err_8602)
+        rep_8602 = json.loads(out_8602)
+        self.assertEqual(rep_8602["summary"]["actual_deleted_count"], 2)
+        self.assertEqual(rep_8602["summary"]["fail_closed_anomalies"], 3)
+        self.assertTrue(rdir_bad_ts.is_dir())
+        self.assertTrue(rdir_corrupt_json.is_dir())
+        self.assertTrue(sdir_bad_ts.is_dir())
+        self.assertFalse(rdir_genuine_legacy.exists())
+        self.assertFalse(sdir_genuine_legacy.exists())
+
+    def test_16_codex_b4_audit_dir_inside_or_overlapping_runs_dir_fails_closed(self) -> None:
+        """Codex Round-1 B4: EMULATRX_AUDIT_DIR=<runs>/_audit or any overlapping path fails closed with 0 deletions and 0 files created in <runs>."""
+        t0_s = _iso_z(T0_UTC)
+        eval_day9 = _iso_z(T0_UTC + timedelta(days=9))
+        rdir_exp = _seed_synthetic_run(
+            self.runs_dir,
+            "syn_user_a",
+            _hex32(1601, "d"),
+            state="completed",
+            queued_utc=t0_s,
+            finished_utc=t0_s,
+        )
+        snap_before = _snapshot_tree(self.runs_dir)
+
+        for overlapping_audit in (
+            self.runs_dir / "_audit",
+            self.runs_dir / "nested" / "_audit",
+            self.runs_dir,
+            self.base,  # ancestor of self.runs_dir
+        ):
+            rc, _out, err = self._run_cleanup_cli(
+                [
+                    "--apply",
+                    "--runs-dir",
+                    str(self.runs_dir),
+                    "--all-namespaces",
+                    "--now-utc",
+                    eval_day9,
+                ],
+                env={"EMULATRX_AUDIT_DIR": str(overlapping_audit)},
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err)["error_code"], "AUDIT_DIR_INVALID")
+            self.assertTrue(rdir_exp.is_dir())
+            self.assertFalse((self.runs_dir / "_audit").exists())
+            self.assertEqual(snap_before, _snapshot_tree(self.runs_dir))
+
+    def test_17_codex_b5_compose_preview_audit_mount_strictly_disjoint_from_data_volume(self) -> None:
+        """Codex Round-1 B5: compose.preview.yaml mounts EMULATRX_AUDIT_DIR outside /data from a separate host path disjoint from /opt/emulatrx-preview/data."""
+        dockerfile_txt = (REPO_ROOT / "Dockerfile.preview").read_text(encoding="utf-8")
+        self.assertIn("EMULATRX_RUNS_DIR=/data/tte", dockerfile_txt)
+
+        compose_lines = (REPO_ROOT / "compose.preview.yaml").read_text(encoding="utf-8").splitlines()
+        env_map: dict[str, str] = {}
+        volumes_list: list[str] = []
+        section: str | None = None
+        for raw_ln in compose_lines:
+            stripped = raw_ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+            if indent == 4 and stripped.endswith(":"):
+                section = stripped[:-1]
+                continue
+            if indent <= 4 and not stripped.startswith("-"):
+                section = None
+            if section == "environment" and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                env_map[k.strip()] = v.strip().strip('"').strip("'")
+            elif section == "volumes" and stripped.startswith("- "):
+                volumes_list.append(stripped[2:].strip().strip('"').strip("'"))
+
+        self.assertIn("EMULATRX_AUDIT_DIR", env_map)
+        container_audit_dir = Path(env_map["EMULATRX_AUDIT_DIR"])
+        container_data_dir = Path("/data")
+        container_runs_dir = Path("/data/tte")
+
+        def _is_disjoint(a: Path, b: Path) -> bool:
+            return a != b and b not in a.parents and a not in b.parents
+
+        self.assertEqual(container_audit_dir, Path("/var/lib/emulatrx-retention-audit"))
+        self.assertTrue(_is_disjoint(container_audit_dir, container_data_dir))
+        self.assertTrue(_is_disjoint(container_audit_dir, container_runs_dir))
+
+        parsed_mounts: list[tuple[str, Path]] = []
+        for vol_spec in volumes_list:
+            # Handle ${VAR:-/default/host/path}:/container/path[:mode]
+            if "}:/" in vol_spec:
+                host_part, rest = vol_spec.split("}:/", 1)
+                host_spec = host_part + "}"
+                container_part = "/" + rest.split(":", 1)[0]
+            else:
+                parts = vol_spec.split(":")
+                host_spec, container_part = parts[0], parts[1]
+            parsed_mounts.append((host_spec, Path(container_part)))
+
+        audit_mounts = [m for m in parsed_mounts if m[1] == container_audit_dir]
+        data_mounts = [m for m in parsed_mounts if m[1] == container_data_dir]
+        self.assertEqual(len(data_mounts), 1)
+        self.assertEqual(len(audit_mounts), 1)
+
+        data_host_path = Path(data_mounts[0][0])
+        raw_audit_host = audit_mounts[0][0]
+        if raw_audit_host.startswith("${") and ":-" in raw_audit_host and raw_audit_host.endswith("}"):
+            audit_host_default = Path(raw_audit_host.split(":-", 1)[1][:-1])
+        else:
+            audit_host_default = Path(raw_audit_host)
+        self.assertTrue(_is_disjoint(audit_host_default, data_host_path))
+
+        # Default fallback when EMULATRX_AUDIT_DIR is unset and runs_dir=/data/tte is also disjoint from /data!
+        fallback_audit = resolve_audit_dir(container_runs_dir, env={})
+        self.assertTrue(_is_disjoint(fallback_audit, container_data_dir))
+        self.assertTrue(_is_disjoint(fallback_audit, container_runs_dir))
+
+    def test_18_codex_b6_web_result_view_holds_tenant_lock_and_returns_clean_404_post_eviction(self) -> None:
+        """Codex Round-1 B6: Web result_view holds tenant read lock during disk rendering (cleanup blocks until 200 completes), then returns clean 404 after eviction."""
+        # 1) Structural AST verification (always runs, including minimal tte-foundation CI without starlette):
+        app_tree = ast.parse((REPO_ROOT / "emulatrx_preview" / "app.py").read_text(encoding="utf-8"))
+        expected_locked_calls = {
+            "show_run": "result_view",
+            "show_report": "report_view",
+            "show_cohort": "cohort_view",
+            "api_get_dual_run": "render_dualmode_run_view",
+            "_subject_view_document": "load_trajectory_document",
+        }
+        found_fns: dict[str, ast.AST] = {
+            node.name: node
+            for node in app_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in expected_locked_calls
+        }
+        self.assertEqual(set(found_fns), set(expected_locked_calls))
+        for fn_name, required_call in expected_locked_calls.items():
+            fn_node = found_fns[fn_name]
+            locked_found = False
+            for sub in ast.walk(fn_node):
+                if isinstance(sub, ast.With):
+                    is_tenant_lock = any(
+                        isinstance(item.context_expr, ast.Call)
+                        and isinstance(item.context_expr.func, ast.Attribute)
+                        and item.context_expr.func.attr == "_tenant_lock"
+                        for item in sub.items
+                    )
+                    if is_tenant_lock:
+                        locked_calls = {
+                            c.func.id
+                            for c in ast.walk(sub)
+                            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                        }
+                        if required_call in locked_calls:
+                            locked_found = True
+            self.assertTrue(locked_found, f"{fn_name} must call {required_call} inside runner._tenant_lock")
+
+        if not HAS_PREVIEW_WEB_STACK:
+            return
+
+        # 2) Live concurrent TestClient + runner.cleanup() race test on synthetic_tte result_view:
+        web_pw_file = self.base / "web_pw_b6"
+        mcp_tok_file = self.base / "mcp_tok_b6"
+        web_pw_file.write_text("w" * 40, encoding="utf-8")
+        mcp_tok_file.write_text("m" * 40, encoding="utf-8")
+
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        expired_iso = _iso_z(now_utc - timedelta(days=9))
+        rid = _hex32(1801, "e")
+        rdir = self.runs_dir / rid
+        for sub_name in ("protocol_check", "screen", "diagnostics", "cohort", "estimates/curves"):
+            (rdir / sub_name).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        norm_proto = dict(PREVIEW_PROTOCOL)
+        act_id = norm_proto["treatment_strategies"][1]["id"]
+        arm0_id = norm_proto["treatment_strategies"][0]["id"]
+        (rdir / "protocol.json").write_text(json.dumps(norm_proto), encoding="utf-8")
+        (rdir / "protocol_check" / "normalized_protocol.json").write_text(json.dumps(norm_proto), encoding="utf-8")
+        (rdir / "screen" / "eligibility_attrition.csv").write_text(
+            "step_id,description,remaining_n,excluded_n,arm_counts_json\neligible,screened,100,0,{}\n",
+            encoding="utf-8",
+        )
+        (rdir / "diagnostics" / "attrition_table.csv").write_text(
+            "step_id,description,remaining_n,excluded_n,arm_counts_json\nweighted,overlap,100,0,{}\n",
+            encoding="utf-8",
+        )
+        (rdir / "diagnostics" / "balance_diagnostics.csv").write_text(
+            "covariate,abs_smd_unweighted,abs_smd_weighted\nage,0.12,0.02\n",
+            encoding="utf-8",
+        )
+        (rdir / "diagnostics" / "diagnostics_summary.json").write_text(
+            json.dumps(
+                {
+                    "gate_status": "passed",
+                    "initial_n": 100,
+                    "retained_n": 100,
+                    "max_abs_smd_unweighted": 0.12,
+                    "max_abs_smd_weighted": 0.02,
+                    "propensity_diagnostics": {"min_propensity": 0.2, "max_propensity": 0.8},
+                    "ess_diagnostics": {"min_ess_ratio_observed": 0.9, "by_arm": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (rdir / "diagnostics" / "weighted_cohort.csv").write_text(
+            f"synthetic_case_id,ps_{act_id}\nSYN-0001,0.45\nSYN-0002,0.55\n",
+            encoding="utf-8",
+        )
+        (rdir / "cohort" / "cohort.csv").write_text(
+            "synthetic_case_id,treatment_arm,time_day,event_code\nSYN-0001,1,90,1\n",
+            encoding="utf-8",
+        )
+        (rdir / "preview_manifest.json").write_text(
+            json.dumps({"source_mode": "synthetic_only", "code_commit": "a" * 40, "output_sha256": {}}),
+            encoding="utf-8",
+        )
+        (rdir / "estimates" / "estimates.json").write_text(
+            json.dumps(
+                {
+                    "co_presented_comparison_table": [],
+                    "arm_cif_summaries": {},
+                    "methodological_warnings": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (rdir / "estimates" / "curves" / f"cif_{arm0_id}.csv").write_text(
+            f"treatment_arm,time_day,cif_primary,cif_competing\n{arm0_id},30,0.05,0.01\n",
+            encoding="utf-8",
+        )
+        (rdir / "estimates" / "audit_report.md").write_text("# Coherent Locked Audit Sentinel\n", encoding="utf-8")
+        (rdir / "status.json").write_text(
+            json.dumps(
+                {
+                    "run_id": rid,
+                    "user_namespace": "default",
+                    "state": "completed",
+                    "kind": "synthetic_tte",
+                    "project_mode": "synthetic_only",
+                    "source_mode": "synthetic_only",
+                    "gate_status": "passed",
+                    "stage": "complete",
+                    "case_count": 100,
+                    "seed": 42,
+                    "bootstrap_iterations": 20,
+                    "weight_method": "overlap",
+                    "cohort_rows": 100,
+                    "eligible_rows": 100,
+                    "screen_arm_counts": {arm0_id: 50, act_id: 50},
+                    "cohort_columns": ["synthetic_case_id", "treatment_arm", "time_day", "event_code"],
+                    "queued_utc": expired_iso,
+                    "started_utc": expired_iso,
+                    "finished_utc": expired_iso,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        app_env = {
+            "EMULATRX_RUNS_DIR": str(self.runs_dir),
+            "EMULATRX_AUDIT_DIR": str(self.audit_dir),
+            "EMULATRX_RETENTION_LOCK_DIR": str(self.lock_dir),
+            "EMULATRX_WEB_PASSWORD_FILE": str(web_pw_file),
+            "EMULATRX_MCP_TOKEN_FILE": str(mcp_tok_file),
+            "EMULATRX_ALLOWED_HOSTS": "testserver",
+            "EMULATRX_RETENTION_SWEEP_INTERVAL_SECONDS": "0",
+        }
+        with mock.patch.dict(os.environ, app_env, clear=False):
+            from emulatrx_preview import app as app_mod
+
+            service = importlib.reload(app_mod)
+            orig_result_view = service.result_view
+            entered_render = threading.Event()
+            allow_finish_render = threading.Event()
+
+            def _synchronized_result_view(result_arg: dict, root_arg: Path) -> str:
+                entered_render.set()
+                assert allow_finish_render.wait(timeout=10), "Timed out waiting for allow_finish_render"
+                return orig_result_view(result_arg, root_arg)
+
+            basic_hdr = {
+                "Authorization": "Basic " + base64.b64encode(b"preview:" + (b"w" * 40)).decode("ascii")
+            }
+            cleanup_done = threading.Event()
+            cleanup_reports: list[dict] = []
+
+            def _run_concurrent_cleanup() -> None:
+                rep = service.runner.cleanup(namespace="default", now_utc=_iso_z(now_utc))
+                if rep is not None:
+                    cleanup_reports.append(rep)
+                cleanup_done.set()
+
+            assert TestClient is not None
+            with mock.patch.object(service, "result_view", side_effect=_synchronized_result_view):
+                with TestClient(service.app) as client:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        web_fut = pool.submit(client.get, f"/runs/{rid}", headers=basic_hdr)
+                        self.assertTrue(entered_render.wait(timeout=5), "Web handler did not enter result_view")
+
+                        clean_fut = pool.submit(_run_concurrent_cleanup)
+                        # cleanup() MUST block on tenant lock while result_view is rendering!
+                        self.assertFalse(cleanup_done.wait(timeout=0.2))
+                        self.assertTrue(rdir.is_dir())
+
+                        allow_finish_render.set()
+                        resp_200 = web_fut.result(timeout=10)
+                        clean_fut.result(timeout=10)
+
+                    self.assertEqual(resp_200.status_code, 200)
+                    self.assertIn("Coherent Locked Audit Sentinel", resp_200.text)
+                    self.assertIn("倾向分数分布", resp_200.text)
+                    self.assertEqual(len(cleanup_reports), 1)
+                    self.assertEqual(cleanup_reports[0]["summary"]["actual_deleted_count"], 1)
+                    self.assertFalse(rdir.exists())
+
+                    # Post-eviction requests return clean 404 (never HTTP 500)!
+                    for evicted_path in (
+                        f"/runs/{rid}",
+                        f"/runs/{rid}/report",
+                        f"/runs/{rid}/cohort",
+                        f"/api/dual-runs/{rid}",
+                        f"/runs/{rid}/artifacts/estimates.json",
+                        f"/runs/{rid}/executive-dossier",
+                    ):
+                        resp_after = client.get(evicted_path, headers=basic_hdr)
+                        self.assertEqual(resp_after.status_code, 404, f"Expected 404 for {evicted_path}, got {resp_after.status_code}")
 
 
 if __name__ == "__main__":

@@ -94,8 +94,10 @@ from .retention_dryrun import (
     PENDING_ACK_PROTECT_SECONDS,
     POLICY_VERSION,
     RESERVED_ROOT_NAMES,
+    RUN_STATUS_TIMESTAMP_KEYS,
     RetentionDryRunError,
     SCHEMA_VERSION,
+    SESSION_META_TIMESTAMP_KEYS,
     SOFT_MAX_RUNS_PER_USER,
     SOFT_MAX_SESSIONS_PER_USER,
     STATIC_ERROR_DETAILS as DRYRUN_STATIC_ERROR_DETAILS,
@@ -760,11 +762,18 @@ def resolve_audit_dir(
     _check_no_symlink_or_cleanup_error(aud_lex, symlink_code="AUDIT_DIR_INVALID")
     _check_not_legacy_or_cleanup_error(aud_lex, env=src, symlink_code="AUDIT_DIR_INVALID")
 
-    default_in_volume = runs_lex / "_audit"
-    if aud_lex != default_in_volume:
+    _check_disjoint_from_runs_or_cleanup_error(
+        aud_lex,
+        runs_lex,
+        overlap_code="AUDIT_DIR_INVALID",
+        symlink_code="AUDIT_DIR_INVALID",
+    )
+    env_runs = src.get("EMULATRX_RUNS_DIR")
+    if isinstance(env_runs, str) and env_runs.strip():
+        env_runs_lex = _lexical_or_cleanup_error(env_runs, invalid_code="RUNS_DIR_INVALID")
         _check_disjoint_from_runs_or_cleanup_error(
             aud_lex,
-            runs_lex,
+            env_runs_lex,
             overlap_code="AUDIT_DIR_INVALID",
             symlink_code="AUDIT_DIR_INVALID",
         )
@@ -1409,6 +1418,153 @@ def verify_out_of_volume_tenant_snapshot(
     }
 
 
+def _has_corrupt_json_or_symlink_in_tree(root_dir: Path) -> bool:
+    """Return True if ``root_dir`` contains any symlink, unreadable entry, or malformed ``*.json`` file."""
+    rst, rio = _safe_lstat_optional(root_dir)
+    if rio or rst is None or stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        return True
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+            cur = Path(dirpath)
+            for name in list(dirnames) + list(filenames):
+                child = cur / name
+                cst, cio = _safe_lstat_optional(child)
+                if cio or cst is None or stat.S_ISLNK(cst.st_mode):
+                    return True
+                if stat.S_ISREG(cst.st_mode) and name.endswith(".json"):
+                    try:
+                        raw = child.read_text(encoding="utf-8")
+                        json.loads(
+                            raw,
+                            parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("non-finite")),
+                        )
+                    except (OSError, UnicodeError, ValueError):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_genuinely_missing_legacy_run_timestamps(
+    rdir: Path,
+    *,
+    namespace: str,
+    eval_now_utc: datetime,
+    terminal_ttl_seconds: int,
+) -> bool:
+    """Return True ONLY for pre-B2 terminal demo run dirs with valid JSON, zero malformed/skewed timestamps, and st_mtime >= TTL."""
+    rst, rio = _safe_lstat_optional(rdir)
+    if rio or rst is None or stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        return False
+    if (eval_now_utc.timestamp() - float(rst.st_mtime)) < float(terminal_ttl_seconds):
+        return False
+    if _has_corrupt_json_or_symlink_in_tree(rdir):
+        return False
+
+    status_path = rdir / "status.json"
+    st_lstat, st_io = _safe_lstat_optional(status_path)
+    if st_io:
+        return False
+    if st_lstat is None:
+        return True
+    if stat.S_ISLNK(st_lstat.st_mode) or not stat.S_ISREG(st_lstat.st_mode):
+        return False
+
+    st_dict, st_kind = _read_regular_json_dict(status_path)
+    if st_kind != "ok" or st_dict is None:
+        return False
+
+    recorded_ns = st_dict.get("user_namespace")
+    if recorded_ns is not None and recorded_ns != "" and recorded_ns != namespace:
+        return False
+
+    if "state" in st_dict:
+        raw_state = st_dict.get("state")
+        if not isinstance(raw_state, str) or raw_state in INFLIGHT_STATES or raw_state not in TERMINAL_STATES:
+            return False
+
+    parsed_ts: dict[str, datetime] = {}
+    for key in RUN_STATUS_TIMESTAMP_KEYS:
+        if key not in st_dict:
+            continue
+        dt = parse_strict_utc_iso(st_dict[key])
+        if dt is None:
+            return False
+        if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
+            return False
+        if (eval_now_utc - dt).total_seconds() < float(terminal_ttl_seconds):
+            return False
+        parsed_ts[key] = dt
+
+    ordered_pairs = (
+        ("queued_utc", "started_utc"),
+        ("queued_utc", "finished_utc"),
+        ("queued_utc", "interrupted_utc"),
+        ("started_utc", "finished_utc"),
+        ("started_utc", "interrupted_utc"),
+    )
+    for earlier_key, later_key in ordered_pairs:
+        if earlier_key in parsed_ts and later_key in parsed_ts:
+            if parsed_ts[later_key] < parsed_ts[earlier_key]:
+                return False
+
+    return "queued_utc" not in parsed_ts or "finished_utc" not in parsed_ts
+
+
+def _is_genuinely_missing_legacy_session_timestamps(
+    sdir: Path,
+    *,
+    namespace: str,
+    eval_now_utc: datetime,
+    terminal_ttl_seconds: int,
+) -> bool:
+    """Return True ONLY for pre-B2 demo session dirs with valid JSON, zero malformed/skewed timestamps, and st_mtime >= TTL."""
+    sst, sio = _safe_lstat_optional(sdir)
+    if sio or sst is None or stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+        return False
+    if (eval_now_utc.timestamp() - float(sst.st_mtime)) < float(terminal_ttl_seconds):
+        return False
+    if _has_corrupt_json_or_symlink_in_tree(sdir):
+        return False
+
+    meta_path = sdir / "session_meta.json"
+    m_lstat, m_io = _safe_lstat_optional(meta_path)
+    if m_io:
+        return False
+    if m_lstat is None:
+        return True
+    if stat.S_ISLNK(m_lstat.st_mode) or not stat.S_ISREG(m_lstat.st_mode):
+        return False
+
+    meta, meta_kind = _read_regular_json_dict(meta_path)
+    if meta_kind != "ok" or meta is None:
+        return False
+
+    rec_ns = meta.get("user_namespace")
+    if rec_ns is not None and rec_ns != "" and rec_ns != namespace:
+        return False
+
+    parsed_ts: dict[str, datetime] = {}
+    for key in SESSION_META_TIMESTAMP_KEYS:
+        if key not in meta:
+            continue
+        dt = parse_strict_utc_iso(meta[key])
+        if dt is None:
+            return False
+        if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
+            return False
+        if (eval_now_utc - dt).total_seconds() < float(terminal_ttl_seconds):
+            return False
+        parsed_ts[key] = dt
+
+    if "created_utc" in parsed_ts:
+        for later_key in ("updated_utc", "last_referenced_utc"):
+            if later_key in parsed_ts and parsed_ts[later_key] < parsed_ts["created_utc"]:
+                return False
+
+    return any(req_key not in parsed_ts for req_key in SESSION_META_TIMESTAMP_KEYS)
+
+
 def _collect_namespace_apply_plan(
     runs_root: Path,
     namespace: str,
@@ -1480,13 +1636,12 @@ def _collect_namespace_apply_plan(
                 if pair is None:
                     continue
                 _rid, rdir = pair
-                st_dict, st_kind = _read_regular_json_dict(rdir / "status.json")
-                if st_kind == "ok" and isinstance(st_dict, dict) and st_dict.get("state") in INFLIGHT_STATES:
-                    continue
-                rst, rio = _safe_lstat_optional(rdir)
-                if rio or rst is None or stat.S_ISLNK(rst.st_mode):
-                    continue
-                if (eval_now_utc.timestamp() - float(rst.st_mtime)) > float(terminal_ttl_seconds):
+                if _is_genuinely_missing_legacy_run_timestamps(
+                    rdir,
+                    namespace=namespace,
+                    eval_now_utc=eval_now_utc,
+                    terminal_ttl_seconds=terminal_ttl_seconds,
+                ):
                     obj["decision"] = "WOULD_EVICT_TTL"
                     promoted_runs += 1
                     promoted_anomalies += 1
@@ -1497,10 +1652,12 @@ def _collect_namespace_apply_plan(
                 if pair is None:
                     continue
                 _sid, sdir = pair
-                sst, sio = _safe_lstat_optional(sdir)
-                if sio or sst is None or stat.S_ISLNK(sst.st_mode):
-                    continue
-                if (eval_now_utc.timestamp() - float(sst.st_mtime)) > float(terminal_ttl_seconds):
+                if _is_genuinely_missing_legacy_session_timestamps(
+                    sdir,
+                    namespace=namespace,
+                    eval_now_utc=eval_now_utc,
+                    terminal_ttl_seconds=terminal_ttl_seconds,
+                ):
                     obj["decision"] = "WOULD_EVICT_TTL"
                     promoted_sessions += 1
                     promoted_anomalies += 1
@@ -1629,6 +1786,9 @@ def evaluate_or_apply_retention(
         startup_purge_off = is_startup_purge_disabled(env=env_dict)
     except RuntimeError:
         _raise_cleanup_error("SYNTHETIC_ISOLATION_VIOLATION")
+
+    if synth_only and purge_legacy_missing_timestamps:
+        _raise_cleanup_error("SYNTHETIC_INSTANCE_ONLY")
 
     has_ns = namespace is not None
     if (has_ns and all_namespaces) or (not has_ns and not all_namespaces):
@@ -1871,6 +2031,11 @@ def evaluate_or_apply_retention(
                         finished_utc=now_iso,
                         error="In-flight 30m retention protection window exceeded",
                     )
+                    if (
+                        parse_strict_utc_iso(updated_status.get("queued_utc")) is None
+                        and parse_strict_utc_iso(updated_status.get("started_utc")) is not None
+                    ):
+                        updated_status["queued_utc"] = updated_status["started_utc"]
                     try:
                         _atomic_write_bytes(rdir / "status.json", _bytes(updated_status))
                     except OSError:
@@ -2630,6 +2795,11 @@ class TTERunner:
                     continue
                 if isinstance(status, dict) and status.get("state") in INFLIGHT_STATES:
                     fin_iso = self._monotonic_terminal_utc_iso(status)
+                    if (
+                        parse_strict_utc_iso(status.get("queued_utc")) is None
+                        and parse_strict_utc_iso(status.get("started_utc")) is not None
+                    ):
+                        status["queued_utc"] = status["started_utc"]
                     status.update(
                         state="interrupted",
                         interrupted_utc=fin_iso,
@@ -3207,6 +3377,10 @@ class TTERunner:
                             smeta = json.loads(smeta_file.read_text(encoding="utf-8"))
                             if isinstance(smeta, dict):
                                 smeta["run_ids"] = list(dict.fromkeys([*smeta.get("run_ids", []), run_id]))
+                                if parse_strict_utc_iso(smeta.get("created_utc")) is None:
+                                    smeta["created_utc"] = fin_utc
+                                if parse_strict_utc_iso(smeta.get("updated_utc")) is None:
+                                    smeta["updated_utc"] = fin_utc
                                 smeta["last_referenced_utc"] = fin_utc
                                 _atomic_write_bytes(smeta_file, _bytes(smeta))
                         except (OSError, ValueError):
@@ -3937,13 +4111,14 @@ class TTERunner:
                     out_st["sample_id"] = smeta_src.get("canonical_sample_id") or smeta_src.get("sample_id")
                 return out_st
 
-            run_id, path, status = self._allocate_published_run(ns, _queued)
-            _atomic_write_bytes(path / "mapping.json", _bytes(mapping))
-            if target_rct:
-                _atomic_write_bytes(path / "target_rct.json", _bytes(target_rct))
-
             with self._tenant_lock(ns, shared=False):
                 sdir = self._session_path(session_id, user_namespace=ns)
+                if not cohort_path.is_file():
+                    raise ContractError("SESSION_COHORT_MISSING", "会话中的队列数据文件已不存在，请重新上传。")
+                run_id, path, status = self._allocate_published_run(ns, _queued)
+                _atomic_write_bytes(path / "mapping.json", _bytes(mapping))
+                if target_rct:
+                    _atomic_write_bytes(path / "target_rct.json", _bytes(target_rct))
                 smeta = dict(sess["meta"])
                 smeta["run_ids"] = list(dict.fromkeys([*smeta.get("run_ids", []), run_id]))
                 smeta["user_namespace"] = ns
@@ -4757,10 +4932,6 @@ class TTERunner:
             env=dict(os.environ),
         )
         ttl_dt = fin_dt + timedelta(seconds=eff_ttl)
-        if handback_state == "acked":
-            ack_dt = parse_strict_utc_iso(ack.get("acked_utc")) if isinstance(ack, dict) else None
-            if ack_dt is not None and ack_dt <= ttl_dt:
-                return _format_utc_z(ack_dt)
         return _format_utc_z(ttl_dt)
 
     def get_handback_status(self, run_id: str) -> dict:
@@ -5006,37 +5177,41 @@ class TTERunner:
             work = Path(tmp)
             if mode == SOURCE_MODE_USER_COHORT:
                 session_id = str(payload.get("session_id") or "")
-                sess = self.get_session(session_id)
-                mapping = payload.get("mapping")
-                if mapping is None:
-                    mapping = recommend_column_mapping(sess["profile"], target_rct=target_rct)
-                if not isinstance(mapping, dict):
-                    raise ContractError("INVALID_MAPPING", "mapping must be an object")
-                mapping = dict(mapping)
-                apply_timeline_window(mapping, _timeline_overlay(payload))
-                if target_rct:
-                    pctx = self.resolve_user_cohort_pico_context(
-                        sess,
-                        mapping,
-                        condition_override=cond_ovr,
-                        intervention_override=intr_ovr,
-                        comparator_override=comp_ovr,
-                        outcome_override=out_ovr,
-                        target_followup_days_override=fu_ovr,
-                    )
-                    verify_and_enrich_target_rct(
-                        target_rct,
-                        intervention=pctx["intervention"],
-                        comparator=pctx["comparator"],
-                        target_condition=pctx["target_condition"],
-                        target_outcome=pctx["target_outcome"],
-                        target_followup_days=pctx["target_followup_days"],
-                        project_mode=SOURCE_MODE_USER_COHORT,
-                        confirm_arm_mismatch=confirm_arm,
-                        confirm_protocol_mismatch=confirm_proto,
-                    )
-                weight_method = str(mapping.get("weight_method") or "overlap")
-                ingest_user_cohort(sess["cohort_path"], mapping, out_dir=work / "ingest", target_rct=target_rct)
+                with self._tenant_lock(self._namespace(), shared=True):
+                    sess = self.get_session(session_id)
+                    mapping = payload.get("mapping")
+                    if mapping is None:
+                        mapping = recommend_column_mapping(sess["profile"], target_rct=target_rct)
+                    if not isinstance(mapping, dict):
+                        raise ContractError("INVALID_MAPPING", "mapping must be an object")
+                    mapping = dict(mapping)
+                    apply_timeline_window(mapping, _timeline_overlay(payload))
+                    if target_rct:
+                        pctx = self.resolve_user_cohort_pico_context(
+                            sess,
+                            mapping,
+                            condition_override=cond_ovr,
+                            intervention_override=intr_ovr,
+                            comparator_override=comp_ovr,
+                            outcome_override=out_ovr,
+                            target_followup_days_override=fu_ovr,
+                        )
+                        verify_and_enrich_target_rct(
+                            target_rct,
+                            intervention=pctx["intervention"],
+                            comparator=pctx["comparator"],
+                            target_condition=pctx["target_condition"],
+                            target_outcome=pctx["target_outcome"],
+                            target_followup_days=pctx["target_followup_days"],
+                            project_mode=SOURCE_MODE_USER_COHORT,
+                            confirm_arm_mismatch=confirm_arm,
+                            confirm_protocol_mismatch=confirm_proto,
+                        )
+                    weight_method = str(mapping.get("weight_method") or "overlap")
+                    try:
+                        ingest_user_cohort(sess["cohort_path"], mapping, out_dir=work / "ingest", target_rct=target_rct)
+                    except FileNotFoundError as exc:
+                        raise ContractError("SESSION_NOT_FOUND", "SESSION_NOT_FOUND") from exc
                 protocol_path = work / "ingest" / "normalized_protocol.json"
                 cohort_path = work / "ingest" / "standardized_cohort.csv"
             elif mode == SOURCE_MODE_SIMULATED_COHORT:

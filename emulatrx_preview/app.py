@@ -553,6 +553,12 @@ async def api_update_session_note(request):
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "SESSION_NOT_FOUND: SESSION_NOT_FOUND", "code": "SESSION_NOT_FOUND", "error_code": "SESSION_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 async def api_get_session(request):
@@ -560,6 +566,12 @@ async def api_get_session(request):
         sess = runner.get_session(request.path_params["session_id"])
     except ContractError as exc:
         return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "SESSION_NOT_FOUND: SESSION_NOT_FOUND", "code": "SESSION_NOT_FOUND", "error_code": "SESSION_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
     return JSONResponse(
         {
             "session_id": sess["session_id"],
@@ -925,27 +937,30 @@ def _render_dualmode_or_ccw(result: dict, *, standalone_report: bool = False) ->
 
 
 async def api_get_dual_run(request):
+    run_id = request.path_params["run_id"]
     try:
-        result = runner.get(request.path_params["run_id"])
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            out = dict(result)
+            out.update(runner.get_handback_status(run_id))
+            if result.get("state") not in ("queued", "running") and result.get("kind") != "synthetic_tte":
+                kind = result.get("run_kind") or result.get("kind")
+                if kind == "grace_period_ccw" or "normalized_protocol" not in result:
+                    try:
+                        out["rendered_html"] = render_dualmode_run_view(result, runner.root)
+                    except KeyError:
+                        report = _ccw_report_html(run_id)
+                        if report is not None:
+                            out["report_html"] = report
+                else:
+                    out["rendered_html"] = render_dualmode_run_view(result, runner.root)
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return JSONResponse({"error": "运行不存在或已清除。"}, status_code=404)
-    out = dict(result)
-    out.update(runner.get_handback_status(request.path_params["run_id"]))
-    if result.get("state") not in ("queued", "running") and result.get("kind") != "synthetic_tte":
-        kind = result.get("run_kind") or result.get("kind")
-        if kind == "grace_period_ccw" or "normalized_protocol" not in result:
-            try:
-                out["rendered_html"] = render_dualmode_run_view(result, runner.root)
-            except KeyError:
-                report = _ccw_report_html(request.path_params["run_id"])
-                if report is not None:
-                    out["report_html"] = report
-        else:
-            out["rendered_html"] = render_dualmode_run_view(result, runner.root)
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
 
@@ -954,6 +969,12 @@ async def api_get_artifact_manifest(request):
         return JSONResponse(runner.artifact_manifest(request.path_params["run_id"]), headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 async def api_acknowledge_handback(request):
@@ -971,6 +992,12 @@ async def api_acknowledge_handback(request):
         )
     except ContractError as exc:
         return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 # ----------------------------------------------------------------------
@@ -1041,10 +1068,15 @@ def _subject_view_document(request, subject_id: str | None):
         raise ContractError("WIZARD_CCW_FEATURE_DISABLED", "五步向导合成宽限期 CCW 实验台当前已关闭。")
     query = {key: request.query_params[key] for key in request.query_params.keys()}
     reject_non_synthetic_request(query=query, subject_id=subject_id)
-    run_dir = _ccw_run_dir_for_subject_view(request.path_params["run_id"])
-    document = load_trajectory_document(run_dir)
-    assert_requested_provenance(document, query.get("protocol_sha256"))
-    return document
+    ns = runner._namespace()  # noqa: SLF001
+    with runner._tenant_lock(ns, shared=True):  # noqa: SLF001
+        try:
+            run_dir = _ccw_run_dir_for_subject_view(request.path_params["run_id"])
+            document = load_trajectory_document(run_dir)
+        except FileNotFoundError as exc:
+            raise ContractError("RUN_NOT_FOUND", "运行不存在或已清除。") from exc
+        assert_requested_provenance(document, query.get("protocol_sha256"))
+        return document
 
 
 async def api_v1_tte_ccw_subjects(request):
@@ -1115,6 +1147,11 @@ async def api_v1_tte_benchmark(request):
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc, extra={"interpretive_guardrail": interpretive_guardrail()})
+    except FileNotFoundError:
+        return _contract_error_json(
+            ContractError("RUN_NOT_FOUND", "RUN_NOT_FOUND"),
+            extra={"interpretive_guardrail": interpretive_guardrail()},
+        )
 
 
 async def new_protocol(request):
@@ -1160,73 +1197,87 @@ async def create_run(request):
 
 
 async def show_run(request):
+    run_id = request.path_params["run_id"]
     try:
-        result = runner.get(request.path_params["run_id"])
-        handback = runner.get_handback_status(request.path_params["run_id"])
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            handback = runner.get_handback_status(run_id)
+            run_parent = runner._path(run_id, user_namespace=ns).parent
+            is_running = result["state"] in ("queued", "running")
+            handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
+            if result.get("kind", "synthetic_tte") != "synthetic_tte":
+                rendered_body = handback_banner + _render_dualmode_or_ccw(result)
+            else:
+                rendered_body = handback_banner + result_view(result, run_parent)
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("运行不存在或已过期。", status=404)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return page("运行不存在或已过期。", status=404)
-    is_running = result["state"] in ("queued", "running")
-    handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
-    if result.get("kind", "synthetic_tte") != "synthetic_tte":
-        return page(handback_banner + _render_dualmode_or_ccw(result), refresh=is_running)
-    return page(handback_banner + result_view(result, runner.root), refresh=is_running)
+    return page(rendered_body, refresh=is_running)
 
 
 async def show_cohort(request):
     try:
         run_id = request.path_params["run_id"]
-        with runner._tenant_lock(runner._namespace(), shared=True):
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
             result = runner.get(run_id)
             if result["state"] not in ("completed", "blocked"):
                 return page("队列尚未生成。", status=409)
             runner.artifact_path(run_id, "cohort/cohort.csv")
+            run_parent = runner._path(run_id, user_namespace=ns).parent
             raw_page = request.query_params.get("page", "1")
             if not raw_page.isascii() or not raw_page.isdecimal():
                 raise ValueError("invalid page")
             page_number = int(raw_page)
-            return page(cohort_view(result, runner.root, page_number))
+            return page(cohort_view(result, run_parent, page_number))
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("队列页不存在。", status=404)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return page("队列页不存在。", status=404)
 
 
 async def show_report(request):
+    run_id = request.path_params["run_id"]
     try:
-        result = runner.get(request.path_params["run_id"])
-        if result["state"] not in ("completed", "blocked"):
-            return page("报告尚未生成。", status=409)
-        if result.get("kind", "synthetic_tte") != "synthetic_tte":
-            pmode = result.get("project_mode", "dual")
-            title_prefix = (
-                "真实队列目标试验模拟（真项目）分析报告"
-                if pmode == SOURCE_MODE_USER_COHORT
-                else "目标试验模拟（无数据模拟预演项目）可行性报告"
-            )
-            response = page(
-                _render_dualmode_or_ccw(result, standalone_report=True),
-                title=f"EmulatRx · {title_prefix}",
-            )
-            if request.query_params.get("download") == "1":
-                slug = "user-cohort-report" if pmode == SOURCE_MODE_USER_COHORT else "simulated-rehearsal-report"
-                response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-{slug}-{result["run_id"]}.html"'
-            return response
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            if result["state"] not in ("completed", "blocked"):
+                return page("报告尚未生成。", status=409)
+            run_parent = runner._path(run_id, user_namespace=ns).parent
+            if result.get("kind", "synthetic_tte") != "synthetic_tte":
+                pmode = result.get("project_mode", "dual")
+                title_prefix = (
+                    "真实队列目标试验模拟（真项目）分析报告"
+                    if pmode == SOURCE_MODE_USER_COHORT
+                    else "目标试验模拟（无数据模拟预演项目）可行性报告"
+                )
+                rendered_html = _render_dualmode_or_ccw(result, standalone_report=True)
+                response = page(
+                    rendered_html,
+                    title=f"EmulatRx · {title_prefix}",
+                )
+                if request.query_params.get("download") == "1":
+                    slug = "user-cohort-report" if pmode == SOURCE_MODE_USER_COHORT else "simulated-rehearsal-report"
+                    response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-{slug}-{result["run_id"]}.html"'
+                return response
 
-        response = page(report_view(result, runner.root))
-        if request.query_params.get("download") == "1":
-            response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
-        return response
+            rendered_html = report_view(result, run_parent)
+            response = page(rendered_html)
+            if request.query_params.get("download") == "1":
+                response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
+            return response
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
         return page("报告不存在或已过期。", status=404)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return page("报告不存在或已过期。", status=404)
 
 
@@ -1245,7 +1296,7 @@ async def download_artifact(request):
         ):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return page("产物不存在或不可访问。", status=404)
     return Response(
         raw_bytes,
@@ -1267,7 +1318,7 @@ async def show_executive_dossier(request):
         return HTMLResponse(html_text, headers=headers)
     except ContractError as exc:
         return _contract_error_json(exc)
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return JSONResponse({"error": "运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"}, status_code=404)
 
 
