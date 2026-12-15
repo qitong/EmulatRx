@@ -442,6 +442,16 @@
     <tr><td><code>EMULATRX_ENABLE_TIPPING_CONTOUR</code></td><td>默认开启 <code>"1"</code>（严格布尔解析）；设为 <code>0/false/off/no</code> 时管道、报告与 MCP 摘要自动跳过二维翻转等高线生成。</td><td>按需 CLI 与工件访问返回 <code>ContractError("TIPPING_CONTOUR_FEATURE_DISABLED")</code>（退出码 <code>2</code> / <code>HTTP 503</code>）。回归：<code>tests/test_tipping_point_contour.py</code>。</td></tr>
   </tbody></table>
 </section>
+<section id="emulatrx-s2-subgroup-hte" aria-labelledby="s2-title">
+  <h2 id="s2-title">EmulatRx-S2 · 预设亚组效应异质性森林图（Issue #33，本 Draft PR）</h2>
+  <p>首版严格 <code>synthetic_only</code> 且全行主键须为 <code>SYN-*</code>。协议 <code>prespecified_subgroups</code> 最多声明 3 个基线亚组变量，连续变量需固定切点，每项 2–4 个互斥层；不得自动扫描列或按样本选切点。详见 <code>docs/EmulatRx-S2-Subgroup-HTE-PRD-2026-12-15.md</code>。</p>
+  <table><thead><tr><th>入口 / 开关 / 工件</th><th>输入与计算</th><th>返回 / 治理边界</th></tr></thead><tbody>
+    <tr><td>CLI <code>subgroup-hte</code></td><td><code>--protocol</code>、<code>--cohort</code>、<code>--out-dir</code>、可选 <code>--seed</code>；先核验整体门禁，各亚组层独立重拟合 OW，在预设 <code>t*</code> 计算加权 Aalen–Johansen <code>RR_CIF</code> 和 RD。</td><td>单臂 ESS ≥30、层内 max|SMD|&lt;0.10、正值性及两臂时点主结局风险均可估才显示效应；失败层红灯、全部效应值为 <code>null</code>、稀疏原始计数 &lt;5 掩码。</td></tr>
+    <tr><td><code>run-synthetic</code> 自动工件与一页式总报告</td><td>协议预声明且整体门禁通过时生成 <code>subgroup_hte.json</code>、无外链确定性 <code>subgroup_hte.svg</code>，嵌入临床总报告并记录 SHA-256。</td><td>逆方差交互 Q/Wald p 与 Holm–Bonferroni 校正（标注 M）均为探索性；NCO 红灯置灰阳性方向一致性解读，禁止确证性疗效或个体化处方推断。</td></tr>
+    <tr><td>MCP <code>analyze_prespecified_subgroup_hte</code>、<code>get_tte_artifact_manifest</code>、<code>export_tte_artifact</code></td><td>仅以同租户已完成的 <code>synthetic_tte</code> 运行编号读取预声明协议和 <code>SYN-*</code> 队列；返回聚合分析，范围 A 工件清单提供精确字节数与 SHA-256。</td><td>整体门禁失败、非合成来源或回滚关闭时失败关闭；零逐行数组和主体标识回传。</td></tr>
+    <tr><td><code>EMULATRX_ENABLE_SUBGROUP_HTE</code></td><td>默认 <code>1</code>，由严格布尔解析器读取；<code>0</code> 独立关闭自动生成与总报告小节。</td><td>按需调用返回 <code>SUBGROUP_HTE_DISABLED</code>；非合成输入返回 <code>SUBGROUP_HTE_SYNTHETIC_ONLY</code>。</td></tr>
+  </tbody></table>
+</section>
 <section id="emulatrx-m1b-slice2-runtime-retention" aria-labelledby="m1b-slice2-title">
   <h2 id="m1b-slice2-title">EmulatRx-M1b Slice 2 · 168h（7 天）滚动终态留存自动清理、B2 持久化 UTC 时间戳与 120/80 硬上限 HTTP 429（Issue #31 / Item #371）</h2>
   <p>落实 168 小时（<code>604800s</code>）终态滚动留存与每小时后台分租户异步巡检，移除请求写路径跨租户同步清理与静默吞异常逻辑，补齐 <code>B2</code> 持久化 UTC 时间戳、<code>120 run / 80 session</code> 受保护硬上限 <code>HTTP 429 QUOTA_EXHAUSTED_PROTECTED</code>、卷外 <code>RLock + fcntl.flock</code> 双锁与开箱即用 <code>0600</code> 零 PII 审计先写后删。详见 <code>docs/EmulatRx-M1b-Slice2-Runtime-Retention-PRD-2026-12-15.md</code>。</p>

@@ -33,6 +33,7 @@ from .protocol import validate_protocol_command
 from .protocol_doc import attach_protocol_documents_to_bundle_dir, render_protocol_command
 from .executive_dossier import attach_executive_dossier_to_bundle_dir, export_clinical_summary_command
 from .synthetic import generate_synthetic_cohort
+from .subgroup_hte import subgroup_hte_command
 from .tipping_point import attach_tipping_contour_to_bundle_dir, tipping_contour_command
 from .weighting import ALLOWED_WEIGHT_METHODS
 
@@ -152,6 +153,14 @@ def main(argv: list[str] | None = None) -> int:
     tc.add_argument("--run-dir", type=Path, default=None)
     tc.add_argument("--out-json", type=Path, default=None)
     tc.add_argument("--out-svg", type=Path, default=None)
+
+    sh = subparsers.add_parser("subgroup-hte", help="Prespecified synthetic-only subgroup OW/CIF forest plot")
+    sh.add_argument("--protocol", type=Path, required=True)
+    sh.add_argument("--cohort", type=Path, required=True)
+    sh.add_argument("--out-dir", type=Path, required=True)
+    sh.add_argument("--seed", type=_parse_strict_cli_int, default=42)
+    sh.add_argument("--bootstrap-iterations", type=_parse_strict_cli_int, default=100)
+    sh.add_argument("--data-mode", default="synthetic_only", choices=sorted(ALLOWED_SOURCE_MODES))
 
     sy = subparsers.add_parser(
         "synth",
@@ -427,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
                 out_json=args.out_json,
                 out_svg=args.out_svg,
             )
+            exit_code = 0
+        elif args.command == "subgroup-hte":
+            result = subgroup_hte_command(args.protocol, args.cohort, args.out_dir,
+                                          seed=args.seed, bootstrap_iterations=args.bootstrap_iterations,
+                                          data_mode=args.data_mode)
             exit_code = 0
         elif args.command == "synth":
             result = generate_synthetic_cohort(

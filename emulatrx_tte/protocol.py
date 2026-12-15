@@ -35,7 +35,7 @@ REQUIRED_ROOT_FIELDS = (
     "outcomes",
     "estimand",
 )
-OPTIONAL_ROOT_FIELDS = ("covariates", "methodological_disclaimer", "project_mode", "target_rct")
+OPTIONAL_ROOT_FIELDS = ("covariates", "methodological_disclaimer", "project_mode", "target_rct", "prespecified_subgroups")
 ALLOWED_OPERATORS = frozenset(("==", "!=", "<", "<=", ">", ">=", "in", "not_in"))
 REFERENCE_ROLES = frozenset(("control", "reference", "comparator"))
 INVESTIGATIONAL_ROLES = frozenset(("active", "experimental"))
@@ -44,6 +44,82 @@ ALLOWED_ASSIGNMENT_MODES = frozenset(("observational_baseline", "observational_l
 ALLOWED_COMPETING_HANDLING = frozenset(("none", "explicit_cif_and_subdistribution"))
 ALLOWED_ESTIMANDS = frozenset(("ATE", "ATO", "PAIRWISE_ATO", "GENERALIZED_ATO"))
 ALLOWED_EFFECT_MEASURES = frozenset(("RD", "RR_CIF", "sHR", "csHR", "HR"))
+_FORBIDDEN_SUBGROUP_NAME = re.compile(
+    r"(?:^|_)(?:id|subject|patient|person|record|mrn|treatment|arm|exposure|outcome|event|"
+    r"duration|followup|follow_up|censor|nco|negative_control)(?:_|$)", re.I
+)
+
+
+def _validate_prespecified_subgroups(obj: dict) -> list[dict] | None:
+    """Require explicit pre-time-zero baseline declarations; never infer candidates from CSV columns."""
+    if "prespecified_subgroups" not in obj:
+        return None
+    items = obj["prespecified_subgroups"]
+    if not isinstance(items, list):
+        raise ContractError("INVALID_TYPE", "prespecified_subgroups must be an array")
+    if len(items) > 3:
+        raise ContractError("TOO_MANY_SUBGROUPS", "At most three prespecified subgroup variables are allowed")
+    if not items:
+        return []
+    if obj.get("project_mode", "synthetic_only") != "synthetic_only":
+        raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Prespecified subgroup HTE requires synthetic_only project_mode")
+    covs = obj.get("covariates")
+    if not isinstance(covs, list) or not covs:
+        raise ContractError("UNDECLARED_BASELINE_COVARIATE", "Subgroup analysis requires explicit covariates")
+    cov_by_name = {c.get("name"): c for c in covs if isinstance(c, dict) and isinstance(c.get("name"), str)}
+    seen: set[str] = set()
+    normalized: list[dict] = []
+    for idx, item in enumerate(items):
+        ctx = f"prespecified_subgroups[{idx}]"
+        if not isinstance(item, dict):
+            raise ContractError("INVALID_TYPE", f"{ctx} must be an object")
+        _check_exact_keys(item, required=("variable", "label", "kind"),
+                          optional=("cutpoint", "cutpoints", "assessed_day_offset", "measurement_offset", "time_offset", "role"), context=ctx)
+        variable = _require_nonempty_str(item["variable"], f"{ctx}.variable")
+        if variable in seen:
+            raise ContractError("DUPLICATE_PRESPECIFIED_SUBGROUP", f"Duplicate subgroup variable {variable}")
+        seen.add(variable)
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", variable) or _FORBIDDEN_SUBGROUP_NAME.search(variable):
+            raise ContractError("POST_TIME_ZERO_SUBGROUP", f"Prohibited subgroup role or identifier: {variable}")
+        label = _require_nonempty_str(item["label"], f"{ctx}.label")
+        kind = item["kind"]
+        if kind not in ("binary", "categorical", "continuous_cutpoint"):
+            raise ContractError("INVALID_SUBGROUP_CARDINALITY", f"{ctx}.kind is invalid")
+        cov = cov_by_name.get(variable)
+        if cov is None or "assessed_day_offset" not in cov or not is_strict_int(cov["assessed_day_offset"]):
+            raise ContractError("UNDECLARED_BASELINE_COVARIATE", f"{variable} needs explicit baseline assessed_day_offset")
+        if cov["assessed_day_offset"] > 0:
+            raise ContractError("POST_TIME_ZERO_SUBGROUP", f"{variable} was measured after time zero")
+        for offset_key in ("assessed_day_offset", "measurement_offset", "time_offset"):
+            if offset_key in item:
+                offset = item[offset_key]
+                if not is_strict_number(offset):
+                    raise ContractError("INVALID_TYPE", f"{ctx}.{offset_key} must be numeric and not boolean")
+                if offset > 0:
+                    raise ContractError("POST_TIME_ZERO_SUBGROUP", f"{variable} has positive {offset_key}")
+        if "role" in item and item["role"] != "baseline_covariate":
+            raise ContractError("INVALID_SUBGROUP_ROLE", f"{variable} must have baseline_covariate role")
+        entry = {"variable": variable, "label": label, "kind": kind}
+        if kind == "continuous_cutpoint":
+            if "cutpoint" in item and "cutpoints" in item:
+                raise ContractError("UNSPECIFIED_SUBGROUP_CUTPOINT", f"{variable} must use one cutpoint form")
+            points = item.get("cutpoints", [item["cutpoint"]] if "cutpoint" in item else None)
+            if not isinstance(points, list) or not (1 <= len(points) <= 3) or any(not is_strict_number(p) for p in points):
+                raise ContractError("UNSPECIFIED_SUBGROUP_CUTPOINT", f"{variable} requires 1..3 fixed numeric cutpoints")
+            if list(points) != sorted(set(points)):
+                raise ContractError("UNSPECIFIED_SUBGROUP_CUTPOINT", f"{variable} cutpoints must be strictly increasing")
+            entry["cutpoints"] = [float(p) for p in points]
+        elif "cutpoint" in item or "cutpoints" in item:
+            raise ContractError("INVALID_SUBGROUP_CARDINALITY", f"{variable} does not use cutpoints")
+        normalized.append(entry)
+    for cov in covs:
+        if not isinstance(cov, dict) or "assessed_day_offset" not in cov or not is_strict_int(cov["assessed_day_offset"]):
+            raise ContractError("UNDECLARED_BASELINE_COVARIATE", "Every modeled covariate needs explicit integer assessed_day_offset")
+        if not isinstance(cov.get("name"), str) or _FORBIDDEN_SUBGROUP_NAME.search(cov["name"]):
+            raise ContractError("INVALID_SUBGROUP_ROLE", "Treatment, outcome, follow-up, NCO and identifier columns cannot enter subgroup OW")
+        if cov["assessed_day_offset"] > 0:
+            raise ContractError("POST_TIME_ZERO_SUBGROUP", "Post-time-zero covariate cannot enter subgroup OW")
+    return normalized
 
 
 def _require_nonempty_str(value: object, field_name: str, code: str = "INVALID_TYPE") -> str:
@@ -165,6 +241,7 @@ def validate_protocol_dict(obj: dict) -> dict:
         optional=OPTIONAL_ROOT_FIELDS,
         context="protocol",
     )
+    prespecified_subgroups = _validate_prespecified_subgroups(obj)
 
     if not isinstance(obj["protocol_version"], str):
         raise ContractError("INVALID_TYPE", "protocol_version must be a string")
@@ -493,6 +570,8 @@ def validate_protocol_dict(obj: dict) -> dict:
             },
         },
     }
+    if prespecified_subgroups is not None:
+        normalized["prespecified_subgroups"] = prespecified_subgroups
 
     if "covariates" in obj:
         covs = obj["covariates"]
@@ -517,8 +596,8 @@ def validate_protocol_dict(obj: dict) -> dict:
                 raise ContractError("INVALID_COVARIATES", f"Duplicate covariate name '{cname}'")
             seen_covs.add(cname)
             ctype = cov["type"]
-            if ctype not in ("continuous", "binary"):
-                raise ContractError("INVALID_COVARIATES", f"{ctx}.type must be 'continuous' or 'binary'")
+            if ctype not in ("continuous", "binary", "categorical"):
+                raise ContractError("INVALID_COVARIATES", f"{ctx}.type must be 'continuous', 'binary', or 'categorical'")
             coffset = cov["assessed_day_offset"]
             if not is_strict_int(coffset):
                 raise ContractError("INVALID_TYPE", f"{ctx}.assessed_day_offset must be an integer")

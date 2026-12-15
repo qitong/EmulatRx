@@ -33,6 +33,7 @@ from emulatrx_tte.executive_dossier import (
     assert_executive_dossier_enabled,
 )
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
+from emulatrx_tte.mcp_server import register_subgroup_hte_tool
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
     _normalize_any_protocol,
@@ -52,6 +53,7 @@ from emulatrx_tte.rct_matcher import (
 )
 from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES, builtin_syn_sample_digests
 from emulatrx_tte.synthetic import generate_synthetic_cohort
+from emulatrx_tte.subgroup_hte import assert_subgroup_hte_enabled
 from emulatrx_tte.tipping_point import (
     TIPPING_CONTOUR_ARTIFACTS,
     TIPPING_CONTOUR_JSON_FILENAME,
@@ -80,6 +82,7 @@ CANONICAL_TOOLS = (
     "get_tte_artifact_manifest",
     "acknowledge_tte_handback",
     "get_tte_result_summary",
+    "analyze_prespecified_subgroup_hte",
     "export_tte_artifact",
     "benchmark_rct_and_negative_control",
 )
@@ -166,8 +169,9 @@ def _remediation(failures: list[dict], *, is_ccw: bool = False) -> list[dict]:
 
 
 def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: list[Path] | None = None) -> None:
-    """Register 17 core tools, the gated benchmark tool, 6 aliases and 6 resources."""
+    """Register core tools, including aggregate-only subgroup HTE, aliases and resources."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
+    register_subgroup_hte_tool(mcp, runner)
 
     def _resolve_file(file_path: str) -> Path:
         candidate = Path(file_path).expanduser().resolve()
@@ -1585,6 +1589,13 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             assert_executive_dossier_enabled()
         if artifact_name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
+        if artifact_name in ("subgroup_hte.json", "subgroup_hte.svg"):
+            assert_subgroup_hte_enabled()
+            if (status.get("kind") != "synthetic_tte"
+                    or status.get("project_mode") != SOURCE_MODE_SYNTHETIC_ONLY):
+                raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Subgroup artifacts require a synthetic_tte run")
+            if status.get("state") != "completed" or status.get("gate_status") != "passed":
+                raise ContractError("SUBGROUP_GATE_BLOCKED", "Overall TTE gate did not pass")
         if status.get("state") not in ("completed", "blocked"):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
         name = EXECUTIVE_DOSSIER_FILENAME if artifact_name in EXECUTIVE_DOSSIER_ALIASES else artifact_name
@@ -1594,6 +1605,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             EXECUTIVE_DOSSIER_FILENAME,
             TIPPING_CONTOUR_JSON_FILENAME,
             TIPPING_CONTOUR_SVG_FILENAME,
+            "subgroup_hte.json",
+            "subgroup_hte.svg",
             "report.html",
             "dualmode_report.html",
             "protocol_document.md",

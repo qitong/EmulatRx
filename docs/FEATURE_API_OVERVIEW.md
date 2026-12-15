@@ -17,6 +17,7 @@
 | **`main@004508de` 已合入** | 双入口五步单焦点工作台 + 五维 PICO-T 对齐门禁 + 双轨 TTE | 「自有脱敏队列 / 临床研究想法」双入口（含 4 套内置样表：心肾心衰、KEYNOTE-189 免疫肺癌、CAROLINA 糖尿病心血管、FLAURA EGFR 肺癌）、实时 `ClinicalTrials.gov` 检索 + 五维 PICO-T 对齐硬上限与 `422` 确认门禁、25 MB 流式上传保护、三层脱敏 LLM 辅助、会话一键物理擦除，以及 `user_cohort` 真项目 / `simulated_cohort` 无数据模拟预演全链路 Web + REST + CLI + MCP 支持 |
 | **`main` 已合入（PR #40；Issue #30 / Item #180）** | 确定性中文《研究设计方案》导出 + MCP `render_tte_protocol_document` + 6 步引导 Skill | 双协议（`tte-protocol-v1` / `tte-ccw-v1`）零幻觉纯 Python 渲染 `protocol_document.md/.html`（含 CLI `render-protocol`、全运行管道及 `exit 3` 阻断包自动内置、`EMULATRX_ENABLE_PROTOCOL_DOC` 回滚开关、`ROW_LEVEL_DATA_PROHIBITED` 逐行记录硬拦截）、`#30` 第 6 阶段只读资源（`emulatrx://schemas/tte-benchmark-v1`、`emulatrx://guides/multiuser-upload-and-stages`）及 `skills/emulatrx-tte-guided/SKILL.md` |
 | **`main` 已合入（PR #42；Item #192）** | 服务端纯合成硬锁（`EMULATRX_SYNTHETIC_INSTANCE_ONLY=1`）+ 启动零删盘 + `:8614` 旧卷隔离预检 | 外部队列上传/票据/MCP 文件与文本摄入/自由备注全入口 `403 SYNTHETIC_INSTANCE_ONLY`（CLI `exit 2`）零字节落盘、内置 4 套样表确定性全行 `SYN-*` 主键、启动 `cleanup(startup=True)` 零 `rmtree`/零 `unlink`、`/opt/emulatrx-preview` 路径/软链/污染卷启动硬拒入、`compose.synthetic-isolated.yaml` 与 `scripts/preflight_synthetic_isolated_preview.py` |
+| **本 Draft PR（Issue #33）** | EmulatRx-S2 预设亚组 HTE（首版 `synthetic_only`） | 最多 3 个协议预声明基线变量、每项 2–4 层、连续变量固定切点；各层独立重拟合 OW，单臂 ESS ≥30 且 max\|SMD\|<0.10 才显示 `RR_CIF(t*)`；乘积交互检验及 Holm 校正；确定性离线森林图 SVG 与总报告联动。 |
 
 ---
 
@@ -225,6 +226,17 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | `emulatrx_tte/tipping_point.py` & CLI `tipping-contour` | 支持直接标量模式（`--rr`、可选 `--ci-low` / `--ci-high`、`--measure-type`、`--measure-label`、`--horizon-days`）与运行目录只读提取模式（`--run-dir`），按 Ding & VanderWeele (2016) 无模型假设闭式双曲线 $RR_{UY} = RR^*(RR_{UD}-1)/(RR_{UD}-RR^*)$ 输出结构化 JSON 与离线零外链 SVG（只读复用 `emulatrx_tte/evalue.py` 校验对角线相对误差 `< 1e-6`）。 | 目标已存在报 `OUTPUT_EXISTS`（`exit 2`）；95% CI 跨 `1.0` 时标记 `ci_crosses_null=true`、`evalue_ci_limit=1.0` 且**严禁绘制误导性 CI 双曲线**；`rr <= 0`、`NaN`/`Inf`、布尔值、非比率尺度（如 `RD`）报 `INVALID_TIPPING_INPUT` / `UNSUPPORTED_TIPPING_MEASURE`（`exit 2` / `HTTP 422`）；夹带逐行患者记录或主体 ID 抛 `ROW_LEVEL_DATA_PROHIBITED`；上游门禁阻断（`exit 3`）时 `tipping-contour --run-dir` 返回 `exit 3` 且 **0 文件写出**。 |
 | 运行产物包、离线 HTML 报告与 MCP 范围 A 联动 | 门禁通过且含有效正比率估计（静态/地标 `rr_cif_primary` 或合成宽限期 CCW `ccw_rr_cif_event1`）时自动落盘 `tipping_point_contour.json` 与 `tipping_point_contour.svg`，登记入 `run_manifest.json` / `preview_manifest.json`、范围 A `get_tte_artifact_manifest` / `export_tte_artifact` 白名单及 `isolation_guard.py` 纯合成核验；`estimates.json` 与 MCP `get_tte_result_summary` 附带紧凑摘要 `tipping_point_sensitivity`（`measured_covariate_benchmarks_included: false`）。 | `report.html`、`dualmode_report.html`、`ccw_preview_report.html` 与 `clinician_executive_dossier.html` 第二章 `2.4` 节内联嵌入 A4 打印友好的二维翻转等高线 SVG 卡片及强制非因果反误读声明；门禁未过（`exit 3`）时 **渲染翻转等高线 SVG 数量严格为 `0`**；公开 RCT 对标刷新总报告后完整保留该卡片且清单 SHA-256 与 `acknowledge_tte_handback` 100% 自洽。 |
 | `EMULATRX_ENABLE_TIPPING_CONTOUR`（默认 `"1"`） | 独立回滚开关（严格布尔解析）；设为 `0` / `false` / `off` / `no` 时运行管道、HTML 报告、一页式总报告与 MCP 摘要自动跳过二维翻转等高线生成。 | 按需 CLI `tipping-contour` 与工件导出显式返回 `ContractError("TIPPING_CONTOUR_FEATURE_DISABLED")`（CLI `exit 2` / `HTTP 503`）。回归：`tests/test_tipping_point_contour.py`。 |
+
+## EmulatRx-S2：预设亚组效应异质性森林图（Issue #33，本 Draft PR）
+
+详见 [EmulatRx-S2 专题 PRD](EmulatRx-S2-Subgroup-HTE-PRD-2026-12-15.md)。首版严格 `synthetic_only`，每行主体 ID 必须满足 `SYN-*`。`prespecified_subgroups` 最多 3 项；每项变量必须在协议 `covariates` 中显式声明且 `assessed_day_offset <= 0`，连续亚组切点必须事前固定，每项 2–4 个互斥层。无自动列扫描和事后最优切点接口。
+
+| 入口 / 产物 / 回滚 | 行为与门禁 |
+| --- | --- |
+| CLI `python -m emulatrx_tte subgroup-hte --protocol ... --cohort ... --out-dir ... [--seed 42]` | 先验证整体诊断门禁；每层独立重拟合 OW，单臂 ESS ≥30、层内 max\|SMD\|<0.10、正值性与 `t*` 内主结局可估才输出 RR_CIF/RD，否则单行红灯熔断并隐藏全部效应数值。 |
+| `run-synthetic`、`subgroup_hte.json`、`subgroup_hte.svg`、`clinician_executive_dossier.html` | 整体门禁通过且协议有预声明时生成确定性离线森林图；逆方差交互 Q/Wald p 与 Holm 校正均作探索性提示，NCO 红灯置灰阳性解读；范围 A 清单登记 SHA-256。 |
+| MCP `analyze_prespecified_subgroup_hte(run_id, seed=42)`、`get_tte_artifact_manifest`、`export_tte_artifact` | 只读访问同租户已完成且整体门禁通过的 `synthetic_tte`；回传仅聚合 HTE，工件范围 A 清单提供字节数与 SHA-256，回滚开关关闭时拒绝按需分析与工件读取。 |
+| `EMULATRX_ENABLE_SUBGROUP_HTE`（默认 `1`） | 独立严格布尔回滚；设为 `0` 时跳过自动工件与报告小节，按需调用返回 `SUBGROUP_HTE_DISABLED`。 |
 
 ## EmulatRx-M1b Slice 2：168h（7 天）滚动终态留存自动清理、`B2` 持久化 UTC 时间戳与 `120/80` 硬上限 `HTTP 429`（Issue #31 / Item #371）
 
