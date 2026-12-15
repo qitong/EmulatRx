@@ -138,10 +138,18 @@ def _resolve_and_check_covariates(
     if missing:
         raise ContractError("INVALID_COHORT_SCHEMA", f"Cohort CSV is missing covariate column(s): {', '.join(missing)}")
 
+    types = {c["name"]: c["type"] for c in protocol.get("covariates", [])}
     for c in cov_names:
-        series = pd.to_numeric(df[c], errors="coerce")
-        if series.isna().any() or not np.all(np.isfinite(series.to_numpy(dtype=np.float64))):
-            raise ContractError("INVALID_COHORT_SCHEMA", f"Covariate column '{c}' contains missing or non-numeric values")
+        if types.get(c) == "categorical":
+            raw = df[c]
+            if raw.isna().any() or not raw.astype(str).str.strip().ne("").all():
+                raise ContractError("INVALID_COHORT_SCHEMA", f"Categorical covariate '{c}' has missing/empty values")
+            if not 2 <= raw.astype(str).nunique() <= 10:
+                raise ContractError("INVALID_COHORT_SCHEMA", f"Categorical covariate '{c}' requires 2..10 levels")
+        else:
+            series = pd.to_numeric(df[c], errors="coerce")
+            if series.isna().any() or not np.all(np.isfinite(series.to_numpy(dtype=np.float64))):
+                raise ContractError("INVALID_COHORT_SCHEMA", f"Covariate column '{c}' contains missing or non-numeric values")
 
     return cov_names
 
@@ -387,6 +395,25 @@ def diagnose_cohort(
     df_excl = df.loc[~keep_mask]
     excl_events = events_int.loc[~keep_mask]
     df_ret = df.loc[keep_mask].copy().reset_index(drop=True)
+    # Encode declared categorical baselines once, then use the same indicator
+    # columns in propensity fitting, SMDs, weighted cohort, and outcome bootstrap.
+    encoded_names: list[str] = []
+    cov_types = {c["name"]: c["type"] for c in protocol.get("covariates", [])}
+    for name in cov_names:
+        if cov_types.get(name) == "categorical":
+            values = df_ret[name].astype(str)
+            levels = sorted(values.unique())
+            if not 2 <= len(levels) <= 10:
+                raise ContractError("INVALID_COHORT_SCHEMA", f"Categorical covariate '{name}' requires 2..10 risk-set levels")
+            for idx, level in enumerate(levels[1:], start=1):
+                indicator = f"{name}__level_{idx}"
+                if indicator in df_ret.columns:
+                    raise ContractError("INVALID_COHORT_SCHEMA", "Categorical indicator name collides with cohort column")
+                df_ret[indicator] = (values == level).astype(float)
+                encoded_names.append(indicator)
+        else:
+            encoded_names.append(name)
+    cov_names = encoded_names
     ret_arm_counts = {aid: int((df_ret["treatment_arm"] == aid).sum()) for aid in arm_ids}
     attrition_rows.append(
         {

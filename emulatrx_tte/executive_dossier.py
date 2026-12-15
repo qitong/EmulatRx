@@ -1642,9 +1642,11 @@ def render_executive_dossier(
                 '<p class="small-muted">阴性对照结局提示残余混杂：阳性亚组方向一致性解读已置灰。</p>'
                 if nco_alert else ""
             )
+            subgroup_cls = "blocked-panel" if nco_alert else "subcard"
+            revoked = '<span class="badge badge-revoked">阴性对照红灯：亚组阳性解读已撤销</span>' if nco_alert else ""
             subgroup_html = (
                 '<section id="subgroup-hte"><h2 class="chapter-title">预设亚组效应异质性（HTE）森林图与层内均衡体检</h2>'
-                f'<div class="subcard" style="overflow:auto">{svg}</div>{gray}<p>{_esc(DISCLAIMER)}</p></section>'
+                f'{revoked}<div class="{subgroup_cls}" style="overflow:auto">{svg}</div>{gray}<p>{_esc(DISCLAIMER)}</p></section>'
             )
 
     # Chapter 3

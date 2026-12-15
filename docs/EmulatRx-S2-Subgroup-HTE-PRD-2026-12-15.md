@@ -10,11 +10,11 @@
 
 CLI：`python -m emulatrx_tte subgroup-hte --protocol protocol.json --cohort synth.csv --out-dir result --seed 42`。该入口先复核整体 OW 诊断门禁；`exit 3` 不发布亚组结果。`run-synthetic` 在协议声明亚组且上游整体门禁通过时自动加入 `subgroup_hte.json`、`subgroup_hte.svg` 和一页式临床总报告。`EMULATRX_ENABLE_SUBGROUP_HTE=0` 独立跳过自动产物，按需 CLI 返回 `SUBGROUP_HTE_DISABLED`（`exit 2`）。
 
-预览服务的合成运行同样仅在整体门禁通过时生成两项工件。MCP `analyze_prespecified_subgroup_hte(run_id, seed=42)` 仅从同租户已完成的 `synthetic_tte` 运行读取协议与 `SYN-*` 队列，确定性回传聚合结果；`get_tte_artifact_manifest` 和 `export_tte_artifact` 通过范围 A 白名单返回两项工件的精确字节数与 SHA-256。关闭回滚开关后，MCP 按需调用和工件读取返回 `SUBGROUP_HTE_DISABLED`。
+预览服务的合成运行同样仅在整体门禁通过时生成两项工件。MCP `analyze_prespecified_subgroup_hte(run_id, seed=None, bootstrap_iterations=None)` 在同租户共享读锁内读取已完成 `synthetic_tte` 运行的协议与筛选后的 `screen/eligible_cohort.csv`，默认沿用运行的种子和有效 bootstrap 次数，确定性回传聚合结果；所有路径逐段检查符号链接与目录边界。`get_tte_artifact_manifest` 和 `export_tte_artifact` 通过范围 A 白名单返回两项工件的精确字节数与 SHA-256。关闭回滚开关后，MCP 按需调用和工件读取返回 `SUBGROUP_HTE_DISABLED`。
 
 ## 估计量与单层熔断
 
-全人群 max|SMD| < 0.10 只能保证边际平衡，亚组内方向相反的混杂可相互抵消。对每个预声明亚组层，剔除当前分层变量，单独拟合逻辑倾向模型；治疗臂 OW 为 `1-e(X)`，对照臂为 `e(X)`。记录两臂 Kish ESS、其余全部协议基线协变量的 OW 后最大绝对 SMD 与零方差列。ESS 门限为 `max(30, protocol.min_ess_ratio × 层内原始单臂人数)`，不得降低 30。
+全人群 max|SMD| < 0.10 只能保证边际平衡，亚组内方向相反的混杂可相互抵消。对每个预声明亚组层单独拟合逻辑倾向模型；二元或类别分层变量在层内为常数，连续切点变量则保留层内剩余变异。治疗臂 OW 为 `1-e(X)`，对照臂为 `e(X)`。记录两臂 Kish ESS、全部适用基线协变量的 OW 后最大绝对 SMD 与零方差列。ESS 门限为 `max(30, protocol.min_ess_ratio × 层内原始单臂人数)`，不得降低 30；单臂人数小于 5 时 ESS 也掩码。观测性 landmark 分析只纳入 landmark 后仍未发生事件或删失的风险集，并以 landmark 日为 CIF 起点。
 
 每层还需满足 max|SMD| < 0.10、无倾向评分分离、两臂在 `t*` 内均有主结局风险。`t*` 固定取协议已排序的 `followup.horizon_days` 首项，不按数据搜索时点。风险使用既有加权 Aalen–Johansen 估计器；观察时间先在 `t*` 行政截断，晚发事件记作删失，绝不回填。任何门禁失败后该层 `SUBGROUP_GATE_BLOCKED`、红灯与结构化原因码保留，RR/RD 及置信区间均为 `null`，SVG 不画该行的点和横线。原始分臂人数或 `t*` 内事件数 `<5` 时写作 `"<5"`。
 

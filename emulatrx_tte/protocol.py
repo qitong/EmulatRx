@@ -7,7 +7,7 @@ import re
 
 from ._common import (
     ALLOWED_SOURCE_MODES,
-    ContractError,
+    ContractError as _ContractError,
     METHODOLOGICAL_DISCLAIMER,
     PROTOCOL_VERSION,
     atomic_publish,
@@ -44,9 +44,24 @@ ALLOWED_ASSIGNMENT_MODES = frozenset(("observational_baseline", "observational_l
 ALLOWED_COMPETING_HANDLING = frozenset(("none", "explicit_cif_and_subdistribution"))
 ALLOWED_ESTIMANDS = frozenset(("ATE", "ATO", "PAIRWISE_ATO", "GENERALIZED_ATO"))
 ALLOWED_EFFECT_MEASURES = frozenset(("RD", "RR_CIF", "sHR", "csHR", "HR"))
+_S2_ERROR_CODES = frozenset({
+    "SUBGROUP_HTE_DISABLED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "SUBGROUP_GATE_BLOCKED",
+    "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
+    "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
+    "INVALID_SUBGROUP_ROLE",
+})
+
+
+class ContractError(_ContractError):
+    def __init__(self, code: str, detail: str, **kwargs):
+        if code in _S2_ERROR_CODES and not detail.startswith(f"{code}:"):
+            detail = f"{code}: {detail}"
+        super().__init__(code, detail, **kwargs)
+
+
 _FORBIDDEN_SUBGROUP_NAME = re.compile(
     r"(?:^|_)(?:id|subject|patient|person|record|mrn|treatment|arm|exposure|outcome|event|"
-    r"duration|followup|follow_up|censor|nco|negative_control)(?:_|$)", re.I
+    r"duration|followup|follow_up|censor|nco|negative_control|case_no)(?:_|$)", re.I
 )
 
 

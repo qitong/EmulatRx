@@ -1593,9 +1593,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             assert_subgroup_hte_enabled()
             if (status.get("kind") != "synthetic_tte"
                     or status.get("project_mode") != SOURCE_MODE_SYNTHETIC_ONLY):
-                raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Subgroup artifacts require a synthetic_tte run")
+                raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "SUBGROUP_HTE_SYNTHETIC_ONLY: Subgroup artifacts require a synthetic_tte run")
             if status.get("state") != "completed" or status.get("gate_status") != "passed":
-                raise ContractError("SUBGROUP_GATE_BLOCKED", "Overall TTE gate did not pass")
+                raise ContractError("SUBGROUP_GATE_BLOCKED", "SUBGROUP_GATE_BLOCKED: Overall TTE gate did not pass")
         if status.get("state") not in ("completed", "blocked"):
             raise ContractError("ARTIFACT_NOT_FOUND", "ARTIFACT_NOT_FOUND: artifact is unavailable while run is not terminal")
         name = EXECUTIVE_DOSSIER_FILENAME if artifact_name in EXECUTIVE_DOSSIER_ALIASES else artifact_name

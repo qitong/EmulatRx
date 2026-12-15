@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ from emulatrx_tte.pipeline import run_synthetic_pipeline
 from emulatrx_tte.synthetic import generate_synthetic_cohort
 from emulatrx_tte.mcp_server import register_subgroup_hte_tool
 from emulatrx_tte.subgroup_hte import (
-    analyze_subgroup_hte, assert_no_row_level_data, render_subgroup_svg, subgroup_hte_command,
+    _design, analyze_subgroup_hte, assert_no_row_level_data, render_subgroup_svg, subgroup_hte_command,
 )
 
 
@@ -256,9 +257,11 @@ class SubgroupHTETests(unittest.TestCase):
         out = self.base / "pipeline"
         _, code = run_synthetic_pipeline(
             protocol_path, seed=42, cases=700, weight_method="overlap",
-            bootstrap_iterations=20, out_dir=out,
+            bootstrap_iterations=20, horizons_days=[60.0], out_dir=out,
         )
         self.assertEqual(code, 0)
+        self.assertEqual(json.loads((out / "subgroup_hte.json").read_text())["horizon_days"], 60.0)
+        self.assertIn("60", next(iter(json.loads((out / "estimates.json").read_text())["contrasts"].values()))["horizons"])
         for name in ("subgroup_hte.json", "subgroup_hte.svg", "clinician_executive_dossier.html"):
             self.assertTrue((out / name).is_file(), name)
         manifest = json.loads((out / "run_manifest.json").read_text())
@@ -303,10 +306,10 @@ class SubgroupHTETests(unittest.TestCase):
 
     def test_read_only_mcp_tool_has_no_subject_ids(self):
         root = self.base / "stored_run"
-        (root / "cohort").mkdir(parents=True)
+        (root / "screen").mkdir(parents=True)
         raw = _protocol()
         (root / "protocol.json").write_text(json.dumps(raw), encoding="utf-8")
-        _cohort(300).to_csv(root / "cohort" / "cohort.csv", index=False)
+        _cohort(300).to_csv(root / "screen" / "eligible_cohort.csv", index=False)
 
         class MCP:
             tools = {}
@@ -317,15 +320,26 @@ class SubgroupHTETests(unittest.TestCase):
                 return register
 
         class Runner:
+            def _namespace(self):
+                return "default"
+            def _tenant_lock(self, _ns, shared=False):
+                assert shared
+                return nullcontext()
             def get(self, _run_id):
-                return {"project_mode": "synthetic_only", "kind": "synthetic_tte", "state": "completed", "gate_status": "passed"}
+                return {"project_mode": "synthetic_only", "kind": "synthetic_tte", "state": "completed",
+                        "gate_status": "passed", "seed": 42, "bootstrap_iterations": 25}
             def _path(self, _run_id):
                 return root
+            def _assert_contained(self, path):
+                return path
+            def _assert_run_artifact_contained(self, _root, path):
+                return path
 
         mcp = MCP()
         register_subgroup_hte_tool(mcp, Runner())
         result = mcp.tools["analyze_prespecified_subgroup_hte"]("a" * 32)
         self.assertEqual(result["data_mode"], "synthetic_only")
+        self.assertEqual(result["bootstrap_iterations"], 25)
         self.assertNotIn("SYN-", json.dumps(result))
 
     def test_preview_runner_scope_a_manifest_and_export(self):
@@ -352,6 +366,138 @@ class SubgroupHTETests(unittest.TestCase):
             exported = runner.read_artifact_snapshot(run_id, "subgroup_hte.json",
                                                      artifact_name="subgroup_hte.json", mode="json")
             self.assertNotIn("SYN-", json.dumps(exported))
+            class MCP:
+                tools = {}
+                def tool(self, **_kwargs):
+                    def register(fn):
+                        self.tools[fn.__name__] = fn
+                        return fn
+                    return register
+            mcp = MCP()
+            register_subgroup_hte_tool(mcp, runner)
+            self.assertEqual(mcp.tools["analyze_prespecified_subgroup_hte"](run_id),
+                             json.loads((runner._path(run_id) / "subgroup_hte.json").read_text()))
+            run_root = runner._path(run_id)
+            screen = run_root / "screen"
+            moved = run_root / "screen_original"
+            screen.rename(moved)
+            screen.symlink_to(moved, target_is_directory=True)
+            with self.assertRaises(ContractError) as blocked:
+                mcp.tools["analyze_prespecified_subgroup_hte"](run_id)
+            self.assertEqual(blocked.exception.code, "PATH_TRAVERSAL_BLOCKED")
+
+    def test_landmark_excludes_early_events_and_aligns_origin(self):
+        raw = _protocol()
+        raw["assignment_mode"] = "observational_landmark"
+        raw["time_zero"]["landmark_day"] = 30
+        frame = _cohort(500)
+        early = frame.index[:20]
+        frame.loc[early, "duration_day"] = 20
+        frame.loc[early, "event_code"] = 1
+        result = self._run(raw, frame, boots=20)
+        rows = result["subgroups"][0]["strata"]
+        retained = frame.loc[frame.duration_day > 30]
+        self.assertEqual(sum(int(r["n_control"]) + int(r["n_treated"]) for r in rows), len(retained))
+        with patch("emulatrx_tte.subgroup_hte.weighted_aalen_johansen_cif", wraps=__import__(
+            "emulatrx_tte.subgroup_hte", fromlist=["weighted_aalen_johansen_cif"]
+        ).weighted_aalen_johansen_cif) as cif:
+            self._run(raw, frame, boots=20)
+            self.assertTrue(cif.called)
+            self.assertTrue(all(call.kwargs["origin_day"] == 30 for call in cif.call_args_list))
+
+    def test_cutpoint_retains_continuous_baseline_and_stricter_gates(self):
+        raw = _protocol({"variable": "age", "label": "Age", "kind": "continuous_cutpoint", "cutpoint": 65})
+        frame = _cohort(700)
+        X, names = _design(frame, validate_protocol_dict(raw), None)
+        self.assertIn("age", names)
+        self.assertGreater(np.std(X[frame.age < 65, names.index("age")]), 0)
+        raw["estimand"]["diagnostic_gates"]["max_abs_smd"] = 0.001
+        result = self._run(raw, frame, boots=20)
+        self.assertTrue(all(row["max_abs_smd_ow"] is not None for row in result["subgroups"][0]["strata"]))
+        self.assertTrue(all("age" not in row["constant_covariates"] for row in result["subgroups"][0]["strata"]))
+        self.assertTrue(all(row["max_abs_smd_ow"] < 0.001 for row in result["subgroups"][0]["strata"]))
+
+    def test_categorical_covariate_cli_and_pipeline(self):
+        raw = copy.deepcopy(BASE_PROTOCOL)
+        raw["covariates"][0]["type"] = "categorical"
+        raw["prespecified_subgroups"] = [{"variable": raw["covariates"][0]["name"],
+                                         "label": "Category", "kind": "categorical"}]
+        raw["estimand"]["diagnostic_gates"]["min_ess_ratio"] = 0.1
+        path = self.base / "categorical.json"
+        path.write_text(json.dumps(raw))
+        synth = self.base / "categorical_synth"
+        generate_synthetic_cohort(path, seed=42, cases=700, out_dir=synth)
+        result = subprocess.run([sys.executable, "-m", "emulatrx_tte", "subgroup-hte", "--protocol", str(path),
+                                 "--cohort", str(synth / "cohort.csv"), "--out-dir", str(self.base / "cat_hte"),
+                                 "--bootstrap-iterations", "20"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads((self.base / "cat_hte/subgroup_hte.json").read_text())["subgroups"][0]["strata"]), 3)
+        completed, code = run_synthetic_pipeline(path, seed=42, cases=700, weight_method="overlap",
+                                                 bootstrap_iterations=20, out_dir=self.base / "cat_pipeline")
+        self.assertEqual(code, 0, completed)
+
+    def test_subject_id_guard_error_prefixes_and_http_codes(self):
+        import importlib
+        web_secret = self.base / "web_secret"
+        mcp_secret = self.base / "mcp_secret"
+        web_secret.write_text("w" * 40)
+        mcp_secret.write_text("m" * 40)
+        with patch.dict(os.environ, {"EMULATRX_WEB_PASSWORD_FILE": str(web_secret),
+                                  "EMULATRX_MCP_TOKEN_FILE": str(mcp_secret)}):
+            service = importlib.import_module("emulatrx_preview.app")
+        _contract_error_json = service._contract_error_json
+        from emulatrx_tte.subgroup_hte import ContractError as S2Error
+        for code, status in (("SUBGROUP_HTE_SYNTHETIC_ONLY", 403), ("SUBGROUP_HTE_DISABLED", 503),
+                             ("TOO_MANY_SUBGROUPS", 422), ("INVALID_SUBGROUP_ROLE", 422)):
+            self.assertEqual(_contract_error_json(S2Error(code, "probe")).status_code, status)
+            self.assertIn(code + ":", str(S2Error(code, "probe")))
+        import asyncio
+        from types import SimpleNamespace
+        from emulatrx_tte._common import ContractError as BaseError
+        with patch.object(service.runner, "read_artifact_bytes", side_effect=BaseError("SUBGROUP_HTE_DISABLED", "off")):
+            response = asyncio.run(service.download_artifact(SimpleNamespace(
+                path_params={"run_id": "a" * 32, "name": "subgroup_hte.json"})))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(json.loads(response.body)["code"], "SUBGROUP_HTE_DISABLED")
+        for name in ("Patient_ID", "deid_patient_id", "case_no"):
+            frame = _cohort(100)
+            frame[name] = frame["synthetic_case_id"]
+            frame.loc[0, name] = "REAL-MRN-0"
+            with self.assertRaises(ContractError) as raised:
+                self._run(_protocol(), frame, boots=20)
+            self.assertEqual(raised.exception.code, "SUBGROUP_HTE_SYNTHETIC_ONLY")
+
+    def test_small_cell_ess_mask_and_interaction_metadata(self):
+        raw = _protocol({"variable": "category", "label": "Category", "kind": "categorical"})
+        frame = _cohort(350)
+        frame["category"] = 0
+        frame.loc[0, ["category", "treatment_idx", "treatment_arm"]] = [2, 0, "strategy_control"]
+        frame.loc[1:149, "category"] = 1
+        result = self._run(raw, frame, boots=20)
+        sparse = result["subgroups"][0]["strata"][2]
+        self.assertEqual(sparse["n_control"], "<5")
+        self.assertIsNone(sparse["ess_control"])
+        self.assertIn("passing_strata_count", result["subgroups"][0])
+        self.assertIn("interaction_df", result["subgroups"][0])
+
+    def test_strict_positivity_and_nco_revoked_styling(self):
+        from emulatrx_tte.subgroup_hte import _fit
+        from emulatrx_tte.executive_dossier import render_executive_dossier
+        frame = _cohort(300)
+        with self.assertRaises(ValueError):
+            _fit(frame[["age", "risk_bin"]].to_numpy(), frame["treatment_idx"].to_numpy(), 0.49)
+        rendered = render_executive_dossier(
+            validate_protocol_dict(_protocol()), gate_status="passed", diagnostics={"gate_status": "passed"},
+            ingest_manifest={"source_mode": "synthetic_only"},
+            estimates={"contrasts": {}},
+            subgroup_hte={"schema_version": "tte-subgroup-hte-v1", "subgroups": []},
+            benchmark_result={"negative_control": {"residual_confounding_alert": True,
+                                                   "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED"}},
+        )
+        self.assertTrue(rendered["nco_alert"])
+        self.assertIn('id="subgroup-hte"', rendered["html"])
+        self.assertIn('class="blocked-panel"', rendered["html"])
+        self.assertIn('class="badge badge-revoked"', rendered["html"])
 
 
 if __name__ == "__main__":

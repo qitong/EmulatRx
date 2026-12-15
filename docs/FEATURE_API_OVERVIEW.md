@@ -235,7 +235,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | --- | --- |
 | CLI `python -m emulatrx_tte subgroup-hte --protocol ... --cohort ... --out-dir ... [--seed 42]` | 先验证整体诊断门禁；每层独立重拟合 OW，单臂 ESS ≥30、层内 max\|SMD\|<0.10、正值性与 `t*` 内主结局可估才输出 RR_CIF/RD，否则单行红灯熔断并隐藏全部效应数值。 |
 | `run-synthetic`、`subgroup_hte.json`、`subgroup_hte.svg`、`clinician_executive_dossier.html` | 整体门禁通过且协议有预声明时生成确定性离线森林图；逆方差交互 Q/Wald p 与 Holm 校正均作探索性提示，NCO 红灯置灰阳性解读；范围 A 清单登记 SHA-256。 |
-| MCP `analyze_prespecified_subgroup_hte(run_id, seed=42)`、`get_tte_artifact_manifest`、`export_tte_artifact` | 只读访问同租户已完成且整体门禁通过的 `synthetic_tte`；回传仅聚合 HTE，工件范围 A 清单提供字节数与 SHA-256，回滚开关关闭时拒绝按需分析与工件读取。 |
+| MCP `analyze_prespecified_subgroup_hte(run_id, seed=None, bootstrap_iterations=None)`、`get_tte_artifact_manifest`、`export_tte_artifact` | 共享读锁内读取同租户已完成且整体门禁通过的 `synthetic_tte` 筛选队列；默认沿用运行种子与 bootstrap 次数，逐段阻断符号链接；回传仅聚合 HTE，工件范围 A 清单提供字节数与 SHA-256，回滚开关关闭时拒绝按需分析与工件读取。 |
 | `EMULATRX_ENABLE_SUBGROUP_HTE`（默认 `1`） | 独立严格布尔回滚；设为 `0` 时跳过自动工件与报告小节，按需调用返回 `SUBGROUP_HTE_DISABLED`。 |
 
 ## EmulatRx-M1b Slice 2：168h（7 天）滚动终态留存自动清理、`B2` 持久化 UTC 时间戳与 `120/80` 硬上限 `HTTP 429`（Issue #31 / Item #371）

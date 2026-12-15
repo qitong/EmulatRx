@@ -105,7 +105,7 @@ def run_synthetic_pipeline(
 
     raw_proto, protocol = load_and_validate_protocol(protocol_path)
     if protocol.get("prespecified_subgroups") and protocol.get("project_mode", SOURCE_MODE_SYNTHETIC_ONLY) != SOURCE_MODE_SYNTHETIC_ONLY:
-        raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Prespecified subgroup HTE requires synthetic_only project_mode")
+        raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "SUBGROUP_HTE_SYNTHETIC_ONLY: Prespecified subgroup HTE requires synthetic_only project_mode")
     competing_codes = protocol["outcomes"]["competing_event_codes"]
     if (
         protocol["outcomes"]["competing_event_handling"] != "explicit_cif_and_subdistribution"
@@ -244,7 +244,7 @@ def run_synthetic_pipeline(
             hte = analyze_subgroup_hte(
                 protocol, synth_dir / "cohort.csv", data_mode=SOURCE_MODE_SYNTHETIC_ONLY,
                 overall_gate_passed=True, seed=seed,
-                bootstrap_iterations=max(20, bootstrap_iterations),
+                bootstrap_iterations=max(20, bootstrap_iterations), horizon=horizons[0],
             )
             hte_dir = work / "05_subgroup_hte"
             hte_dir.mkdir()

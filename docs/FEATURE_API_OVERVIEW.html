@@ -448,7 +448,7 @@
   <table><thead><tr><th>入口 / 开关 / 工件</th><th>输入与计算</th><th>返回 / 治理边界</th></tr></thead><tbody>
     <tr><td>CLI <code>subgroup-hte</code></td><td><code>--protocol</code>、<code>--cohort</code>、<code>--out-dir</code>、可选 <code>--seed</code>；先核验整体门禁，各亚组层独立重拟合 OW，在预设 <code>t*</code> 计算加权 Aalen–Johansen <code>RR_CIF</code> 和 RD。</td><td>单臂 ESS ≥30、层内 max|SMD|&lt;0.10、正值性及两臂时点主结局风险均可估才显示效应；失败层红灯、全部效应值为 <code>null</code>、稀疏原始计数 &lt;5 掩码。</td></tr>
     <tr><td><code>run-synthetic</code> 自动工件与一页式总报告</td><td>协议预声明且整体门禁通过时生成 <code>subgroup_hte.json</code>、无外链确定性 <code>subgroup_hte.svg</code>，嵌入临床总报告并记录 SHA-256。</td><td>逆方差交互 Q/Wald p 与 Holm–Bonferroni 校正（标注 M）均为探索性；NCO 红灯置灰阳性方向一致性解读，禁止确证性疗效或个体化处方推断。</td></tr>
-    <tr><td>MCP <code>analyze_prespecified_subgroup_hte</code>、<code>get_tte_artifact_manifest</code>、<code>export_tte_artifact</code></td><td>仅以同租户已完成的 <code>synthetic_tte</code> 运行编号读取预声明协议和 <code>SYN-*</code> 队列；返回聚合分析，范围 A 工件清单提供精确字节数与 SHA-256。</td><td>整体门禁失败、非合成来源或回滚关闭时失败关闭；零逐行数组和主体标识回传。</td></tr>
+    <tr><td>MCP <code>analyze_prespecified_subgroup_hte</code>、<code>get_tte_artifact_manifest</code>、<code>export_tte_artifact</code></td><td>共享读锁内以同租户已完成的 <code>synthetic_tte</code> 运行编号读取预声明协议和筛选后的 <code>screen/eligible_cohort.csv</code>；默认沿用运行种子与 bootstrap 次数，返回聚合分析，范围 A 工件清单提供精确字节数与 SHA-256。</td><td>逐段拒绝符号链接；整体门禁失败、非合成来源或回滚关闭时失败关闭；零逐行数组和主体标识回传。</td></tr>
     <tr><td><code>EMULATRX_ENABLE_SUBGROUP_HTE</code></td><td>默认 <code>1</code>，由严格布尔解析器读取；<code>0</code> 独立关闭自动生成与总报告小节。</td><td>按需调用返回 <code>SUBGROUP_HTE_DISABLED</code>；非合成输入返回 <code>SUBGROUP_HTE_SYNTHETIC_ONLY</code>。</td></tr>
   </tbody></table>
 </section>

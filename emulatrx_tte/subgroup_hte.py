@@ -19,7 +19,7 @@ import pandas as pd
 from scipy.stats import chi2, norm
 
 from ._common import (
-    ContractError, GateBlockedError, SOURCE_MODE_SYNTHETIC_ONLY, atomic_publish, check_destination,
+    ContractError as _ContractError, GateBlockedError as _GateBlockedError, SOURCE_MODE_SYNTHETIC_ONLY, atomic_publish, check_destination,
     is_strict_int, is_strict_number, json_bytes, parse_strict_bool_env, sha256_file,
 )
 from .competing_risks import evaluate_step_curve, weighted_aalen_johansen_cif
@@ -39,6 +39,18 @@ _HEX = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _COLORS = {"ink": "#17253A", "muted": "#64748B", "green": "#16834A", "red": "#C73535",
            "axis": "#CBD5E1", "blue": "#2563EB", "white": "#FFFFFF"}
 assert all(_HEX.fullmatch(c) for c in _COLORS.values())
+
+
+class ContractError(_ContractError):
+    """Keep S2 codes visible through transports that expose only exception text."""
+
+    def __init__(self, code: str, detail: str, **kwargs):
+        super().__init__(code, detail if detail.startswith(f"{code}:") else f"{code}: {detail}", **kwargs)
+
+
+class GateBlockedError(_GateBlockedError):
+    def __init__(self, code: str, detail: str, **kwargs):
+        super().__init__(code, detail if detail.startswith(f"{code}:") else f"{code}: {detail}", **kwargs)
 
 
 def is_subgroup_hte_enabled() -> bool:
@@ -73,8 +85,9 @@ def _read_synthetic_cohort(path: Path, protocol: dict) -> pd.DataFrame:
         df = pd.read_csv(path, low_memory=False)
     except (OSError, UnicodeError, ValueError) as exc:
         raise ContractError("INVALID_COHORT_SCHEMA", "Cannot read synthetic cohort CSV") from exc
-    id_cols = [c for c in ("synthetic_case_id", "subject_id", "subject_identifier", "patient_id",
-                           "patient_identifier", "person_id", "record_id", "mrn", "id") if c in df]
+    id_names = {"synthetic_case_id", "subject_id", "__subject_id", "subject_identifier", "patient_id",
+                "patient_identifier", "deid_patient_id", "person_id", "record_id", "case_no", "mrn", "id"}
+    id_cols = [c for c in df if c.strip().lower() in id_names]
     if not id_cols or df.empty or len(df) > 50000:
         raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Explicit SYN-* subject identifiers are required")
     for col in id_cols:
@@ -144,7 +157,7 @@ def _strata(df: pd.DataFrame, spec: dict) -> list[tuple[str, np.ndarray]]:
     return result
 
 
-def _design(df: pd.DataFrame, protocol: dict, excluded: str) -> tuple[np.ndarray, list[str]]:
+def _design(df: pd.DataFrame, protocol: dict, excluded: str | None) -> tuple[np.ndarray, list[str]]:
     columns: list[np.ndarray] = []
     names: list[str] = []
     for cov in protocol["covariates"]:
@@ -162,13 +175,19 @@ def _design(df: pd.DataFrame, protocol: dict, excluded: str) -> tuple[np.ndarray
     return (np.column_stack(columns) if columns else np.empty((len(df), 0), dtype=float)), names
 
 
-def _fit(X: np.ndarray, arm: np.ndarray) -> tuple[np.ndarray, float, float, float, list[str], np.ndarray]:
+def _fit(X: np.ndarray, arm: np.ndarray, positivity_eps: float) -> tuple[np.ndarray, float, float, float, list[str], np.ndarray]:
     if not np.any(arm == 0) or not np.any(arm == 1):
         raise ValueError("one arm empty")
     varying = np.std(X, axis=0) > 1e-12 if X.shape[1] else np.array([], dtype=bool)
     e = fit_binary_logistic_mle(X[:, varying], arm)
-    if not np.isfinite(e).all() or np.min(e) <= 0.0 or np.max(e) >= 1.0:
+    if not np.isfinite(e).all() or np.min(e) < positivity_eps or np.max(e) > 1.0 - positivity_eps:
         raise ValueError("propensity model diverged")
+    fitted_x = X[:, varying]
+    if fitted_x.shape[1]:
+        fitted_x = (fitted_x - np.mean(fitted_x, axis=0)) / np.std(fitted_x, axis=0)
+    score = np.column_stack([np.ones(len(arm)), fitted_x]).T @ (arm - e) / len(arm)
+    if not np.isfinite(score).all() or float(np.max(np.abs(score))) > 1e-5:
+        raise ValueError("propensity model failed MLE score convergence")
     w = np.where(arm == 1, 1.0 - e, e)
     ess0, ess1 = (float(kish_ess(w[arm == a])) for a in (0, 1))
     smds: list[float] = []
@@ -185,14 +204,16 @@ def _fit(X: np.ndarray, arm: np.ndarray) -> tuple[np.ndarray, float, float, floa
     return w, ess0, ess1, max(smds, default=0.0), constant, e
 
 
-def _cif(time: np.ndarray, event: np.ndarray, arm: np.ndarray, w: np.ndarray, horizon: float) -> tuple[float, float]:
+def _cif(time: np.ndarray, event: np.ndarray, arm: np.ndarray, w: np.ndarray,
+         horizon: float, origin_day: float) -> tuple[float, float]:
     # Explicit administrative censoring prevents events after t* entering any risk calculation.
     t = np.minimum(time, horizon)
     ev = np.where(time <= horizon, event, 0)
     risks = []
     for a in (0, 1):
         mask = arm == a
-        curve = weighted_aalen_johansen_cif(t[mask], np.where(ev[mask] > 1, 2, ev[mask]), w[mask])
+        curve = weighted_aalen_johansen_cif(t[mask], np.where(ev[mask] > 1, 2, ev[mask]),
+                                            w[mask], origin_day=origin_day)
         risks.append(float(evaluate_step_curve(curve["time_day"], curve["cif_primary"], [horizon])[0]))
     return risks[0], risks[1]
 
@@ -202,7 +223,8 @@ def _mask_small(n: int) -> int | str:
 
 
 def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], horizon: float,
-                      min_ratio: float, rng: np.random.Generator, bootstrap_iterations: int) -> dict:
+                      origin_day: float, min_ratio: float, positivity_eps: float, smd_limit: float,
+                      rng: np.random.Generator, bootstrap_iterations: int) -> dict:
     arm = df["treatment_idx"].to_numpy(dtype=int)
     time = df["duration_day"].to_numpy(dtype=float)
     event = df["event_code"].to_numpy(dtype=int)
@@ -215,28 +237,31 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
            "block_reasons": [], "rr_cif": None, "rr_ci_lower": None, "rr_ci_upper": None,
            "rd_cif": None, "rd_ci_lower": None, "rd_ci_upper": None, "log_rr_variance": None}
     reasons = row["block_reasons"]
-    if n0 == 0 or n1 == 0:
+    if n0 < 30 or n1 < 30:
         reasons.append("ESS_BELOW_30_PER_ARM")
+    if n0 == 0 or n1 == 0:
         return row
     try:
-        w, ess0, ess1, smd, constant, e = _fit(X, arm)
+        w, ess0, ess1, smd, constant, e = _fit(X, arm, positivity_eps)
     except (ValueError, FloatingPointError, np.linalg.LinAlgError):
         reasons.append("PROPENSITY_SEPARATION")
         return row
-    row.update(ess_control=round(ess0, 6), ess_treated=round(ess1, 6),
+    row.update(ess_control=round(ess0, 6) if n0 >= 5 else None,
+               ess_treated=round(ess1, 6) if n1 >= 5 else None,
                max_abs_smd_ow=round(smd, 10) if math.isfinite(smd) else None,
                constant_covariates=sorted(set(cov_names[int(j)] for j in constant)))
-    if ess0 < max(30.0, min_ratio * n0) or ess1 < max(30.0, min_ratio * n1):
+    if ((ess0 < max(30.0, min_ratio * n0) or ess1 < max(30.0, min_ratio * n1))
+            and "ESS_BELOW_30_PER_ARM" not in reasons):
         reasons.append("ESS_BELOW_30_PER_ARM")
-    if not math.isfinite(smd) or smd >= 0.10:
+    if not math.isfinite(smd) or smd >= smd_limit:
         reasons.append("MAX_ABS_SMD_EXCEEDED")
-    if np.min(e) <= 1e-5 or np.max(e) >= 1.0 - 1e-5 or not np.isfinite(w).all():
+    if np.min(e) < positivity_eps or np.max(e) > 1.0 - positivity_eps or not np.isfinite(w).all():
         reasons.append("PROPENSITY_SEPARATION")
     if ev0 == 0 or ev1 == 0:
         reasons.append("ZERO_HORIZON_PRIMARY_EVENTS")
     if reasons:
         return row
-    c0, c1 = _cif(time, event, arm, w, horizon)
+    c0, c1 = _cif(time, event, arm, w, horizon, origin_day)
     if c0 <= 0 or c1 <= 0:
         reasons.append("ZERO_HORIZON_PRIMARY_EVENTS")
         return row
@@ -248,15 +273,15 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         if not np.any(ba == 0) or not np.any(ba == 1):
             continue
         try:
-            bw, *_ = _fit(X[idx], ba)
-            bc0, bc1 = _cif(bt, be, ba, bw, horizon)
+            bw, *_ = _fit(X[idx], ba, positivity_eps)
+            bc0, bc1 = _cif(bt, be, ba, bw, horizon, origin_day)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             continue
         if bc0 > 0 and bc1 > 0:
             log_rrs.append(math.log(bc1 / bc0))
             rds.append(bc1 - bc0)
     if len(log_rrs) < max(20, math.ceil(bootstrap_iterations * 0.8)):
-        reasons.append("BOOTSTRAP_UNSTABLE")
+        reasons.append("PROPENSITY_SEPARATION")
         return row
     var = float(np.var(log_rrs, ddof=1))
     if var <= 0 or not math.isfinite(var):
@@ -305,25 +330,37 @@ def analyze_subgroup_hte(protocol: dict, cohort_path: Path, *, data_mode: str = 
     if horizon is not None and not is_strict_number(horizon):
         raise ContractError("INVALID_FOLLOWUP", "HTE horizon must be a finite protocol-prespecified number")
     horizon = float(horizon if horizon is not None else protocol["followup"]["horizon_days"][0])
-    if horizon not in protocol["followup"]["horizon_days"]:
-        raise ContractError("INVALID_FOLLOWUP", "HTE horizon must be protocol-prespecified")
+    if horizon <= 0 or horizon > float(protocol["followup"]["administrative_end_day"]):
+        raise ContractError("INVALID_FOLLOWUP", "HTE horizon must fall within declared follow-up")
     df = _read_synthetic_cohort(cohort_path, protocol)
+    origin_day = float(protocol["time_zero"]["landmark_day"])
+    if origin_day >= horizon:
+        raise ContractError("INVALID_FOLLOWUP", "Landmark must precede the HTE horizon")
+    # Match the upstream diagnostic/estimator risk set before any stratum counts or PS fit.
+    df = df.loc[df["duration_day"] > origin_day].reset_index(drop=True)
     result = {"schema_version": "tte-subgroup-hte-v1", "data_mode": SOURCE_MODE_SYNTHETIC_ONLY,
               "horizon_days": horizon, "estimand": "RR_CIF(t*)", "weighting": "within_stratum_refitted_overlap_ato",
               "bootstrap_iterations": bootstrap_iterations, "seed": seed,
               "disclaimer": DISCLAIMER, "holm_test_count": 0, "subgroups": []}
-    min_ratio = float(protocol["estimand"]["diagnostic_gates"]["min_ess_ratio"])
+    gates = protocol["estimand"]["diagnostic_gates"]
+    min_ratio = float(gates["min_ess_ratio"])
+    positivity_eps = max(1e-5, float(gates.get("positivity_epsilon", 1e-5)))
+    smd_limit = min(0.10, float(gates.get("max_abs_smd", 0.10)))
     for k, spec in enumerate(specs):
-        X_all, cov_names = _design(df, protocol, spec["variable"])
+        X_all, cov_names = _design(df, protocol, spec["variable"] if spec["kind"] != "continuous_cutpoint" else None)
         item = {"variable": spec["variable"], "label": spec["label"], "kind": spec["kind"],
                 "strata": [], "p_interaction": None, "p_interaction_holm": None,
-                "interaction_status": "INSUFFICIENT_PASSING_STRATA"}
+                "interaction_status": "INSUFFICIENT_PASSING_STRATA", "passing_strata_count": 0,
+                "interaction_df": None}
         for g, (level, mask) in enumerate(_strata(df, spec)):
             rng = np.random.default_rng(np.random.SeedSequence([seed, k, g]))
-            row = _estimate_stratum(df.loc[mask], X_all[mask], cov_names, horizon, min_ratio, rng, bootstrap_iterations)
+            row = _estimate_stratum(df.loc[mask], X_all[mask], cov_names, horizon, origin_day,
+                                    min_ratio, positivity_eps, smd_limit, rng, bootstrap_iterations)
             item["strata"].append({"level": level, **row})
         passing = [row for row in item["strata"] if row["gate_status"] == "PASS"]
+        item["passing_strata_count"] = len(passing)
         if len(passing) >= 2:
+            item["interaction_df"] = len(passing) - 1
             theta = np.array([math.log(row["rr_cif"]) for row in passing])
             var = np.array([row["log_rr_variance"] for row in passing])
             inv = 1.0 / var

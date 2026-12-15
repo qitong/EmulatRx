@@ -90,7 +90,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY"):
         status_http = 403
     elif exc.code in (
         "ARM_MISMATCH_CONFIRMATION_REQUIRED",
@@ -99,6 +99,9 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "UNSUPPORTED_TIPPING_MEASURE",
         "MISSING_RATIO_ESTIMATE",
         "ROW_LEVEL_DATA_PROHIBITED",
+        "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
+        "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
+        "INVALID_SUBGROUP_ROLE",
     ):
         status_http = 422
     elif exc.code == "COHORT_FILE_TOO_LARGE":
@@ -111,6 +114,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "BENCHMARKING_FEATURE_DISABLED",
         "WIZARD_CCW_FEATURE_DISABLED",
         "TIPPING_CONTOUR_FEATURE_DISABLED",
+        "SUBGROUP_HTE_DISABLED",
     ):
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
@@ -1293,6 +1297,7 @@ async def download_artifact(request):
             "PATH_TRAVERSAL_BLOCKED",
             "EXECUTIVE_DOSSIER_FEATURE_DISABLED",
             "TIPPING_CONTOUR_FEATURE_DISABLED",
+            "SUBGROUP_HTE_DISABLED",
         ):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)
