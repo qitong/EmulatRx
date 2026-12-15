@@ -3217,12 +3217,7 @@ def _scan_namespace_readonly(
     surviving_runs = [rw for rw in run_wrappers if rw["entry"]["decision"] not in EVICTION_DECISIONS]
     if len(surviving_runs) > SOFT_MAX_RUNS_PER_USER:
         excess_runs = len(surviving_runs) - SOFT_MAX_RUNS_PER_USER
-        soft_run_candidates = [
-            rw
-            for rw in deletable_runs
-            if rw["entry"]["decision"] == "KEEP_WITHIN_TTL"
-            and rw["entry"]["handback_state"] != "pending_ack"
-        ]
+        soft_run_candidates = [rw for rw in deletable_runs if rw["entry"]["decision"] == "KEEP_WITHIN_TTL"]
         for rw in soft_run_candidates[:excess_runs]:
             rw["entry"]["decision"] = "WOULD_EVICT_SOFT_QUOTA"
             rw["entry"]["reason_code"] = "SOFT_QUOTA_EVICTABLE_OLDEST"

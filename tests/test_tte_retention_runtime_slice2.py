@@ -2028,6 +2028,103 @@ class RetentionRuntimeSlice2Tests(unittest.TestCase):
                         resp_after = client.get(evicted_path, headers=basic_hdr)
                         self.assertEqual(resp_after.status_code, 404, f"Expected 404 for {evicted_path}, got {resp_after.status_code}")
 
+    def test_19_codex_round2_pending_ack_4h_protection_vs_5h_soft_quota_and_168h_under_quota_ttl(self) -> None:
+        """Codex Round-2 B1: (a) 101 pending_ack runs at 5h -> 1 soft-quota eviction leaving 100 dirs; (b) 101 pending_ack runs at 2h -> 0 evictions leaving 101 dirs; (c) <=100 pending_ack runs at 5h..120h -> 0 deletions."""
+        # (a) 101 valid completed pending_ack runs with finished_utc ~5h old (>4h unprotected, <168h TTL) -> 1 soft-quota eviction leaving 100 dirs!
+        runs_5h = self.base / "runs_r2_5h"
+        runs_5h.mkdir(mode=0o700)
+        audit_5h = self.base / "audit_r2_5h"
+        locks_5h = self.base / "locks_r2_5h"
+        eval_5h = T0_UTC + timedelta(hours=5, minutes=10)
+        seeded_5h: list[Path] = []
+        for idx in range(101):
+            rid = _hex32(1900 + idx, "a")
+            fin_iso = _iso_z(T0_UTC + timedelta(seconds=idx))  # ~5h08m..5h10m old at eval_5h
+            seeded_5h.append(
+                _seed_synthetic_run(
+                    runs_5h,
+                    "syn_user_a",
+                    rid,
+                    state="completed",
+                    queued_utc=_iso_z(T0_UTC),
+                    finished_utc=fin_iso,
+                )
+            )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EMULATRX_RUNS_DIR": str(runs_5h),
+                "EMULATRX_AUDIT_DIR": str(audit_5h),
+                "EMULATRX_RETENTION_LOCK_DIR": str(locks_5h),
+            },
+            clear=False,
+        ):
+            runner_5h = TTERunner(runs_5h, clock_fn=lambda: eval_5h)
+            rep_5h = runner_5h.cleanup(namespace="syn_user_a")
+            assert rep_5h is not None
+            self.assertEqual(rep_5h["summary"]["would_evict_soft_quota_count"], 1)
+            self.assertEqual(rep_5h["summary"]["actual_deleted_count"], 1)
+            self.assertFalse(seeded_5h[0].exists(), "Oldest >4h pending_ack run must be evicted by 100-run soft quota")
+            remaining_5h = list((runs_5h / "users" / "syn_user_a" / "runs").iterdir())
+            self.assertEqual(len(remaining_5h), 100)
+            events_5h = [
+                json.loads(ln)
+                for ln in (audit_5h / "retention_events.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(events_5h), 1)
+            self.assertEqual(events_5h[0]["event_code"], "EVICTED_SOFT_QUOTA")
+            self.assertEqual(events_5h[0]["reason_code"], "SOFT_QUOTA_EVICTABLE_OLDEST")
+
+            # (c) Now at <= 100 (100) valid completed pending_ack runs at 5h AND at 120h (<168h TTL) -> 0 deletions!
+            rep_at_100 = runner_5h.cleanup(namespace="syn_user_a")
+            assert rep_at_100 is not None
+            self.assertEqual(rep_at_100["summary"]["would_evict_soft_quota_count"], 0)
+            self.assertEqual(rep_at_100["summary"]["actual_deleted_count"], 0)
+            self.assertEqual(len(list((runs_5h / "users" / "syn_user_a" / "runs").iterdir())), 100)
+
+            rep_at_120h = runner_5h.cleanup(
+                namespace="syn_user_a",
+                now_utc=_iso_z(T0_UTC + timedelta(hours=120)),
+            )
+            assert rep_at_120h is not None
+            self.assertEqual(rep_at_120h["summary"]["actual_deleted_count"], 0)
+            self.assertEqual(len(list((runs_5h / "users" / "syn_user_a" / "runs").iterdir())), 100)
+
+        # (b) 101 valid completed pending_ack runs with finished_utc ~2h old (<=4h protected) -> 0 soft-quota evictions leaving 101 dirs!
+        runs_2h = self.base / "runs_r2_2h"
+        runs_2h.mkdir(mode=0o700)
+        audit_2h = self.base / "audit_r2_2h"
+        locks_2h = self.base / "locks_r2_2h"
+        eval_2h = T0_UTC + timedelta(hours=2)
+        for idx in range(101):
+            rid = _hex32(2100 + idx, "b")
+            fin_iso = _iso_z(T0_UTC + timedelta(seconds=idx))
+            _seed_synthetic_run(
+                runs_2h,
+                "syn_user_a",
+                rid,
+                state="completed",
+                queued_utc=_iso_z(T0_UTC),
+                finished_utc=fin_iso,
+            )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EMULATRX_RUNS_DIR": str(runs_2h),
+                "EMULATRX_AUDIT_DIR": str(audit_2h),
+                "EMULATRX_RETENTION_LOCK_DIR": str(locks_2h),
+            },
+            clear=False,
+        ):
+            runner_2h = TTERunner(runs_2h, clock_fn=lambda: eval_2h)
+            rep_2h = runner_2h.cleanup(namespace="syn_user_a")
+            assert rep_2h is not None
+            self.assertEqual(rep_2h["summary"]["keep_protected_count"], 101)
+            self.assertEqual(rep_2h["summary"]["would_evict_soft_quota_count"], 0)
+            self.assertEqual(rep_2h["summary"]["actual_deleted_count"], 0)
+            self.assertEqual(len(list((runs_2h / "users" / "syn_user_a" / "runs").iterdir())), 101)
+
 
 if __name__ == "__main__":
     unittest.main()
