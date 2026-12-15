@@ -22,15 +22,28 @@ Scope & methodological invariants (Issue #32: S1-Slice 1 + S1-Slice 2):
     - Conditional exposure model ``P(T = 1 | X_j, X_{-j})`` (multivariable logistic regression with
       standardized g-computation risk-ratio projection ``RR_CD,j``, folded to ``[1, inf)`` with
       ``raw_direction_cd`` preserved).
-    - Conditional outcome model ``R_1(t* | T, X_j, X_{-j})`` (multivariable Breslow cause-specific Cox
-      cumulative-incidence risk-ratio projection at horizon ``t*`` for survival cohorts, or multivariable
-      logistic g-computation risk ratio for binary outcomes, folded to ``[1, inf)`` with
-      ``raw_direction_cy`` preserved).
+    - Conditional outcome model ``R_1(t* | T, X_j, X_{-j})`` on the primary-event cumulative-incidence
+      scale. Survival cohorts fit a multivariable Breslow cause-specific Cox model for the primary event
+      (``event == 1``). When competing events (``event == 2`` or any other non-primary event) occur by
+      horizon ``t*``, a second cause-specific Cox model is fit for the competing event and ``RR_CY`` is
+      the standardized primary-event CIF
+      ``sum_{t_k <= t*} S(t_k- | X) dLambda_1(t_k | X)``, where
+      ``S(t_k- | X) = exp(-(Lambda_1(t_k-) exp(eta_1) + Lambda_2(t_k-) exp(eta_2)))`` and both cumulative
+      hazards are the right-continuous left limits (strictly ``t < t_k``). When the competing-event count
+      by ``t*`` is 0, this reduces to ``1 - exp(-Lambda_1(t*) exp(eta_1))``. Binary outcomes use a
+      multivariable logistic g-computation risk ratio. Ratios fold to ``[1, inf)`` with ``raw_direction_cy``
+      preserved. A horizon with zero primary events keeps ``Lambda_1(t*) = 0`` and skips ``RR_CY``
+      (``NO_EVENTS_BY_HORIZON``); later event times and ``exp(beta)`` are never substituted.
+  - Fail-closed covariate admission: benchmarks are computed only from an explicit modeled baseline
+    covariate list. A protocol that omits ``covariates`` (or supplies an empty list) records
+    ``measured_covariate_benchmarks_included = false`` and does not infer columns from the CSV.
+    Identifier aliases and post-time-zero names are rejected even when numeric.
   - Fail-closed degeneracy handling: zero-variance, constant, ``IQR == 0``, collinear/rank-deficient,
-    complete/quasi-complete separation, or non-finite columns never crash or emit bogus coordinates;
-    they are recorded in ``skipped_covariates`` with explicit reason codes
-    (``ZERO_VARIANCE_OR_ZERO_IQR``, ``COLLINEAR_OR_SEPARATED``, ``NON_FINITE_ESTIMATE``), gracefully
-    falling back to ``measured_covariate_benchmarks_included = False`` when all covariates degenerate.
+    complete/quasi-complete separation, non-finite columns, or no primary events by the horizon never
+    crash or emit bogus coordinates; they are recorded in ``skipped_covariates`` with explicit reason
+    codes (``ZERO_VARIANCE_OR_ZERO_IQR``, ``COLLINEAR_OR_SEPARATED``, ``NON_FINITE_ESTIMATE``,
+    ``NO_EVENTS_BY_HORIZON``), gracefully falling back to
+    ``measured_covariate_benchmarks_included = False`` when all covariates degenerate.
   - Mandatory Cinelli & Hazlett (2020) collinearity anti-misinterpretation warning across JSON, SVG,
     HTML cards, and Section 2.4 of the one-page clinician executive dossier.
 - Degenerate 95% CI, gate-blocked & privacy guardrails:
@@ -122,7 +135,16 @@ _ALLOWED_SKIP_REASON_CODES = frozenset(
         "ZERO_VARIANCE_OR_ZERO_IQR",
         "COLLINEAR_OR_SEPARATED",
         "NON_FINITE_ESTIMATE",
+        "NO_EVENTS_BY_HORIZON",
     }
+)
+
+_BENCHMARK_UNAVAILABLE_NO_EXPLICIT_COVARIATES = "NO_EXPLICIT_MODELED_BASELINE_COVARIATES"
+_BENCHMARK_OUTCOME_META_KEYS = (
+    "benchmark_unavailable_reason",
+    "benchmark_unavailable_detail",
+    "rr_cy_scale",
+    "rr_cy_standardization",
 )
 
 _ALLOWED_CONTRAST_TYPES = frozenset(
@@ -166,7 +188,6 @@ _PROHIBITED_BENCHMARK_COVARIATE_NAMES = (
     _PROHIBITED_ROW_AND_ID_KEYS
     | frozenset(
         {
-            "id",
             "simulation_or_data_label",
             "simulation_label",
             "treatment_arm",
@@ -188,7 +209,90 @@ _PROHIBITED_BENCHMARK_COVARIATE_NAMES = (
     )
 )
 
-_SUBJECT_ID_TOKEN_RE = re.compile(r"\b(?:SYN|SIM)-[A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*\b")
+_SUBJECT_ID_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9][A-Za-z0-9_-]*",
+    re.IGNORECASE,
+)
+_IDENTIFIER_ALIAS_EXACT = frozenset(
+    {
+        "id",
+        "subjid",
+        "usubjid",
+        "subj_id",
+        "subject_identifier",
+        "subject_code",
+        "subject_key",
+        "subject_no",
+        "subject_num",
+        "subject_number",
+        "subject_uuid",
+        "subjectid",
+        "patient_identifier",
+        "patient_code",
+        "patient_key",
+        "patient_no",
+        "patient_num",
+        "patient_number",
+        "patient_uuid",
+        "patientid",
+        "pat_id",
+        "pt_id",
+        "record_id",
+        "record_identifier",
+        "record_code",
+        "record_key",
+        "record_no",
+        "record_number",
+        "rec_id",
+        "row_id",
+        "rowid",
+        "row_no",
+        "row_number",
+        "row_index",
+        "mrn",
+        "mrn_id",
+        "mrn_no",
+        "mrn_number",
+        "medical_record_no",
+        "medical_record_number",
+        "medical_record_id",
+        "person_id",
+        "person_identifier",
+        "individual_id",
+        "individual_identifier",
+        "participant_id",
+        "participant_identifier",
+        "member_id",
+        "beneficiary_id",
+        "enrollee_id",
+        "patid",
+        "ptid",
+        "emr_id",
+        "ehr_id",
+        "chart_id",
+        "chart_no",
+        "encounter_id",
+        "visit_id",
+        "admission_id",
+        "stay_id",
+        "hadm_id",
+        "icustay_id",
+        "case_id",
+        "case_code",
+        "case_identifier",
+        "study_subject_id",
+        "national_id",
+        "ssn",
+    }
+)
+_IDENTIFIER_ALIAS_RE = re.compile(
+    r"^(?:u?subj(?:ect)?|pat(?:ient)?|pt|person|participant|member|beneficiary|enrollee|rec(?:ord)?|row|individual|case|encounter|visit|admission|hospital|chart|mrn|ehr|emr)[_-]?(?:id|ids|identifier|identifiers|code|key|no|num|number|uuid|guid|idx)$",
+    re.IGNORECASE,
+)
+_POST_TIME_ZERO_COVARIATE_RE = re.compile(
+    r"(?:^|_)(?:future|followup|follow_up|post_time_zero|post_landmark|postbaseline|post_baseline|post_treatment|post_grace|after_time_zero|after_landmark|after_baseline|time_varying)(?:_|$)",
+    re.IGNORECASE,
+)
 _SAFE_SVG_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _MAX_SCAN_DEPTH = 36
 _MAX_SCAN_NODES = 25_000
@@ -495,19 +599,37 @@ def _is_offset_column_name(col_name: str) -> bool:
     return col_l.endswith("__assessed_day_offset") or col_l.endswith("_assessed_day_offset") or col_l.endswith("__assessed_day")
 
 
+def _is_identifier_alias_name(col_name: str) -> bool:
+    """Reject subject/patient/record identifier aliases even when they are numeric and not on the exact key list."""
+    low = col_name.strip().lower()
+    if low in _IDENTIFIER_ALIAS_EXACT or low in _PROHIBITED_ROW_AND_ID_KEYS:
+        return True
+    if low.endswith("_identifier") or low.endswith("_mrn") or "subject_identifier" in low or "patient_identifier" in low:
+        return True
+    return _IDENTIFIER_ALIAS_RE.fullmatch(low) is not None
+
+
+def _is_post_time_zero_covariate_name(col_name: str) -> bool:
+    """Reject follow-up / post-time-zero column names even when no assessed-day offset metadata is present."""
+    low = col_name.strip().lower()
+    if _is_offset_column_name(low):
+        return True
+    return _POST_TIME_ZERO_COVARIATE_RE.search(low) is not None
+
+
 def _assert_allowed_benchmark_covariate_name(name: str, *, context: str) -> str:
     cleaned = _validate_scalar_str(f"{context}.covariate", name, max_chars=128)
     if not cleaned:
         raise ContractError("INVALID_BENCHMARK_COVARIATE", f"INVALID_BENCHMARK_COVARIATE: empty covariate name in '{context}'.")
     low = cleaned.lower()
-    if low in _PROHIBITED_ROW_AND_ID_KEYS:
+    if _is_identifier_alias_name(low):
         raise ContractError(
             "ROW_LEVEL_DATA_PROHIBITED",
             f"ROW_LEVEL_DATA_PROHIBITED: subject identifier field '{cleaned}' cannot be used as a benchmark covariate.",
         )
     if (
         low in _PROHIBITED_BENCHMARK_COVARIATE_NAMES
-        or _is_offset_column_name(low)
+        or _is_post_time_zero_covariate_name(low)
         or low.startswith("ps__")
         or low.startswith("raw_weight__")
         or low.startswith("weight__")
@@ -704,10 +826,26 @@ def _normalize_benchmark_records(
     return norm_benchmarks, norm_skipped
 
 
+def _benchmark_outcome_metadata(bench_res: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(bench_res, dict):
+        return None
+    meta = {key: bench_res[key] for key in _BENCHMARK_OUTCOME_META_KEYS if bench_res.get(key) is not None}
+    if meta.get("rr_cy_scale") is not None and "rr_cy_standardization" not in meta:
+        meta["rr_cy_standardization"] = _rr_cy_standardization_payload(
+            scale=str(meta["rr_cy_scale"]),
+            n_primary_by_horizon=int(bench_res.get("n_primary_events_by_horizon") or 0),
+            n_competing_by_horizon=int(bench_res.get("n_competing_events_by_horizon") or 0),
+            horizon_t=_finite_scalar_or_none(bench_res.get("horizon_t", bench_res.get("horizon_days"))),
+        )
+    return meta or None
+
+
 def _attach_benchmarks_to_contour(
     contour: dict[str, Any],
     raw_benchmarks: list[dict[str, Any]] | None,
     raw_skipped: list[dict[str, Any]] | None,
+    *,
+    outcome_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach validated benchmark metadata without altering analytical curves, anchors, or axis_domain."""
     domain = contour.get("axis_domain") if isinstance(contour.get("axis_domain"), dict) else {}
@@ -724,6 +862,10 @@ def _attach_benchmarks_to_contour(
     contour["skipped_covariates"] = norm_skipped
     contour["collinearity_warning"] = COLLINEARITY_WARNING_ZH
     contour["disclaimer"] = TIPPING_CONTOUR_BENCHMARK_DISCLAIMER_ZH if included else TIPPING_CONTOUR_DISCLAIMER_ZH
+    if isinstance(outcome_metadata, dict):
+        for key in _BENCHMARK_OUTCOME_META_KEYS:
+            if outcome_metadata.get(key) is not None:
+                contour[key] = outcome_metadata[key]
     return contour
 
 
@@ -1097,6 +1239,18 @@ def build_tipping_sensitivity_summary(contour: dict[str, Any]) -> dict[str, Any]
         "contour_json_artifact": TIPPING_CONTOUR_JSON_FILENAME,
         "contour_svg_artifact": TIPPING_CONTOUR_SVG_FILENAME,
     }
+    if contour.get("benchmark_unavailable_reason") is not None:
+        summary["benchmark_unavailable_reason"] = contour["benchmark_unavailable_reason"]
+    if contour.get("rr_cy_scale") is not None:
+        summary["rr_cy_scale"] = contour["rr_cy_scale"]
+    std_meta = contour.get("rr_cy_standardization")
+    if isinstance(std_meta, dict):
+        if std_meta.get("n_primary_events_by_horizon") is not None:
+            summary["n_primary_events_by_horizon"] = int(std_meta["n_primary_events_by_horizon"])
+        if std_meta.get("n_competing_events_by_horizon") is not None:
+            summary["n_competing_events_by_horizon"] = int(std_meta["n_competing_events_by_horizon"])
+        if std_meta.get("horizon_t") is not None:
+            summary["horizon_t"] = float(std_meta["horizon_t"])
     if isinstance(contour.get("horizon_summaries"), list):
         compact_horizons: list[dict[str, Any]] = []
         for h_row in contour["horizon_summaries"]:
@@ -1229,16 +1383,19 @@ def _fit_cox_breslow_newton(
     *,
     max_iter: int = 60,
     tol: float = 1e-9,
+    l2_penalty: float = 0.0,
 ) -> tuple[bool, np.ndarray, np.ndarray]:
-    """Deterministic unpenalized multivariable Breslow Cox PH solver via Newton-Raphson.
+    """Deterministic multivariable Breslow Cox PH solver via Newton-Raphson (unpenalized by default).
 
-    ``Z`` has shape ``(N, P)`` with no intercept column; ``event_vec`` is ``1.0`` for primary event and ``0.0`` otherwise.
+    ``Z`` has shape ``(N, P)`` with no intercept column; ``event_vec`` is ``1.0`` for target event and ``0.0`` otherwise.
     Returns ``(converged, coef, cov_matrix)``.
     """
     n, p = Z.shape
     ev_mask = event_vec > 0.5
     n_events = int(np.sum(ev_mask))
-    if n <= p or p < 1 or n_events < max(2, p + 1):
+    pen = max(0.0, float(l2_penalty))
+    min_events = 1 if pen > 0.0 else max(2, p + 1)
+    if n <= p or p < 1 or n_events < min_events:
         return False, np.full(p, np.nan), np.full((p, p), np.nan)
 
     # Sort descending by time so risk set {i : t_i >= u_m} is prefix 0..last_idx(u_m)
@@ -1263,6 +1420,7 @@ def _fit_cox_breslow_newton(
 
     # Precompute outer products Z_i Z_i^T per row -> shape (N, P, P)
     ZZ_desc = Z_desc[:, :, None] * Z_desc[:, None, :]
+    eye_p = np.eye(p, dtype=np.float64)
 
     def _eval_obj(gamma: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         eta = Z_desc @ gamma
@@ -1285,6 +1443,10 @@ def _fit_cox_breslow_newton(
         grad = np.sum(s_m - d_m[:, None] * mean_Z, axis=0)
         cov_Z = (S2 / S0[:, None, None]) - (mean_Z[:, :, None] * mean_Z[:, None, :])
         info = np.sum(d_m[:, None, None] * cov_Z, axis=0)
+        if pen > 0.0:
+            ll -= 0.5 * pen * float(np.dot(gamma, gamma))
+            grad = grad - pen * gamma
+            info = info + pen * eye_p
         return ll, grad, info
 
     gamma = np.zeros(p, dtype=np.float64)
@@ -1355,41 +1517,157 @@ def _fit_cox_breslow_newton(
     return True, gamma, cov
 
 
-def _breslow_baseline_cumhaz_at_horizon(
+def _breslow_baseline_increments(
     eta_centered: np.ndarray,
     time_vec: np.ndarray,
     event_vec: np.ndarray,
     horizon_t: float,
-) -> float:
-    """Compute Breslow baseline cumulative hazard ``Lambda_0(t*)`` for centered linear predictor ``eta_centered``."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Breslow jumps ``(t_k, dLambda_0(t_k))`` for event times ``t_k <= horizon_t`` only.
+
+    An empty set of events at or before the horizon returns empty arrays. Later event times are
+    never substituted into the horizon baseline.
+    """
     ev_mask = event_vec > 0.5
     order_desc = np.argsort(-time_vec, kind="mergesort")
     t_desc = time_vec[order_desc]
     e_desc = ev_mask[order_desc]
     eta_desc = eta_centered[order_desc]
+    empty_t = np.zeros(0, dtype=np.float64)
+    empty_d = np.zeros(0, dtype=np.float64)
+    if not np.any(e_desc):
+        return empty_t, empty_d
 
     uniq_ev_times = np.unique(t_desc[e_desc])
-    if len(uniq_ev_times) == 0:
-        return 0.0
-    eligible_times = uniq_ev_times[uniq_ev_times <= horizon_t + 1e-12]
+    h_val = float(horizon_t)
+    eligible_times = uniq_ev_times[uniq_ev_times <= h_val]
     if len(eligible_times) == 0:
-        eligible_times = uniq_ev_times
+        return empty_t, empty_d
 
     neg_t_asc = -t_desc
     risk_end_idx = np.searchsorted(neg_t_asc, -eligible_times, side="right") - 1
 
     ev_times_only = t_desc[e_desc]
-    in_h_mask = ev_times_only <= eligible_times[-1] + 1e-12
+    in_h_mask = ev_times_only <= h_val
     ev_group_idx = np.searchsorted(eligible_times, ev_times_only[in_h_mask])
     d_m = np.bincount(ev_group_idx, minlength=len(eligible_times)).astype(np.float64)
 
     w = np.exp(eta_desc)
     S0_all = np.cumsum(w)
     S0 = S0_all[risk_end_idx]
+    dlam = np.zeros(len(eligible_times), dtype=np.float64)
     valid = S0 > 0.0
-    if not np.any(valid):
+    dlam[valid] = d_m[valid] / S0[valid]
+    return eligible_times.astype(np.float64, copy=False), dlam
+
+
+def _breslow_baseline_cumhaz_at_horizon(
+    eta_centered: np.ndarray,
+    time_vec: np.ndarray,
+    event_vec: np.ndarray,
+    horizon_t: float,
+) -> float:
+    """Compute Breslow baseline cumulative hazard ``Lambda_0(t*)`` for centered linear predictor ``eta_centered``.
+
+    Stays at ``0.0`` when no events fall at or before ``t*``.
+    """
+    _times, dlam = _breslow_baseline_increments(eta_centered, time_vec, event_vec, horizon_t)
+    if dlam.size == 0:
         return 0.0
-    return float(np.sum(d_m[valid] / S0[valid]))
+    return float(np.sum(dlam))
+
+
+def _standardized_primary_event_cif(
+    eta1: np.ndarray,
+    eta2: np.ndarray,
+    times1: np.ndarray,
+    dlam1: np.ndarray,
+    times2: np.ndarray,
+    dlam2: np.ndarray,
+) -> np.ndarray:
+    """Aalen–Johansen primary-event CIF at the last supplied jump, using left-limit cumulative hazards.
+
+    ``CIF_1 = sum_k S(t_k- | X) * dLambda_1(t_k | X)`` with
+    ``S(t_k- | X) = exp(-(Lambda_1(t_k-) exp(eta_1) + Lambda_2(t_k-) exp(eta_2)))``.
+    ``Lambda_c(t_k-)`` sums jumps at times strictly less than ``t_k``.
+    """
+    eta1_arr = np.asarray(eta1, dtype=np.float64)
+    eta2_arr = np.asarray(eta2, dtype=np.float64)
+    n = int(eta1_arr.shape[0])
+    if times1.size == 0:
+        return np.zeros(n, dtype=np.float64)
+    lam1_before = np.cumsum(dlam1) - dlam1
+    if times2.size == 0:
+        lam2_before = np.zeros(times1.shape[0], dtype=np.float64)
+    else:
+        cum2 = np.cumsum(dlam2)
+        before_idx = np.searchsorted(times2, times1, side="left") - 1
+        lam2_before = np.zeros(times1.shape[0], dtype=np.float64)
+        ok = before_idx >= 0
+        lam2_before[ok] = cum2[before_idx[ok]]
+    exp_eta1 = np.exp(np.clip(eta1_arr, -35.0, 35.0))
+    exp_eta2 = np.exp(np.clip(eta2_arr, -35.0, 35.0))
+    cif = np.zeros(n, dtype=np.float64)
+    chunk = 128
+    for start in range(0, int(times1.shape[0]), chunk):
+        stop = min(start + chunk, int(times1.shape[0]))
+        l1 = lam1_before[start:stop]
+        l2 = lam2_before[start:stop]
+        dl = dlam1[start:stop]
+        survival = np.exp(-(exp_eta1[:, None] * l1[None, :] + exp_eta2[:, None] * l2[None, :]))
+        cif += np.sum(survival * (exp_eta1[:, None] * dl[None, :]), axis=1)
+    return np.clip(cif, 0.0, 1.0)
+
+
+def _rr_cy_standardization_payload(
+    *,
+    scale: str,
+    n_primary_by_horizon: int,
+    n_competing_by_horizon: int,
+    horizon_t: float | None,
+) -> dict[str, Any]:
+    """JSON-serializable description of the primary-event CIF standardization used for ``RR_CY``."""
+    return {
+        "rr_cy_scale": scale,
+        "primary_event": "event == 1 or the protocol primary_event_code",
+        "competing_event": "event == 2 or any other non-primary observed event; censoring is excluded",
+        "models": (
+            "Cause-specific Cox models are fit for the primary event and, when competing events occur "
+            "by t*, for the competing event. Both linear predictors are conditional on treatment and the "
+            "active baseline covariates."
+        ),
+        "cif_formula": "CIF_1(t*|X) = sum_{t_k <= t*} S(t_k-|X) * dLambda_1(t_k|X) over observed primary event times",
+        "event_free_survival": "S(t_k-|X) = exp(-(Lambda_1(t_k-) * exp(eta_1) + Lambda_2(t_k-) * exp(eta_2)))",
+        "left_limit": "Baseline cumulative hazards are right-continuous and are evaluated strictly at t < t_k.",
+        "no_competing_events_reduction": (
+            "When the competing-event count by t* is 0, the primary-event CIF reduces to "
+            "1 - exp(-Lambda_1(t*) * exp(eta_1))."
+        ),
+        "no_primary_events_by_horizon": (
+            "When no primary event has time <= t*, Lambda_1(t*) stays 0 and RR_CY is skipped with "
+            "NO_EVENTS_BY_HORIZON. Event times after t* and exp(beta) are never substituted."
+        ),
+        "n_primary_events_by_horizon": int(n_primary_by_horizon),
+        "n_competing_events_by_horizon": int(n_competing_by_horizon),
+        "horizon_t": None if horizon_t is None else float(horizon_t),
+        "applied_scale": scale,
+    }
+
+
+def _no_explicit_baseline_covariate_benchmarks() -> dict[str, Any]:
+    """Fail closed when the protocol does not name an explicit modeled baseline covariate list."""
+    return {
+        "measured_covariate_benchmarks_included": False,
+        "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+        "measured_covariate_benchmarks": [],
+        "skipped_covariates": [],
+        "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        "benchmark_unavailable_reason": _BENCHMARK_UNAVAILABLE_NO_EXPLICIT_COVARIATES,
+        "benchmark_unavailable_detail": (
+            "协议未提供非空的显式已入模基线协变量列表。拒绝从 CSV 任意列自动推断标尺，"
+            "标识符别名与 time_zero 之后的列即使为数值也不会进入基准。"
+        ),
+    }
 
 
 def _has_binary_or_1d_separation(x: np.ndarray, is_binary: bool, target_bin: np.ndarray) -> bool:
@@ -1409,6 +1687,18 @@ def _has_binary_or_1d_separation(x: np.ndarray, is_binary: bool, target_bin: np.
     x_t0 = x[t0]
     x_t1 = x[t1]
     return bool(float(np.max(x_t0)) <= float(np.min(x_t1)) or float(np.max(x_t1)) <= float(np.min(x_t0)))
+
+
+def _has_cox_binary_zero_event_separation(x: np.ndarray, is_binary: bool, event_bin: np.ndarray) -> bool:
+    """Detect binary zero-event monotone partial-likelihood separation for survival Cox PH without rejecting uncensored cohorts."""
+    if not is_binary:
+        return False
+    e1 = event_bin > 0.5
+    if not np.any(e1):
+        return True
+    x1 = x > 0.5
+    x0 = ~x1
+    return int(np.sum(x0 & e1)) == 0 or int(np.sum(x1 & e1)) == 0
 
 
 def _identify_worst_offending_index(
@@ -1451,6 +1741,84 @@ def _identify_worst_offending_index(
     return worst_idx
 
 
+def _resolve_primary_and_competing_event_indicators(
+    cohort_df: pd.DataFrame,
+    *,
+    raw_primary_event_vec: np.ndarray,
+    competing_event_vec: np.ndarray | None,
+    excluded_cov_names: set[str],
+    has_survival_duration: bool,
+    n_rows: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return 0/1 ``(primary_bin, competing_bin)`` indicators aligned to the analysis rows.
+
+    - Supports multi-state status vectors in ``primary_event_vec`` (``0`` = censored, ``1`` = primary, ``>=2`` = competing)
+      as well as binary ``0/1`` primary indicators.
+    - Explicit ``competing_event_vec`` wins. Otherwise inspects ``event_code`` / ``event`` / ``event_status`` / ``status``
+      columns (not in ``excluded_cov_names``) when ``has_survival_duration`` is True and marks positive non-primary codes
+      (``event == 2`` and other non-primary events) as competing. Primary events are never also counted as competing.
+    """
+    raw_ev = np.asarray(raw_primary_event_vec, dtype=np.float64)
+    inferred_comp: np.ndarray | None = None
+    if has_survival_duration and np.any(raw_ev >= 1.5):
+        primary = (raw_ev > 0.5) & (raw_ev < 1.5)
+        inferred_comp = (raw_ev >= 1.5).astype(np.float64)
+    else:
+        primary = raw_ev > 0.5
+    e_bin = primary.astype(np.float64)
+
+    if competing_event_vec is not None:
+        competing = np.asarray(competing_event_vec, dtype=np.float64)
+        if competing.shape[0] != n_rows:
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                "INVALID_TIPPING_INPUT: competing_event_vec length mismatch.",
+            )
+        if not np.all(np.isfinite(competing)):
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                "INVALID_TIPPING_INPUT: competing_event_vec must be finite.",
+            )
+        c_bin = (competing > 0.5).astype(np.float64)
+    elif inferred_comp is not None:
+        c_bin = inferred_comp
+    elif has_survival_duration:
+        c_bin = np.zeros(n_rows, dtype=np.float64)
+        for cand_col in ("event_code", "event", "event_status", "status"):
+            if cand_col in cohort_df.columns and cand_col not in excluded_cov_names:
+                ev = pd.to_numeric(cohort_df[cand_col], errors="coerce").to_numpy(dtype=np.float64)
+                if ev.shape[0] != n_rows:
+                    raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {cand_col} length mismatch.")
+                finite = np.isfinite(ev)
+                c_bin[finite & (ev > 0.5) & (~primary)] = 1.0
+                break
+    else:
+        c_bin = np.zeros(n_rows, dtype=np.float64)
+    c_bin = np.where(primary, 0.0, c_bin)
+    return e_bin, c_bin
+
+
+def _competing_indicator_from_codes(
+    event_codes: pd.Series,
+    *,
+    primary_code: int,
+    competing_codes: Any,
+) -> np.ndarray:
+    ev = pd.to_numeric(event_codes, errors="coerce")
+    codes: list[int] = []
+    if isinstance(competing_codes, (list, tuple)):
+        for code in competing_codes:
+            if isinstance(code, bool):
+                continue
+            try:
+                codes.append(int(code))
+            except (TypeError, ValueError):
+                continue
+    if codes:
+        return ev.isin(codes).fillna(False).to_numpy(dtype=np.float64)
+    return ((ev > 0) & (ev != int(primary_code))).fillna(False).to_numpy(dtype=np.float64)
+
+
 def estimate_measured_covariate_benchmarks(
     cohort_df: pd.DataFrame,
     *,
@@ -1458,6 +1826,7 @@ def estimate_measured_covariate_benchmarks(
     treatment_vec: np.ndarray,
     primary_event_vec: np.ndarray,
     duration_vec: np.ndarray | None = None,
+    competing_event_vec: np.ndarray | None = None,
     horizon_days: float | None = None,
     landmark_day: float = 0.0,
     axis_max: float = 3.5,
@@ -1473,6 +1842,11 @@ def estimate_measured_covariate_benchmarks(
     if not isinstance(covariate_specs, list) or len(covariate_specs) > _MAX_BENCHMARK_COVARIATES:
         raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: covariate_specs must be a bounded list.")
 
+    lm_val = _validate_finite_float("landmark_day", landmark_day)
+    h_val: float | None = None
+    if horizon_days is not None:
+        h_val = _validate_positive_float("horizon_days", horizon_days)
+
     # Verify any CSV offset columns for anti-time-travel compliance
     for col in cohort_df.columns:
         col_s = str(col).strip()
@@ -1481,10 +1855,10 @@ def estimate_measured_covariate_benchmarks(
                 target_cov = col_s[: -len(suffix)]
                 if any(str(sp.get("name", "")).strip() == target_cov for sp in covariate_specs if isinstance(sp, dict)):
                     off_vals = pd.to_numeric(cohort_df[col], errors="coerce")
-                    if off_vals.notna().any() and float(off_vals.max()) > float(landmark_day):
+                    if off_vals.notna().any() and float(off_vals.max()) > lm_val:
                         raise ContractError(
                             "POST_TIME_ZERO_COVARIATE_PROHIBITED",
-                            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{target_cov}' has assessed_day_offset > landmark_day ({landmark_day}).",
+                            f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{target_cov}' has assessed_day_offset > landmark_day ({lm_val}).",
                         )
 
     t_arr = np.asarray(treatment_vec, dtype=np.float64)
@@ -1498,6 +1872,11 @@ def estimate_measured_covariate_benchmarks(
         dur_arr = np.asarray(duration_vec, dtype=np.float64)
         if len(dur_arr) != n_rows:
             raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: duration_vec length mismatch.")
+        if h_val is not None and h_val <= lm_val:
+            raise ContractError(
+                "INVALID_TIPPING_INPUT",
+                f"INVALID_TIPPING_INPUT: horizon_days ({h_val:g}) must strictly exceed landmark_day ({lm_val:g}).",
+            )
 
     # Validate specs first (fail-closed on forbidden subject-ID or post-time_zero covariates)
     ordered_cov_names: list[str] = []
@@ -1505,6 +1884,8 @@ def estimate_measured_covariate_benchmarks(
     seen_covs: set[str] = set()
     for idx, spec in enumerate(covariate_specs):
         ctx = f"covariate_specs[{idx}]"
+        if isinstance(spec, str):
+            _assert_allowed_benchmark_covariate_name(spec, context=ctx)
         if not isinstance(spec, dict):
             raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {ctx} must be a dict.")
         cname = _assert_allowed_benchmark_covariate_name(spec.get("name"), context=ctx)
@@ -1513,15 +1894,18 @@ def estimate_measured_covariate_benchmarks(
         seen_covs.add(cname)
         if spec.get("assessed_day_offset") is not None:
             off_f = _validate_finite_float(f"{ctx}.assessed_day_offset", spec.get("assessed_day_offset"))
-            if off_f > float(landmark_day):
+            if off_f > lm_val:
                 raise ContractError(
                     "POST_TIME_ZERO_COVARIATE_PROHIBITED",
-                    f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{cname}' has assessed_day_offset={off_f:g} > landmark_day={landmark_day:g}.",
+                    f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{cname}' has assessed_day_offset={off_f:g} > landmark_day={lm_val:g}.",
                 )
         raw_desc = spec.get("label") or spec.get("description")
         lbl = _validate_scalar_str(f"{ctx}.label", raw_desc) if isinstance(raw_desc, str) and raw_desc.strip() else cname
         ordered_cov_names.append(cname)
         normalized_specs.append({"name": cname, "label": lbl, "declared_type": spec.get("type")})
+
+    if not normalized_specs:
+        return _no_explicit_baseline_covariate_benchmarks()
 
     skipped_by_name: dict[str, dict[str, Any]] = {}
 
@@ -1533,7 +1917,7 @@ def estimate_measured_covariate_benchmarks(
                 "detail": detail,
             }
 
-    # Check global exposure/outcome variation
+    # Check global exposure/outcome finiteness
     finite_outcome = (
         np.all(np.isfinite(t_arr))
         and np.all(np.isfinite(e_arr))
@@ -1551,28 +1935,29 @@ def estimate_measured_covariate_benchmarks(
         }
 
     t_bin = (t_arr > 0.5).astype(np.float64)
-    e_bin = (e_arr > 0.5).astype(np.float64)
+    e_bin, c_bin = _resolve_primary_and_competing_event_indicators(
+        cohort_df,
+        raw_primary_event_vec=e_arr,
+        competing_event_vec=competing_event_vec,
+        excluded_cov_names=seen_covs,
+        has_survival_duration=(dur_arr is not None),
+        n_rows=n_rows,
+    )
     n_t1 = int(np.sum(t_bin > 0.5))
     n_t0 = n_rows - n_t1
     n_e1 = int(np.sum(e_bin > 0.5))
     n_e0 = n_rows - n_e1
-    if n_rows < 6 or min(n_t1, n_t0) < 2 or n_e1 < 2 or (dur_arr is None and n_e0 < 2):
-        for sp in normalized_specs:
-            _record_skip(
-                sp["name"],
-                "COLLINEAR_OR_SEPARATED",
-                "有效样本量不足或暴露/主要结局事件缺乏双侧变异，无法拟合稳定的条件偏关联模型。",
-            )
-        return {
-            "measured_covariate_benchmarks_included": False,
-            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
-            "measured_covariate_benchmarks": [],
-            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
-            "collinearity_warning": COLLINEARITY_WARNING_ZH,
-        }
 
-    # Step 1 & 2: Per-covariate finite, variance/IQR, contrast, and 1D separation checks
-    candidates: list[dict[str, Any]] = []
+    horizon_followup: float | None = None
+    n_primary_by_horizon = n_e1
+    n_competing_by_horizon = 0
+    if dur_arr is not None:
+        horizon_followup = (h_val - lm_val) if h_val is not None else float(np.max(dur_arr))
+        n_primary_by_horizon = int(np.sum((e_bin > 0.5) & (dur_arr <= horizon_followup)))
+        n_competing_by_horizon = int(np.sum((c_bin > 0.5) & (dur_arr <= horizon_followup)))
+
+    # Step 1: Per-covariate finite, variance/IQR, and contrast checks (prior to horizon/separation checks)
+    pre_candidates: list[dict[str, Any]] = []
     for sp in normalized_specs:
         cname = sp["name"]
         if cname not in cohort_df.columns:
@@ -1621,19 +2006,12 @@ def estimate_measured_covariate_benchmarks(
             x_hi = p75_v
             delta_v = iqr_v
 
-        if _has_binary_or_1d_separation(x_raw, is_bin, t_bin) or _has_binary_or_1d_separation(x_raw, is_bin, e_bin):
-            _record_skip(
-                cname,
-                "COLLINEAR_OR_SEPARATED",
-                f"基线协变量 '{cname}' 与治疗暴露或主要结局存在完全/准完全分离。",
-            )
-            continue
-
         x_mean = float(np.mean(x_raw))
-        candidates.append(
+        pre_candidates.append(
             {
                 "name": cname,
                 "label": sp["label"],
+                "is_bin": is_bin,
                 "covariate_type": cov_type,
                 "contrast_type": contrast_type,
                 "p25": p25_v,
@@ -1648,6 +2026,72 @@ def estimate_measured_covariate_benchmarks(
                 "x_norm": (x_raw - x_mean) / x_std_val,
             }
         )
+
+    # Strictly forbid post-horizon event leakage when zero primary events occur at or before t*
+    if dur_arr is not None and n_primary_by_horizon == 0:
+        assert horizon_followup is not None
+        for cand in pre_candidates:
+            _record_skip(
+                cand["name"],
+                "NO_EVENTS_BY_HORIZON",
+                (
+                    f"基线协变量 '{cand['name']}' 在评估时点 t*={horizon_followup:g} 之前没有主要结局事件；"
+                    "地平线基线累积风险严格保持 0，RR_CY 未定义，拒绝改用 t* 之后的事件时间或 exp(beta)。"
+                ),
+            )
+        return {
+            "measured_covariate_benchmarks_included": False,
+            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+            "measured_covariate_benchmarks": [],
+            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+            "collinearity_warning": COLLINEARITY_WARNING_ZH,
+            "benchmark_unavailable_reason": "NO_EVENTS_BY_HORIZON",
+            "benchmark_unavailable_detail": (
+                "评估时点之前主要结局事件数为 0，地平线基线累积风险为 0，未输出 RR_CY。"
+            ),
+            "rr_cy_scale": "undefined_no_events_by_horizon",
+            "rr_cy_standardization": _rr_cy_standardization_payload(
+                scale="undefined_no_events_by_horizon",
+                n_primary_by_horizon=0,
+                n_competing_by_horizon=n_competing_by_horizon,
+                horizon_t=horizon_followup,
+            ),
+        }
+
+    if n_rows < 6 or min(n_t1, n_t0) < 2 or n_e1 < 2 or (dur_arr is None and n_e0 < 2):
+        for cand in pre_candidates:
+            _record_skip(
+                cand["name"],
+                "COLLINEAR_OR_SEPARATED",
+                "有效样本量不足或暴露/主要结局事件缺乏双侧变异，无法拟合稳定的条件偏关联模型。",
+            )
+        return {
+            "measured_covariate_benchmarks_included": False,
+            "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+            "measured_covariate_benchmarks": [],
+            "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+            "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        }
+
+    # Step 2: 1D exposure / outcome separation checks
+    candidates: list[dict[str, Any]] = []
+    for cand in pre_candidates:
+        x_raw = cand["x_raw"]
+        is_bin = bool(cand["is_bin"])
+        sep_exp = _has_binary_or_1d_separation(x_raw, is_bin, t_bin)
+        sep_out = (
+            _has_binary_or_1d_separation(x_raw, is_bin, e_bin)
+            if dur_arr is None
+            else _has_cox_binary_zero_event_separation(x_raw, is_bin, e_bin)
+        )
+        if sep_exp or sep_out:
+            _record_skip(
+                cand["name"],
+                "COLLINEAR_OR_SEPARATED",
+                f"基线协变量 '{cand['name']}' 与治疗暴露或主要结局存在完全/准完全分离。",
+            )
+            continue
+        candidates.append(cand)
 
     # Step 3: Sequential QR / Gram-Schmidt multicollinearity screen (including against treatment T)
     active: list[dict[str, Any]] = []
@@ -1686,6 +2130,7 @@ def estimate_measured_covariate_benchmarks(
     # Step 4 & 5: Iterative joint conditional exposure & outcome fitting with multivariable separation guard
     exp_beta: np.ndarray | None = None
     out_params: np.ndarray | None = None
+    fitted_comp_params: np.ndarray | None = None
 
     while active:
         k_act = len(active)
@@ -1788,6 +2233,45 @@ def estimate_measured_covariate_benchmarks(
             )
             continue
 
+        # Competing-event cause-specific Cox, required whenever competing events occur by t*.
+        if dur_arr is not None and n_competing_by_horizon > 0:
+            ok_c, g_c, cov_c = _fit_cox_breslow_newton(Z_out, dur_arr, c_bin)
+            comp_unpenalized_valid = False
+            if ok_c:
+                beta_c_contrast = g_c[1:] * deltas_std
+                se_c_contrast = np.sqrt(np.maximum(np.diag(cov_c)[1:], 0.0)) * deltas_std
+                comp_unpenalized_valid = bool(
+                    np.all(np.isfinite(beta_c_contrast))
+                    and np.all(np.isfinite(se_c_contrast))
+                    and float(np.max(np.abs(beta_c_contrast))) <= 10.0
+                    and float(np.max(se_c_contrast)) <= 5.0
+                )
+            if not comp_unpenalized_valid:
+                # Sparse or separated competing events: stabilize competing-hazard Cox via weak L2 ridge
+                # rather than discarding non-collinear baseline covariates that converged on T and E_1.
+                ok_c, g_c, cov_c = _fit_cox_breslow_newton(Z_out, dur_arr, c_bin, l2_penalty=1.0)
+                if not ok_c or not np.all(np.isfinite(g_c)):
+                    bad_idx = _identify_worst_offending_index(
+                        g_c[1:] * deltas_std if len(g_c) == k_act + 1 else np.full(k_act, np.nan),
+                        (
+                            np.sqrt(np.maximum(np.diag(cov_c)[1:], 0.0)) * deltas_std
+                            if cov_c.shape == (k_act + 1, k_act + 1)
+                            else np.full(k_act, np.nan)
+                        ),
+                        X_std,
+                    )
+                    dropped = active.pop(bad_idx)
+                    rcode = "NON_FINITE_ESTIMATE" if not np.all(np.isfinite(g_c)) else "COLLINEAR_OR_SEPARATED"
+                    _record_skip(
+                        dropped["name"],
+                        rcode,
+                        f"竞争事件原因特异 Cox 模型在协变量 '{dropped['name']}' 处出现多变量分离或奇异海森矩阵。",
+                    )
+                    continue
+            fitted_comp_params = g_c
+        else:
+            fitted_comp_params = None
+
         exp_beta = b_exp
         out_params = g_out
         break
@@ -1805,23 +2289,73 @@ def estimate_measured_covariate_benchmarks(
     X_std_final = np.column_stack([c["x_norm"] for c in active])
     eta_exp_full = float(exp_beta[0]) + X_std_final @ exp_beta[1:]
 
+    use_primary_cif = bool(dur_arr is not None and n_competing_by_horizon > 0 and fitted_comp_params is not None)
     if dur_arr is not None:
         theta_t = float(out_params[0])
         beta_vec_std = out_params[1:]
         eta_out_raw = theta_t * t_bin + X_std_final @ beta_vec_std
         eta_center = float(np.mean(eta_out_raw))
         eta_out_centered = eta_out_raw - eta_center
-        eff_h = (
-            float(horizon_days) - float(landmark_day)
-            if (horizon_days is not None and float(horizon_days) > float(landmark_day))
-            else float(np.max(dur_arr))
-        )
-        lam0_h = _breslow_baseline_cumhaz_at_horizon(eta_out_centered, dur_arr, e_bin, eff_h)
+        eff_h = float(horizon_followup if horizon_followup is not None else np.max(dur_arr))
+        if use_primary_cif:
+            assert fitted_comp_params is not None
+            theta_c = float(fitted_comp_params[0])
+            beta_c_std = fitted_comp_params[1:]
+            eta_c_raw = theta_c * t_bin + X_std_final @ beta_c_std
+            eta_c_center = float(np.mean(eta_c_raw))
+            eta_c_centered = eta_c_raw - eta_c_center
+            times1, dlam1 = _breslow_baseline_increments(eta_out_centered, dur_arr, e_bin, eff_h)
+            times2, dlam2 = _breslow_baseline_increments(eta_c_centered, dur_arr, c_bin, eff_h)
+            lam0_h = float(np.sum(dlam1)) if dlam1.size else 0.0
+        else:
+            theta_c = 0.0
+            beta_c_std = np.zeros(beta_vec_std.shape[0], dtype=np.float64)
+            eta_c_center = 0.0
+            times1 = np.zeros(0, dtype=np.float64)
+            dlam1 = np.zeros(0, dtype=np.float64)
+            times2 = np.zeros(0, dtype=np.float64)
+            dlam2 = np.zeros(0, dtype=np.float64)
+            lam0_h = _breslow_baseline_cumhaz_at_horizon(eta_out_centered, dur_arr, e_bin, eff_h)
+        if (not use_primary_cif and lam0_h <= 1e-15) or (use_primary_cif and lam0_h <= 1e-15):
+            for cand in active:
+                _record_skip(
+                    cand["name"],
+                    "NO_EVENTS_BY_HORIZON",
+                    (
+                        f"基线协变量 '{cand['name']}' 在 t*={eff_h:g} 的主要结局基线累积风险为 0；"
+                        "RR_CY 未定义，拒绝改用 t* 之后的事件时间或 exp(beta)。"
+                    ),
+                )
+            return {
+                "measured_covariate_benchmarks_included": False,
+                "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
+                "measured_covariate_benchmarks": [],
+                "skipped_covariates": [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name],
+                "collinearity_warning": COLLINEARITY_WARNING_ZH,
+                "benchmark_unavailable_reason": "NO_EVENTS_BY_HORIZON",
+                "benchmark_unavailable_detail": "地平线基线累积风险为 0，未输出 RR_CY。",
+                "rr_cy_scale": "undefined_no_events_by_horizon",
+                "rr_cy_standardization": _rr_cy_standardization_payload(
+                    scale="undefined_no_events_by_horizon",
+                    n_primary_by_horizon=n_primary_by_horizon,
+                    n_competing_by_horizon=n_competing_by_horizon,
+                    horizon_t=eff_h,
+                ),
+            }
     else:
         eta_out_full_bin = float(out_params[0]) + float(out_params[1]) * t_bin + X_std_final @ out_params[2:]
         beta_vec_std = out_params[2:]
         eta_center = 0.0
         lam0_h = 0.0
+        theta_t = 0.0
+        theta_c = 0.0
+        beta_c_std = np.zeros(0, dtype=np.float64)
+        eta_c_center = 0.0
+        use_primary_cif = False
+        times1 = np.zeros(0, dtype=np.float64)
+        dlam1 = np.zeros(0, dtype=np.float64)
+        times2 = np.zeros(0, dtype=np.float64)
+        dlam2 = np.zeros(0, dtype=np.float64)
 
     raw_benchmarks_out: list[dict[str, Any]] = []
     for j, cand in enumerate(active):
@@ -1836,20 +2370,65 @@ def estimate_measured_covariate_benchmarks(
         p_t_hi = float(np.mean(expit(eta_exp_base + a_j * z_hi)))
         p_t_lo = float(np.mean(expit(eta_exp_base + a_j * z_lo)))
 
-        # Conditional outcome risk ratio RR_CY,j
+        # Conditional outcome risk ratio RR_CY,j on the primary-event CIF scale when competing risks are present.
         b_j = float(beta_vec_std[j])
-        if dur_arr is not None:
+        if dur_arr is not None and use_primary_cif:
+            b_c = float(beta_c_std[j])
+            eta1_base = (theta_t * t_bin + X_std_final @ beta_vec_std - eta_center) - b_j * z_col
+            eta2_base = (theta_c * t_bin + X_std_final @ beta_c_std - eta_c_center) - b_c * z_col
+            r_y_hi = float(
+                np.mean(
+                    _standardized_primary_event_cif(
+                        eta1_base + b_j * z_hi,
+                        eta2_base + b_c * z_hi,
+                        times1,
+                        dlam1,
+                        times2,
+                        dlam2,
+                    )
+                )
+            )
+            r_y_lo = float(
+                np.mean(
+                    _standardized_primary_event_cif(
+                        eta1_base + b_j * z_lo,
+                        eta2_base + b_c * z_lo,
+                        times1,
+                        dlam1,
+                        times2,
+                        dlam2,
+                    )
+                )
+            )
+        elif dur_arr is not None:
             eta_out_base = (theta_t * t_bin + X_std_final @ beta_vec_std - eta_center) - b_j * z_col
-            if lam0_h > 1e-15:
-                r_y_hi = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_hi, -35.0, 35.0)))))
-                r_y_lo = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_lo, -35.0, 35.0)))))
-            else:
-                r_y_hi = math.exp(b_j * (z_hi - z_lo))
-                r_y_lo = 1.0
+            # No competing events by t*: CIF reduces to 1 - exp(-Lambda_1(t*) exp(eta_1)).
+            # A zero horizon hazard is an undefined ratio, never an exp(beta) substitute.
+            if lam0_h <= 1e-15:
+                _record_skip(
+                    cname,
+                    "NO_EVENTS_BY_HORIZON",
+                    f"基线协变量 '{cname}' 在 t* 的主要结局风险为 0，RR_CY 未定义。",
+                )
+                continue
+            r_y_hi = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_hi, -35.0, 35.0)))))
+            r_y_lo = float(np.mean(-np.expm1(-lam0_h * np.exp(np.clip(eta_out_base + b_j * z_lo, -35.0, 35.0)))))
         else:
             eta_bin_base = eta_out_full_bin - b_j * z_col
             r_y_hi = float(np.mean(expit(eta_bin_base + b_j * z_hi)))
             r_y_lo = float(np.mean(expit(eta_bin_base + b_j * z_lo)))
+
+        if not math.isfinite(r_y_hi) or not math.isfinite(r_y_lo):
+            _record_skip(cname, "NON_FINITE_ESTIMATE", f"基线协变量 '{cname}' 条件结局风险数值非有限。")
+            continue
+
+        if dur_arr is not None and (r_y_hi <= 1e-15 or r_y_lo <= 1e-15):
+            _record_skip(
+                cname,
+                "NO_EVENTS_BY_HORIZON",
+                f"基线协变量 '{cname}' 在 t* 的主要结局累计发生率无法形成正的风险比。",
+            )
+            continue
 
         if (
             not math.isfinite(p_t_hi)
@@ -1910,13 +2489,70 @@ def estimate_measured_covariate_benchmarks(
 
     ordered_skipped = [skipped_by_name[c] for c in ordered_cov_names if c in skipped_by_name]
     norm_bench, norm_skip = _normalize_benchmark_records(raw_benchmarks_out, ordered_skipped, axis_max=axis_max)
-    return {
+    if dur_arr is None:
+        rr_cy_scale = "binary_logistic_risk"
+    elif n_competing_by_horizon > 0:
+        rr_cy_scale = "primary_event_cif"
+    else:
+        rr_cy_scale = "cause_specific_cumulative_risk"
+    payload: dict[str, Any] = {
         "measured_covariate_benchmarks_included": len(norm_bench) > 0,
         "benchmark_method": BENCHMARK_METHOD_CONDITIONAL_IQR,
         "measured_covariate_benchmarks": norm_bench,
         "skipped_covariates": norm_skip,
         "collinearity_warning": COLLINEARITY_WARNING_ZH,
+        "rr_cy_scale": rr_cy_scale,
+        "rr_cy_standardization": _rr_cy_standardization_payload(
+            scale=rr_cy_scale,
+            n_primary_by_horizon=n_primary_by_horizon,
+            n_competing_by_horizon=n_competing_by_horizon,
+            horizon_t=horizon_followup,
+        ),
     }
+    if len(norm_bench) == 0 and any(item.get("reason_code") == "NO_EVENTS_BY_HORIZON" for item in norm_skip):
+        payload["benchmark_unavailable_reason"] = "NO_EVENTS_BY_HORIZON"
+        payload["benchmark_unavailable_detail"] = "没有协变量能在 t* 之前形成有定义的主要结局风险比。"
+        payload["rr_cy_scale"] = "undefined_no_events_by_horizon"
+        payload["rr_cy_standardization"] = _rr_cy_standardization_payload(
+            scale="undefined_no_events_by_horizon",
+            n_primary_by_horizon=n_primary_by_horizon,
+            n_competing_by_horizon=n_competing_by_horizon,
+            horizon_t=horizon_followup,
+        )
+    return payload
+
+
+def _validate_protocol_explicit_covariate_specs(
+    raw_list: Any,
+    *,
+    landmark_day: float,
+    context: str,
+) -> list[dict[str, Any]] | None:
+    """Validate explicit modeled baseline covariate specs; return None when omitted or empty, fail closed on invalid/prohibited entries."""
+    if raw_list is None:
+        return None
+    if not isinstance(raw_list, list):
+        raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: '{context}' must be a list when provided.")
+    if len(raw_list) == 0:
+        return None
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_list):
+        item_ctx = f"{context}[{idx}]"
+        if isinstance(item, str):
+            _assert_allowed_benchmark_covariate_name(item, context=item_ctx)
+            raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {item_ctx} must be a covariate spec object.")
+        if not isinstance(item, dict):
+            raise ContractError("INVALID_TIPPING_INPUT", f"INVALID_TIPPING_INPUT: {item_ctx} must be a covariate spec object.")
+        _assert_allowed_benchmark_covariate_name(item.get("name"), context=item_ctx)
+        if item.get("assessed_day_offset") is not None:
+            off_f = _validate_finite_float(f"{item_ctx}.assessed_day_offset", item.get("assessed_day_offset"))
+            if off_f > float(landmark_day):
+                raise ContractError(
+                    "POST_TIME_ZERO_COVARIATE_PROHIBITED",
+                    f"POST_TIME_ZERO_COVARIATE_PROHIBITED: covariate '{item.get('name')}' has assessed_day_offset={off_f:g} > landmark_day={landmark_day:g}.",
+                )
+        out.append(dict(item))
+    return out
 
 
 def _estimate_benchmarks_from_protocol_and_cohort(
@@ -1928,6 +2564,37 @@ def _estimate_benchmarks_from_protocol_and_cohort(
     axis_max: float = 3.5,
 ) -> dict[str, Any] | None:
     """Resolve baseline covariates, exposure T, and primary outcome Y from a TTE v1 or CCW v1 protocol + CSV."""
+    assert_no_tipping_row_level_data(protocol_obj, context="protocol")
+    proto_ver = str(protocol_obj.get("protocol_version") or "").strip()
+    is_ccw = proto_ver == "tte-ccw-v1" or isinstance(protocol_obj.get("grace_period_spec"), dict)
+
+    if is_ccw:
+        cov_block = protocol_obj.get("covariates")
+        if cov_block is None:
+            return _no_explicit_baseline_covariate_benchmarks()
+        if not isinstance(cov_block, dict):
+            raise ContractError("INVALID_TIPPING_INPUT", "INVALID_TIPPING_INPUT: CCW protocol covariates must be an object.")
+        # Strictly baseline covariates ONLY (never time_varying_covariates)
+        cov_specs_opt = _validate_protocol_explicit_covariate_specs(
+            cov_block.get("baseline_covariates"),
+            landmark_day=0.0,
+            context="protocol.covariates.baseline_covariates",
+        )
+        if not cov_specs_opt:
+            return _no_explicit_baseline_covariate_benchmarks()
+        cov_specs = cov_specs_opt
+    else:
+        tz = protocol_obj.get("time_zero") if isinstance(protocol_obj.get("time_zero"), dict) else {}
+        landmark_day = float(tz.get("landmark_day") or 0.0)
+        cov_specs_opt = _validate_protocol_explicit_covariate_specs(
+            protocol_obj.get("covariates"),
+            landmark_day=landmark_day,
+            context="protocol.covariates",
+        )
+        if not cov_specs_opt:
+            return _no_explicit_baseline_covariate_benchmarks()
+        cov_specs = cov_specs_opt
+
     try:
         df = pd.read_csv(cohort_path)
     except Exception as exc:
@@ -1936,15 +2603,7 @@ def _estimate_benchmarks_from_protocol_and_cohort(
     if len(df) == 0:
         return None
 
-    proto_ver = str(protocol_obj.get("protocol_version") or "").strip()
-    is_ccw = proto_ver == "tte-ccw-v1" or isinstance(protocol_obj.get("grace_period_spec"), dict)
-
     if is_ccw:
-        cov_block = protocol_obj.get("covariates")
-        if not isinstance(cov_block, dict) or not isinstance(cov_block.get("baseline_covariates"), list):
-            return None
-        # Strictly baseline covariates ONLY (never time_varying_covariates)
-        cov_specs = [dict(c) for c in cov_block["baseline_covariates"] if isinstance(c, dict)]
         gp = protocol_obj.get("grace_period_spec") if isinstance(protocol_obj.get("grace_period_spec"), dict) else {}
         grace_days = float(gp.get("grace_period_days") or 0.0)
         if "initiation_day" not in df.columns or "duration_day" not in df.columns or "event_code" not in df.columns:
@@ -1954,12 +2613,14 @@ def _estimate_benchmarks_from_protocol_and_cohort(
         ev_series = pd.to_numeric(df["event_code"], errors="coerce")
         t_vec = (init_series.notna() & (init_series <= grace_days)).to_numpy(dtype=np.float64)
         e_vec = (ev_series == 1).to_numpy(dtype=np.float64)
+        c_vec = _competing_indicator_from_codes(ev_series, primary_code=1, competing_codes=None)
         d_vec = dur_series.to_numpy(dtype=np.float64)
         return estimate_measured_covariate_benchmarks(
             df,
             covariate_specs=cov_specs,
             treatment_vec=t_vec,
             primary_event_vec=e_vec,
+            competing_event_vec=c_vec,
             duration_vec=d_vec,
             horizon_days=horizon_days,
             landmark_day=0.0,
@@ -1969,19 +2630,6 @@ def _estimate_benchmarks_from_protocol_and_cohort(
     # Static / Landmark / Simulated / User-cohort TTE v1
     tz = protocol_obj.get("time_zero") if isinstance(protocol_obj.get("time_zero"), dict) else {}
     landmark_day = float(tz.get("landmark_day") or 0.0)
-    raw_covs = protocol_obj.get("covariates")
-    if isinstance(raw_covs, list) and raw_covs:
-        cov_specs = [dict(c) for c in raw_covs if isinstance(c, dict)]
-    else:
-        cov_specs = [
-            {"name": str(col).strip()}
-            for col in df.columns
-            if str(col).strip().lower() not in _PROHIBITED_BENCHMARK_COVARIATE_NAMES
-            and not _is_offset_column_name(str(col))
-            and not str(col).strip().lower().startswith(("ps__", "raw_weight__", "weight__"))
-        ]
-    if not cov_specs:
-        return None
 
     strategies = [s for s in (protocol_obj.get("treatment_strategies") or []) if isinstance(s, dict) and "id" in s]
     arm_ids = [str(s["id"]) for s in strategies]
@@ -2024,9 +2672,15 @@ def _estimate_benchmarks_from_protocol_and_cohort(
 
     outcomes = protocol_obj.get("outcomes") if isinstance(protocol_obj.get("outcomes"), dict) else {}
     primary_code = int(outcomes.get("primary_event_code", 1))
+    c_vec: np.ndarray | None = None
     if "event_code" in work_df.columns:
         ev_series = pd.to_numeric(work_df["event_code"], errors="coerce")
         e_vec = (ev_series == primary_code).to_numpy(dtype=np.float64)
+        c_vec = _competing_indicator_from_codes(
+            ev_series,
+            primary_code=primary_code,
+            competing_codes=outcomes.get("competing_event_codes"),
+        )
     elif "outcome_event" in work_df.columns:
         ev_series = pd.to_numeric(work_df["outcome_event"], errors="coerce")
         e_vec = (ev_series == 1).to_numpy(dtype=np.float64)
@@ -2048,6 +2702,7 @@ def _estimate_benchmarks_from_protocol_and_cohort(
         covariate_specs=cov_specs,
         treatment_vec=t_vec,
         primary_event_vec=e_vec,
+        competing_event_vec=c_vec,
         duration_vec=d_vec_opt,
         horizon_days=horizon_days,
         landmark_day=eff_landmark,
@@ -2933,6 +3588,7 @@ def _maybe_reattach_embedded_benchmarks(
             contour,
             raw_bench if isinstance(raw_bench, list) else [],
             raw_skip if isinstance(raw_skip, list) else [],
+            outcome_metadata=_benchmark_outcome_metadata(embedded),
         )
     except ContractError:
         if strict:
@@ -3484,6 +4140,7 @@ def load_tipping_contour_from_run_dir(
             contour,
             bench_res["measured_covariate_benchmarks"],
             bench_res["skipped_covariates"],
+            outcome_metadata=_benchmark_outcome_metadata(bench_res),
         )
     return contour
 
@@ -3524,6 +4181,7 @@ def attach_tipping_contour_to_bundle_dir(
             contour,
             bench_res["measured_covariate_benchmarks"],
             bench_res["skipped_covariates"],
+            outcome_metadata=_benchmark_outcome_metadata(bench_res),
         )
 
     svg_text = render_tipping_point_contour_svg(contour)
@@ -3744,6 +4402,7 @@ def tipping_contour_command(
             contour,
             est_b["measured_covariate_benchmarks"],
             est_b["skipped_covariates"],
+            outcome_metadata=_benchmark_outcome_metadata(est_b),
         )
 
     svg_bytes = (render_tipping_point_contour_svg(contour) + "\n").encode("utf-8")

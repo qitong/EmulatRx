@@ -278,6 +278,10 @@ def assert_no_dossier_row_level_data(obj: Any, *, context: str = "payload") -> N
                     "PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED",
                     f"PROTOCOL_PAYLOAD_COMPLEXITY_EXCEEDED: '{context}' exceeds maximum scan payload size ({MAX_DOSSIER_SCAN_BYTES} bytes).",
                 )
+            if isinstance(cur, str):
+                from .tipping_point import _assert_no_subject_id_token
+
+                _assert_no_subject_id_token(cur, field_name=cur_ctx)
             continue
 
         if isinstance(cur, dict):
@@ -309,6 +313,9 @@ def assert_no_dossier_row_level_data(obj: Any, *, context: str = "payload") -> N
                         "ROW_LEVEL_DATA_PROHIBITED",
                         f"ROW_LEVEL_DATA_PROHIBITED: row-level patient record field '{key_s}' in {cur_ctx} is strictly prohibited in clinician executive dossier rendering.",
                     )
+                from .tipping_point import _assert_no_subject_id_token
+
+                _assert_no_subject_id_token(key_s, field_name=f"{cur_ctx}.{key_s}")
             for key, val in reversed(items):
                 key_s = str(key).strip()
                 stack.append((val, f"{cur_ctx}.{key_s}", key_s.lower(), depth + 1, next_ancestors))
@@ -2316,6 +2323,7 @@ def render_executive_dossier_from_run_dir(
     tip_contour_obj: dict[str, Any] | None = None
     from .tipping_point import (
         _attach_benchmarks_to_contour,
+        _benchmark_outcome_metadata,
         estimate_run_dir_covariate_benchmarks,
         extract_tipping_contour_from_estimates,
         is_tipping_contour_enabled,
@@ -2335,7 +2343,11 @@ def render_executive_dossier_from_run_dir(
         if tip_contour_obj is None:
             cand_tip = extract_tipping_contour_from_estimates(est_obj, strict=False)
             if cand_tip is not None:
-                if not cand_tip.get("measured_covariate_benchmarks_included") and not cand_tip.get("skipped_covariates"):
+                if (
+                    not cand_tip.get("measured_covariate_benchmarks_included")
+                    and not cand_tip.get("skipped_covariates")
+                    and not cand_tip.get("benchmark_unavailable_reason")
+                ):
                     domain = cand_tip.get("axis_domain") if isinstance(cand_tip.get("axis_domain"), dict) else {}
                     ax_max = float(domain.get("rr_ud_max") or 3.5)
                     b_res = estimate_run_dir_covariate_benchmarks(
@@ -2349,6 +2361,7 @@ def render_executive_dossier_from_run_dir(
                             cand_tip,
                             b_res["measured_covariate_benchmarks"],
                             b_res["skipped_covariates"],
+                            outcome_metadata=_benchmark_outcome_metadata(b_res),
                         )
                 tip_contour_obj = cand_tip
     schema_tmp, _, _, norm_proto_tmp = _normalize_any_protocol(proto_obj)
