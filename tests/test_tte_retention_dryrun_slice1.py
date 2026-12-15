@@ -447,6 +447,7 @@ class RetentionDryRunSlice1Tests(unittest.TestCase):
                     run_dir = runs_dir / "users" / "syn_tenant_a" / "runs" / run_id
                     status_path = run_dir / "status.json"
                     persisted_status = json.loads(status_path.read_text(encoding="utf-8"))
+                    persisted_status["queued_utc"] = _iso_z(T0_UTC - timedelta(minutes=1))
                     persisted_status["started_utc"] = _iso_z(T0_UTC - timedelta(minutes=1))
                     persisted_status["finished_utc"] = _iso_z(T0_UTC)
                     status_path.write_text(

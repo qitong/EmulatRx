@@ -251,26 +251,63 @@ class HandbackScopeATests(unittest.TestCase):
         restarted = TTERunner(self.runner.root)
         self.assertEqual(self.bound("tte1", restarted.get_handback_status, run_id)["handback_state"], "acked")
         self.assertEqual(self.bound("tte1", restarted.get_handback_status, pending_id)["handback_state"], "pending_ack")
-        # Existing quota truncates oldest protected objects; this red-light baseline is intentionally unchanged.
+        # M1b-Slice 2 contract: soft quota (100 runs / 60 sessions) protects active/pending_ack runs & referenced sessions,
+        # timestamp-less dirs emit FAIL_CLOSED_SKIP with 0 st_mtime fallback, and eligible objects of target tenant are evicted.
+        t0_iso = "2026-12-01T00:00:00Z"
         oldest_id, oldest_path = self.make_run(state="running", name=None)
+        st_run_active = self.runner._status(oldest_path)
+        st_run_active["queued_utc"] = "2026-12-15T00:05:00Z"
+        self.runner._write_status(oldest_path, st_run_active)
+
         first_session = self.runner._sessions_parent("tte1") / ("a" * 32)
         first_session.mkdir()
+        (first_session / "session_meta.json").write_text(
+            json.dumps({"session_id": first_session.name, "user_namespace": "tte1", "created_utc": t0_iso, "updated_utc": t0_iso}),
+            encoding="utf-8",
+        )
         old = time.time() - 1000
         os.utime(oldest_path, (old, old))
         os.utime(first_session, (old, old))
         referenced_id, referenced_path = self.make_run(state="running", name=None)
         referenced_status = self.runner._status(referenced_path)
         referenced_status["session_id"] = first_session.name
+        referenced_status["queued_utc"] = "2026-12-15T00:06:00Z"
         self.runner._write_status(referenced_path, referenced_status)
-        for _ in range(99):
-            self.make_run()
-        for i in range(60):
-            (self.runner._sessions_parent("tte1") / f"{i:032x}").mkdir()
-        self.runner.cleanup()
-        self.assertFalse(oldest_path.exists())
-        self.assertFalse(first_session.exists())
+
+        evictable_run_id, evictable_run_path = self.make_run()
+        st_ev = self.runner._status(evictable_run_path)
+        st_ev["queued_utc"] = "2026-12-15T00:01:00Z"
+        st_ev["finished_utc"] = "2026-12-15T00:02:00Z"
+        self.runner._write_status(evictable_run_path, st_ev)
+        ev_man = self.bound("tte1", self.runner.artifact_manifest, evictable_run_id)
+        self.bound("tte1", self.runner.acknowledge_handback, evictable_run_id, manifest_sha256=ev_man["manifest_sha256"], client_saved_confirmed=True)
+
+        evictable_sess = self.runner._sessions_parent("tte1") / ("b" * 32)
+        evictable_sess.mkdir()
+        (evictable_sess / "session_meta.json").write_text(
+            json.dumps({"session_id": evictable_sess.name, "user_namespace": "tte1", "created_utc": "2026-12-07T00:00:00Z", "updated_utc": "2026-12-07T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        other_rid, other_rpath = self.make_run(ns="tte2")
+        st_other = self.runner._status(other_rpath)
+        st_other["queued_utc"] = "2026-12-01T00:00:00Z"
+        st_other["finished_utc"] = "2026-12-01T00:05:00Z"
+        self.runner._write_status(other_rpath, st_other)
+
+        with mock.patch.dict(os.environ, {"EMULATRX_RETENTION_DRY_RUN": "1"}, clear=False):
+            self.runner.cleanup(namespace="tte1", now_utc="2026-12-15T00:10:00Z")
+        self.assertTrue(evictable_run_path.exists())
+        self.assertTrue(evictable_sess.exists())
+
+        rep_apply = self.runner.cleanup(namespace="tte1", now_utc="2026-12-15T00:10:00Z")
+        self.assertIsNotNone(rep_apply)
+        self.assertTrue(oldest_path.exists())
+        self.assertTrue(first_session.exists())
         self.assertTrue(referenced_path.exists(), referenced_id)
-        self.assertEqual(RETENTION_SECONDS, 86400)
+        self.assertFalse(evictable_run_path.exists())
+        self.assertFalse(evictable_sess.exists())
+        self.assertTrue(other_rpath.exists(), other_rid)
+        self.assertEqual(RETENTION_SECONDS, 7 * 24 * 60 * 60)
 
     def test_four_hour_boundary_keeps_pending_ack_contract_ready(self):
         run_id, path = self.make_run()
@@ -279,7 +316,7 @@ class HandbackScopeATests(unittest.TestCase):
             self.runner.cleanup()
             state = self.mcp("tte1", "get_tte_run_status", {"run_id": run_id})
             self.assertTrue(path.exists())
-            self.assertEqual(RETENTION_SECONDS, 24 * 60 * 60)
+            self.assertEqual(RETENTION_SECONDS, 7 * 24 * 60 * 60)
             self.assertEqual(state["handback_state"], "pending_ack")
             self.assertEqual(len(state["manifest_sha256"]), 64)
             self.assertGreater(state["total_artifact_bytes"], 0)
@@ -439,7 +476,7 @@ class HandbackScopeATests(unittest.TestCase):
         manifest = self.bound("tte1", self.runner.artifact_manifest, run_id)
         self.bound("tte1", self.runner.acknowledge_handback, run_id, manifest_sha256=manifest["manifest_sha256"], client_saved_confirmed=True)
         self.assertGreater(path.stat().st_mtime, old)
-        self.assertEqual(RETENTION_SECONDS, 24 * 60 * 60)
+        self.assertEqual(RETENTION_SECONDS, 7 * 24 * 60 * 60)
 
 
 if __name__ == "__main__":

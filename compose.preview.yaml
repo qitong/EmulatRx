@@ -25,6 +25,12 @@ services:
       EMULATRX_WEB_PASSWORD_FILE: /run/secrets/web_password
       EMULATRX_MCP_TOKEN_FILE: /run/secrets/mcp_token
       EMULATRX_ALLOWED_HOSTS: ${EMULATRX_ALLOWED_HOSTS:?Set private Tailscale host and local loopback hosts}
+      EMULATRX_RETENTION_SECONDS: "604800"
+      EMULATRX_RETENTION_DRY_RUN: "0"
+      EMULATRX_DISABLE_STARTUP_PURGE: "1"
+      EMULATRX_RETENTION_SWEEP_INTERVAL_SECONDS: "3600"
+      EMULATRX_AUDIT_DIR: /data/tte_retention_audit
+      EMULATRX_RETENTION_LOCK_DIR: /tmp/emulatrx-retention-locks
       # Optional OpenAI-compatible gateway (DeepSeek / DashScope Bailian / OpenAI):
       # If /run/secrets/llm_api_key is not mounted or empty, the container starts cleanly in deterministic rule mode.
       EMULATRX_LLM_API_KEY_FILE: ${EMULATRX_LLM_API_KEY_FILE:-/run/secrets/llm_api_key}

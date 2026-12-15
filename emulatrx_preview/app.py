@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 from contextlib import asynccontextmanager
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,13 +47,15 @@ from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from .dualmode_views import render_dualmode_run_view, workbench_home_view
 from .isolation_guard import (
+    is_retention_dry_run_enabled,
     is_startup_purge_disabled,
     is_synthetic_instance_only,
     validate_synthetic_instance_env,
     verify_synthetic_run_dir,
 )
 from .mcp_tools import benchmark_from_payload, detect_missing_clinical_semantics_from_profile, register_tools
-from .tte_runner import TTERunner
+from .retention_dryrun import resolve_retention_window_parameters
+from .tte_runner import DEFAULT_RUNTIME_RETENTION_SECONDS, TTERunner
 from .user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, USER_NAMESPACE_RE, presented_user_namespace
 from .tte_views import cohort_view, form, report_view, result_view, review_view
 from .web_protocol import FIELD_NAMES, FormError, protocol_from_fields
@@ -98,7 +103,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         status_http = 422
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
-    elif exc.code == "BUSY":
+    elif exc.code in ("BUSY", "QUOTA_EXHAUSTED_PROTECTED"):
         status_http = 429
     elif exc.code in (
         "EXECUTIVE_DOSSIER_FEATURE_DISABLED",
@@ -120,10 +125,14 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         status_http = 400
     msg = str(exc)
     err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
+    merged_extra = {**(getattr(exc, "extra", None) or {}), **(extra or {})}
+    resp_headers = {"Cache-Control": "no-store"}
+    if status_http == 429 and isinstance(merged_extra.get("retry_after_seconds"), int):
+        resp_headers["Retry-After"] = str(merged_extra["retry_after_seconds"])
     return JSONResponse(
-        {"error": err_text, "code": exc.code, "error_code": exc.code, **(extra or {})},
+        {"error": err_text, "code": exc.code, "error_code": exc.code, **merged_extra},
         status_code=status_http,
-        headers={"Cache-Control": "no-store"},
+        headers=resp_headers,
     )
 
 
@@ -332,6 +341,9 @@ def _protocol_from_form(fields):
 
 
 async def api_workbench_bootstrap(request):
+    eff_ttl, _eff_pa, _eff_hc = resolve_retention_window_parameters(
+        default_retention_seconds=DEFAULT_RUNTIME_RETENTION_SECONDS,
+    )
     return JSONResponse(
         {
             "llm_status": get_llm_status(),
@@ -341,6 +353,8 @@ async def api_workbench_bootstrap(request):
             "benchmarking_enabled": is_benchmarking_enabled(),
             "synthetic_instance_only": is_synthetic_instance_only(),
             "startup_purge_disabled": is_startup_purge_disabled(),
+            "retention_dry_run": is_retention_dry_run_enabled(),
+            "retention_seconds": eff_ttl,
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -875,16 +889,15 @@ async def api_start_v1_simulated_run(request):
 
 
 def _ccw_report_html(run_id: str) -> str | None:
-    """Read a published CCW report when the dual-mode renderer has no protocol payload."""
+    """Read a published CCW report under shared tenant lock when the dual-mode renderer has no protocol payload."""
     try:
-        path = runner._path(run_id) / "ccw_preview_report.html"
-    except ContractError:
-        return None
-    if path.is_symlink() or not path.is_file():
-        return None
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            path = runner._path(run_id, user_namespace=ns) / "ccw_preview_report.html"
+            if path.is_symlink() or not path.is_file():
+                return None
+            return path.read_text(encoding="utf-8")
+    except (ContractError, OSError, UnicodeError):
         return None
 
 
@@ -1138,7 +1151,12 @@ async def create_run(request):
     except (ContractError, FormError, ValueError, UnicodeError) as exc:
         field = exc.field if isinstance(exc, FormError) else "study_title"
         detail = f"{exc.code}: {exc}" if isinstance(exc, ContractError) else str(exc)
-        return page(form(DEFAULT_PROTOCOL, values=fields, errors={field: detail}), status=400)
+        err_status = (
+            429
+            if isinstance(exc, ContractError) and exc.code in ("BUSY", "QUOTA_EXHAUSTED_PROTECTED")
+            else 400
+        )
+        return page(form(DEFAULT_PROTOCOL, values=fields, errors={field: detail}), status=err_status)
 
 
 async def show_run(request):
@@ -1161,15 +1179,16 @@ async def show_run(request):
 async def show_cohort(request):
     try:
         run_id = request.path_params["run_id"]
-        result = runner.get(run_id)
-        if result["state"] not in ("completed", "blocked"):
-            return page("队列尚未生成。", status=409)
-        runner.artifact_path(run_id, "cohort/cohort.csv")
-        raw_page = request.query_params.get("page", "1")
-        if not raw_page.isascii() or not raw_page.isdecimal():
-            raise ValueError("invalid page")
-        page_number = int(raw_page)
-        return page(cohort_view(result, runner.root, page_number))
+        with runner._tenant_lock(runner._namespace(), shared=True):
+            result = runner.get(run_id)
+            if result["state"] not in ("completed", "blocked"):
+                return page("队列尚未生成。", status=409)
+            runner.artifact_path(run_id, "cohort/cohort.csv")
+            raw_page = request.query_params.get("page", "1")
+            if not raw_page.isascii() or not raw_page.isdecimal():
+                raise ValueError("invalid page")
+            page_number = int(raw_page)
+            return page(cohort_view(result, runner.root, page_number))
     except ContractError as exc:
         if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
             return _contract_error_json(exc)
@@ -1213,7 +1232,10 @@ async def show_report(request):
 
 async def download_artifact(request):
     try:
-        path = runner.artifact_path(request.path_params["run_id"], request.path_params["name"])
+        raw_bytes, filename, media_type = runner.read_artifact_bytes(
+            request.path_params["run_id"],
+            request.path_params["name"],
+        )
     except ContractError as exc:
         if exc.code in (
             "SYNTHETIC_INSTANCE_ONLY",
@@ -1225,29 +1247,20 @@ async def download_artifact(request):
         return page("产物不存在或不可访问。", status=404)
     except (OSError, ValueError):
         return page("产物不存在或不可访问。", status=404)
-    return FileResponse(path, filename=path.name, headers={"Cache-Control": "no-store"})
+    return Response(
+        raw_bytes,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
 
 
 async def show_executive_dossier(request):
     try:
-        assert_executive_dossier_enabled()
         run_id = request.path_params["run_id"]
-        result = runner.get(run_id)
-        if result["state"] not in ("completed", "blocked"):
-            return JSONResponse(
-                {"error": "HANDBACK_RUN_NOT_READY: 运行尚未结束，暂不可导出临床总报告。", "code": "HANDBACK_RUN_NOT_READY", "error_code": "HANDBACK_RUN_NOT_READY"},
-                status_code=409,
-                headers={"Cache-Control": "no-store"},
-            )
-        try:
-            path = runner.artifact_path(run_id, EXECUTIVE_DOSSIER_FILENAME)
-            html_text = path.read_text(encoding="utf-8")
-        except ContractError as inner_exc:
-            if inner_exc.code != "ARTIFACT_NOT_FOUND":
-                raise
-            rendered = render_executive_dossier_from_run_dir(runner._path(run_id), require_protocol=True)
-            assert rendered is not None
-            html_text = rendered["html"]
+        html_text = runner.read_executive_dossier_html(run_id)
         headers = {"Cache-Control": "no-store"}
         if request.query_params.get("download") == "1":
             headers["Content-Disposition"] = f'attachment; filename="clinician_executive_dossier-{run_id[:8]}.html"'
@@ -1272,10 +1285,56 @@ async def health(request):
 mcp_app = mcp.streamable_http_app()
 
 
+def resolve_retention_sweep_interval_seconds(env: dict[str, str] | None = None) -> float:
+    """Resolve periodic background retention sweep interval (default 3600s = 1h; <=0 disables loop)."""
+    src = env if env is not None else os.environ
+    raw = src.get("EMULATRX_RETENTION_SWEEP_INTERVAL_SECONDS")
+    if raw is None or str(raw).strip() == "":
+        return 3600.0
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 3600.0
+    if val <= 0.0 or not math.isfinite(val):
+        return 0.0
+    return max(0.05, min(86400.0, val))
+
+
+async def _periodic_retention_sweep_loop(interval_seconds: float, stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            break
+        except asyncio.TimeoutError:
+            pass
+        if stop_event.is_set():
+            break
+        try:
+            await asyncio.to_thread(runner.cleanup)
+        except Exception:
+            # Fail closed on audit/lock errors (0 deletions performed); keep service & next hourly sweep alive.
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app):
+    interval = resolve_retention_sweep_interval_seconds()
+    stop_event = asyncio.Event()
+    sweep_task: asyncio.Task | None = None
     async with mcp.session_manager.run():
-        yield
+        if interval > 0.0:
+            sweep_task = asyncio.create_task(
+                _periodic_retention_sweep_loop(interval, stop_event),
+                name="emulatrx-retention-hourly-sweep",
+            )
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if sweep_task is not None:
+                sweep_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sweep_task
 
 
 inner = Starlette(

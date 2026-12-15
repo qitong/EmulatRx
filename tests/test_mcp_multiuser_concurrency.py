@@ -828,7 +828,24 @@ class SlotEnvTests(unittest.TestCase):
             self.assertTrue((fresh / "keep.txt").is_file())
             old = time.time() - 120
             os.utime(fresh, (old, old))
-            runner.cleanup()
+            # M1b-Slice 2: timestamp-less directory fails closed with zero st_mtime fallback.
+            rep_skip = runner.cleanup(now_utc="2026-12-20T00:00:00Z")
+            self.assertTrue(fresh.is_dir())
+            self.assertGreaterEqual(rep_skip["summary"]["fail_closed_anomalies"], 1)
+            # Valid persisted terminal UTC older than 168h is evicted cleanly by Apply mode.
+            (fresh / "status.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": fresh.name,
+                        "user_namespace": "default",
+                        "state": "failed",
+                        "queued_utc": "2026-12-01T00:00:00Z",
+                        "finished_utc": "2026-12-01T00:05:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runner.cleanup(now_utc="2026-12-20T00:00:00Z")
             self.assertFalse(fresh.exists())
 
             removed: list[str] = []
