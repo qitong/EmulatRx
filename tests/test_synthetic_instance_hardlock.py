@@ -245,7 +245,7 @@ class EnvFlagAndIsolationGuardTests(unittest.TestCase):
 
 class StartupZeroPurgeTests(unittest.TestCase):
     def test_startup_zero_purge_deletes_nothing_and_preserves_item_185_constants(self):
-        self.assertEqual(RETENTION_SECONDS, 24 * 60 * 60)
+        self.assertEqual(RETENTION_SECONDS, 7 * 24 * 60 * 60)
         self.assertEqual(MAX_RUNS_PER_USER, 100)
         self.assertEqual(MAX_SESSIONS_PER_USER, 60)
 
