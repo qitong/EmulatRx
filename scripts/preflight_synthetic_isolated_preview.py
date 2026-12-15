@@ -402,6 +402,14 @@ def run_preflight(args: argparse.Namespace) -> int:
     synth_root = args.synth_root
     synth_data_dir = args.synth_data_dir or (synth_root / "data")
     synth_secrets_dir = args.synth_secrets_dir or (synth_root / "secrets")
+    synth_audit_dir: Path | None = args.synth_audit_dir or (
+        Path(os.environ["EMULATRX_AUDIT_DIR"]) if os.environ.get("EMULATRX_AUDIT_DIR", "").strip() else None
+    )
+    retention_lock_dir: Path | None = args.retention_lock_dir or (
+        Path(os.environ["EMULATRX_RETENTION_LOCK_DIR"])
+        if os.environ.get("EMULATRX_RETENTION_LOCK_DIR", "").strip()
+        else None
+    )
     legacy_root = args.legacy_root
     legacy_data_dir = args.legacy_data_dir or (legacy_root / "data")
     legacy_secrets_dir = args.legacy_secrets_dir or (legacy_root / "secrets")
@@ -443,6 +451,20 @@ def run_preflight(args: argparse.Namespace) -> int:
 
     violations.extend(_check_disjoint(synth_root, forb_legacy))
     violations.extend(_check_disjoint(synth_data_dir, forb_legacy))
+    if synth_audit_dir is not None:
+        if _find_symlink_component(synth_audit_dir) is not None:
+            violations.append(f"synth_audit_dir {synth_audit_dir} must not contain symlink components")
+        violations.extend(_check_disjoint(synth_audit_dir, forb_legacy))
+    if retention_lock_dir is not None:
+        if _find_symlink_component(retention_lock_dir) is not None:
+            violations.append(f"retention_lock_dir {retention_lock_dir} must not contain symlink components")
+        violations.extend(_check_disjoint(retention_lock_dir, forb_legacy))
+        for lp in _expanded_paths(retention_lock_dir):
+            for dp in _expanded_paths(synth_data_dir):
+                if _overlaps(lp, dp):
+                    violations.append(
+                        f"retention_lock_dir {retention_lock_dir} must lie strictly outside synth_data_dir {synth_data_dir}"
+                    )
     violations.extend(_validate_synth_secrets(synth_secrets_dir, forb_legacy, legacy_sec_dirs))
     violations.extend(_check_allowed_hosts(args.allowed_hosts))
     violations.extend(_check_synth_data_blank(synth_data_dir))
@@ -654,6 +676,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--synth-root", type=Path, default=Path("/opt/emulatrx-synth-preview-8614"))
     parser.add_argument("--synth-data-dir", type=Path, default=None)
     parser.add_argument("--synth-secrets-dir", type=Path, default=None)
+    parser.add_argument("--synth-audit-dir", type=Path, default=None)
+    parser.add_argument("--retention-lock-dir", type=Path, default=None)
     parser.add_argument("--legacy-root", type=Path, default=Path("/opt/emulatrx-preview"))
     parser.add_argument("--legacy-data-dir", type=Path, default=None)
     parser.add_argument("--legacy-secrets-dir", type=Path, default=None)

@@ -453,118 +453,119 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             )
         return benchmark_from_payload(payload, runner)
 
-    run_record = runner.get(run_id)
-    persisted_sid = str(run_record.get("session_id") or "").strip()
-    if requested_sid and requested_sid != persisted_sid:
-        # Probe caller's own namespace first so cross-tenant session_ids return 404 SESSION_NOT_FOUND
-        runner.get_session(requested_sid)
-        raise ContractError(
-            "RUN_SESSION_MISMATCH",
-            "请求的 session_id 与该 run_id 持久化绑定的源会话不一致（或该运行无源会话），已失败关闭拒绝混用。",
-        )
-
-    for raw_key in payload:
-        if raw_key in _FORBIDDEN_RUN_ROLE_OVERRIDE_KEYS or (
-            raw_key not in _RUN_BENCHMARK_ALLOWED_KEYS
-            and raw_key not in _RUN_BENCHMARK_IGNORED_SPOOF_KEYS
-        ):
+    with runner._tenant_lock(runner._namespace(), shared=False):  # noqa: SLF001
+        run_record = runner.get(run_id)
+        persisted_sid = str(run_record.get("session_id") or "").strip()
+        if requested_sid and requested_sid != persisted_sid:
+            # Probe caller's own namespace first so cross-tenant session_ids return 404 SESSION_NOT_FOUND
+            runner.get_session(requested_sid)
             raise ContractError(
-                "RUN_ROLE_OVERRIDE_PROHIBITED",
-                f"携带 run_id 对标时，治疗、权重、结局、时间与主键等角色列由服务端持久化产物强锁定，严禁通过请求参数 '{raw_key}' 覆盖或注入未授权角色字段（已失败关闭）。",
+                "RUN_SESSION_MISMATCH",
+                "请求的 session_id 与该 run_id 持久化绑定的源会话不一致（或该运行无源会话），已失败关闭拒绝混用。",
             )
 
-    if run_record.get("state") in ("queued", "running"):
-        raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
-    if run_record.get("state") not in ("completed", "blocked"):
-        raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
+        for raw_key in payload:
+            if raw_key in _FORBIDDEN_RUN_ROLE_OVERRIDE_KEYS or (
+                raw_key not in _RUN_BENCHMARK_ALLOWED_KEYS
+                and raw_key not in _RUN_BENCHMARK_IGNORED_SPOOF_KEYS
+            ):
+                raise ContractError(
+                    "RUN_ROLE_OVERRIDE_PROHIBITED",
+                    f"携带 run_id 对标时，治疗、权重、结局、时间与主键等角色列由服务端持久化产物强锁定，严禁通过请求参数 '{raw_key}' 覆盖或注入未授权角色字段（已失败关闭）。",
+                )
 
-    sanitized_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
-    forbidden_nco_cols: set[str] | None = None
-    for nco_field, field_label in (
-        ("negative_control_outcome_col", "阴性对照结局"),
-        ("negative_control_time_col", "阴性对照时间"),
-    ):
-        col_val = str(payload.get(nco_field) or "").strip()
-        if not col_val:
-            continue
-        if forbidden_nco_cols is None:
-            forbidden_nco_cols = collect_run_forbidden_nco_columns(sanitized_record)
+        if run_record.get("state") in ("queued", "running"):
+            raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
+        if run_record.get("state") not in ("completed", "blocked"):
+            raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
+
+        sanitized_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
+        forbidden_nco_cols: set[str] | None = None
+        for nco_field, field_label in (
+            ("negative_control_outcome_col", "阴性对照结局"),
+            ("negative_control_time_col", "阴性对照时间"),
+        ):
+            col_val = str(payload.get(nco_field) or "").strip()
+            if not col_val:
+                continue
+            if forbidden_nco_cols is None:
+                forbidden_nco_cols = collect_run_forbidden_nco_columns(sanitized_record)
+            if (
+                col_val in forbidden_nco_cols
+                or col_val.startswith(("ps_", "raw_weight__", "normalized_weight__", "__locked_run_"))
+            ):
+                raise ContractError(
+                    "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE",
+                    f"列 '{col_val}' 已作为本次倾向得分加权协变量或核心暴露/时间/主结局/主键列参与建模，严禁充当{field_label}（已失败关闭）。",
+                )
+
+        # Strict allowlist construction: never pass caller-supplied unvalidated keys downstream
+        effective_payload: dict = {
+            key: payload[key]
+            for key in _RUN_BENCHMARK_ALLOWED_KEYS
+            if key in payload
+        }
+
+        # Strict persisted NCT parity guard: a run already bound to a specific NCT######## cannot swap to another NCT########
+        persisted_nct = _extract_persisted_target_nct(sanitized_record)
+        if persisted_nct:
+            req_nct_token = str(effective_payload.get("nct_id") or "").strip().upper()
+            study_nct_token = _extract_study_json_nct(effective_payload.get("study_json"))
+            if (_NCT_ID_RE.fullmatch(req_nct_token) and req_nct_token != persisted_nct) or (
+                study_nct_token and study_nct_token != persisted_nct
+            ):
+                blocked_nct_report = _build_locked_nct_mismatch_report()
+                runner.record_benchmark_artifact(run_id, blocked_nct_report)
+                return blocked_nct_report
+
+        cohort, weights = load_run_weights(runner, run_id)
+        if cohort is not None and weights is not None:
+            cohort, locked_trt_col, locked_out_col, locked_weight_col = _lock_persisted_run_roles_on_cohort(
+                runner,
+                sanitized_record,
+                cohort,
+            )
+            effective_payload["treatment_col"] = locked_trt_col
+            effective_payload["weight_col"] = locked_weight_col
+            if locked_out_col is not None:
+                effective_payload["outcome_col"] = locked_out_col
+        else:
+            effective_payload["treatment_col"] = "treatment"
+            effective_payload["weight_col"] = "analysis_weight"
+
+        result = execute_benchmark_request(
+            effective_payload,
+            run_record=sanitized_record,
+            cohort=cohort,
+            weights=weights,
+        )
+
         if (
-            col_val in forbidden_nco_cols
-            or col_val.startswith(("ps_", "raw_weight__", "normalized_weight__", "__locked_run_"))
+            result.get("status") == "benchmarked"
+            and cohort is not None
+            and weights is not None
+            and not ((result.get("baseline_comparability") or {}).get("rows"))
         ):
-            raise ContractError(
-                "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE",
-                f"列 '{col_val}' 已作为本次倾向得分加权协变量或核心暴露/时间/主结局/主键列参与建模，严禁充当{field_label}（已失败关闭）。",
-            )
+            rwd_baseline = _extract_weighted_rwd_baseline(cohort, weights)
+            if rwd_baseline:
+                resolved_nct = str(
+                    (result.get("source_receipt") or {}).get("nct_id")
+                    or effective_payload.get("nct_id")
+                    or ""
+                ).strip()
+                resolved = resolve_rct_public_results(
+                    resolved_nct or None,
+                    study_json=effective_payload.get("study_json")
+                    if isinstance(effective_payload.get("study_json"), dict)
+                    else None,
+                    curated_published_summary=effective_payload.get("curated_published_summary")
+                    if isinstance(effective_payload.get("curated_published_summary"), dict)
+                    else None,
+                    allow_live=bool(effective_payload.get("allow_live")),
+                )
+                if resolved.get("status") == "resolved":
+                    rct_baseline = (resolved.get("aggregate") or {}).get("baseline_characteristics") or {}
+                    result["baseline_comparability"] = compute_baseline_comparability(rwd_baseline, rct_baseline)
 
-    # Strict allowlist construction: never pass caller-supplied unvalidated keys downstream
-    effective_payload: dict = {
-        key: payload[key]
-        for key in _RUN_BENCHMARK_ALLOWED_KEYS
-        if key in payload
-    }
-
-    # Strict persisted NCT parity guard: a run already bound to a specific NCT######## cannot swap to another NCT########
-    persisted_nct = _extract_persisted_target_nct(sanitized_record)
-    if persisted_nct:
-        req_nct_token = str(effective_payload.get("nct_id") or "").strip().upper()
-        study_nct_token = _extract_study_json_nct(effective_payload.get("study_json"))
-        if (_NCT_ID_RE.fullmatch(req_nct_token) and req_nct_token != persisted_nct) or (
-            study_nct_token and study_nct_token != persisted_nct
-        ):
-            blocked_nct_report = _build_locked_nct_mismatch_report()
-            runner.record_benchmark_artifact(run_id, blocked_nct_report)
-            return blocked_nct_report
-
-    cohort, weights = load_run_weights(runner, run_id)
-    if cohort is not None and weights is not None:
-        cohort, locked_trt_col, locked_out_col, locked_weight_col = _lock_persisted_run_roles_on_cohort(
-            runner,
-            sanitized_record,
-            cohort,
-        )
-        effective_payload["treatment_col"] = locked_trt_col
-        effective_payload["weight_col"] = locked_weight_col
-        if locked_out_col is not None:
-            effective_payload["outcome_col"] = locked_out_col
-    else:
-        effective_payload["treatment_col"] = "treatment"
-        effective_payload["weight_col"] = "analysis_weight"
-
-    result = execute_benchmark_request(
-        effective_payload,
-        run_record=sanitized_record,
-        cohort=cohort,
-        weights=weights,
-    )
-
-    if (
-        result.get("status") == "benchmarked"
-        and cohort is not None
-        and weights is not None
-        and not ((result.get("baseline_comparability") or {}).get("rows"))
-    ):
-        rwd_baseline = _extract_weighted_rwd_baseline(cohort, weights)
-        if rwd_baseline:
-            resolved_nct = str(
-                (result.get("source_receipt") or {}).get("nct_id")
-                or effective_payload.get("nct_id")
-                or ""
-            ).strip()
-            resolved = resolve_rct_public_results(
-                resolved_nct or None,
-                study_json=effective_payload.get("study_json")
-                if isinstance(effective_payload.get("study_json"), dict)
-                else None,
-                curated_published_summary=effective_payload.get("curated_published_summary")
-                if isinstance(effective_payload.get("curated_published_summary"), dict)
-                else None,
-                allow_live=bool(effective_payload.get("allow_live")),
-            )
-            if resolved.get("status") == "resolved":
-                rct_baseline = (resolved.get("aggregate") or {}).get("baseline_characteristics") or {}
-                result["baseline_comparability"] = compute_baseline_comparability(rwd_baseline, rct_baseline)
-
-    runner.record_benchmark_artifact(run_id, result)
-    return result
+        runner.record_benchmark_artifact(run_id, result)
+        return result

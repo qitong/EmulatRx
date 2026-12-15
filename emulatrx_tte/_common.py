@@ -81,11 +81,12 @@ class ContractError(Exception):
 
     exit_code = 2
 
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, extra: dict | None = None):
         if code == "SYNTHETIC_INSTANCE_ONLY" and not str(detail).startswith("SYNTHETIC_INSTANCE_ONLY:"):
             detail = f"SYNTHETIC_INSTANCE_ONLY: {detail}"
         super().__init__(detail)
         self.code = code
+        self.extra = dict(extra) if isinstance(extra, dict) else None
 
 
 class GateBlockedError(Exception):
@@ -281,6 +282,28 @@ def is_synthetic_instance_only(env: dict[str, str] | None = None) -> bool:
 def is_startup_purge_disabled(env: dict[str, str] | None = None) -> bool:
     """Return True (default) when startup/import destructive disk deletion is disabled."""
     return parse_strict_bool_env("EMULATRX_DISABLE_STARTUP_PURGE", default=True, env=env)
+
+
+def is_retention_dry_run_enabled(env: dict[str, str] | None = None) -> bool:
+    """Return False by default (active 168h rolling auto-deletion enabled, ``EMULATRX_RETENTION_DRY_RUN=0``).
+
+    Returns ``True`` when ``EMULATRX_RETENTION_DRY_RUN`` is explicitly truthy (``1`` / ``true``),
+    and fails closed to ``True`` on any unrecognized or non-string environment flag.
+    """
+    src = env if env is not None else os.environ
+    raw = src.get("EMULATRX_RETENTION_DRY_RUN")
+    if raw is None:
+        return False
+    if not isinstance(raw, str):
+        return True
+    normalized = raw.strip().lower()
+    if normalized == "":
+        return False
+    if normalized in _STRICT_BOOL_TRUE:
+        return True
+    if normalized in _STRICT_BOOL_FALSE:
+        return False
+    return True
 
 
 def is_blank_or_synthetic_volume_required(env: dict[str, str] | None = None) -> bool:

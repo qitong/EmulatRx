@@ -551,43 +551,45 @@ def execute_wizard_ccw_synthetic(payload: dict[str, Any], runner: Any) -> dict[s
             )
 
     run_id = adopted["run_id"]
-    run_dir = runner._path(run_id)  # noqa: SLF001 - internal path containment verified by runner
+    with runner._tenant_lock(runner._namespace(), shared=False):  # noqa: SLF001
+        run_dir = runner._path(run_id)  # noqa: SLF001 - internal path containment verified by runner
 
-    norm_proto = json.loads((run_dir / "normalized_protocol.json").read_text(encoding="utf-8"))
-    attrition = json.loads((run_dir / "ccw_attrition.json").read_text(encoding="utf-8"))
-    diagnostics = json.loads((run_dir / "ccw_diagnostics.json").read_text(encoding="utf-8"))
-    dgp_truth = json.loads((run_dir / "dgp_truth.json").read_text(encoding="utf-8"))
+        norm_proto = json.loads((run_dir / "normalized_protocol.json").read_text(encoding="utf-8"))
+        attrition = json.loads((run_dir / "ccw_attrition.json").read_text(encoding="utf-8"))
+        diagnostics = json.loads((run_dir / "ccw_diagnostics.json").read_text(encoding="utf-8"))
+        dgp_truth = json.loads((run_dir / "dgp_truth.json").read_text(encoding="utf-8"))
 
-    gate_passed = exit_code == 0 and diagnostics.get("gate_status") == "passed"
-    trajectory = persist_ccw_subject_trajectories(run_dir, gate_passed=gate_passed)
-    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        gate_passed = exit_code == 0 and diagnostics.get("gate_status") == "passed"
+        trajectory = persist_ccw_subject_trajectories(run_dir, gate_passed=gate_passed)
+        manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
 
-    # Fail-closed invariant: when exit_code != 0 or gate_status != "passed", ZERO point estimates may leave the server.
-    ccw_estimates: dict[str, Any] | None = None
-    clinical_ladder: dict[str, Any] | None = None
-    beyond_psm: dict[str, Any] | None = None
-    curves: dict[str, Any] | None = None
-    dgp_truth_public: dict[str, Any] = {
-        "scenario": req["scenario"],
-        "scenario_label_zh": req["scenario_label_zh"],
-        "seed": seed,
-        "n_cases": cases,
-        "observed_cohort_summary": dgp_truth.get("observed_cohort_summary"),
-    }
-
-    if gate_passed:
-        est_path = run_dir / "ccw_estimates.json"
-        ccw_estimates = json.loads(est_path.read_text(encoding="utf-8"))
-        clinical_ladder = ccw_estimates.get("clinical_comparison_ladder")
-        beyond_psm = ccw_estimates.get("what_tte_controlled_beyond_psm")
-        curves = {
-            "ccw_cif": _read_curve_csv(run_dir / "curves" / "ccw_cif_curves.csv"),
-            "naive_cif": _read_curve_csv(run_dir / "curves" / "naive_cif_curves.csv"),
-            "truth_cif_initiate_within_grace": dgp_truth.get("truth_cif_initiate_within_grace") or [],
-            "truth_cif_never_initiate": dgp_truth.get("truth_cif_never_initiate") or [],
+        # Fail-closed invariant: when exit_code != 0 or gate_status != "passed", ZERO point estimates may leave the server.
+        ccw_estimates: dict[str, Any] | None = None
+        clinical_ladder: dict[str, Any] | None = None
+        beyond_psm: dict[str, Any] | None = None
+        curves: dict[str, Any] | None = None
+        dgp_truth_public: dict[str, Any] = {
+            "scenario": req["scenario"],
+            "scenario_label_zh": req["scenario_label_zh"],
+            "seed": seed,
+            "n_cases": cases,
+            "observed_cohort_summary": dgp_truth.get("observed_cohort_summary"),
         }
-        dgp_truth_public["horizons"] = dgp_truth.get("horizons")
-        dgp_truth_public["horizon_truth_table"] = dgp_truth.get("horizon_truth_table")
+
+        if gate_passed:
+            est_path = run_dir / "ccw_estimates.json"
+            ccw_estimates = json.loads(est_path.read_text(encoding="utf-8"))
+            clinical_ladder = ccw_estimates.get("clinical_comparison_ladder")
+            beyond_psm = ccw_estimates.get("what_tte_controlled_beyond_psm")
+            curves = {
+                "ccw_cif": _read_curve_csv(run_dir / "curves" / "ccw_cif_curves.csv"),
+                "naive_cif": _read_curve_csv(run_dir / "curves" / "naive_cif_curves.csv"),
+                "truth_cif_initiate_within_grace": dgp_truth.get("truth_cif_initiate_within_grace") or [],
+                "truth_cif_never_initiate": dgp_truth.get("truth_cif_never_initiate") or [],
+            }
+            dgp_truth_public["horizons"] = dgp_truth.get("horizons")
+            dgp_truth_public["horizon_truth_table"] = dgp_truth.get("horizon_truth_table")
+        available_artifacts = runner.artifacts(run_id)
 
     return {
         "run_id": run_id,
@@ -623,7 +625,7 @@ def execute_wizard_ccw_synthetic(payload: dict[str, Any], runner: Any) -> dict[s
         "report_url": f"/runs/{run_id}/report",
         "report_download_url": f"/runs/{run_id}/report?download=1",
         "run_url": f"/runs/{run_id}",
-        "available_artifacts": runner.artifacts(run_id),
+        "available_artifacts": available_artifacts,
     }
 
 

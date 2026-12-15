@@ -92,18 +92,27 @@ except Exception:  # pragma: no cover - pure-stdlib fallback when scientific sta
 
 
 try:
-    from .isolation_guard import ALWAYS_FORBIDDEN_LEGACY_ROOTS, forbidden_legacy_roots
+    from .isolation_guard import ALWAYS_FORBIDDEN_LEGACY_ROOTS, DEFAULT_FORBIDDEN_LEGACY_ROOTS, forbidden_legacy_roots
 except Exception:  # pragma: no cover - pure-stdlib fallback with identical semantics
-    ALWAYS_FORBIDDEN_LEGACY_ROOTS = ("/opt/emulatrx-preview",)
+    DEFAULT_FORBIDDEN_LEGACY_ROOTS = ("/opt/emulatrx-preview",)
+    ALWAYS_FORBIDDEN_LEGACY_ROOTS = DEFAULT_FORBIDDEN_LEGACY_ROOTS
 
     def forbidden_legacy_roots(env: dict[str, str] | None = None) -> list[str]:
         src = env if env is not None else os.environ
-        ordered: list[str] = list(ALWAYS_FORBIDDEN_LEGACY_ROOTS)
-        extra = src.get("EMULATRX_FORBIDDEN_LEGACY_ROOTS", "")
-        for item in extra.split(os.pathsep):
-            cleaned = item.strip()
-            if cleaned and cleaned not in ordered:
-                ordered.append(cleaned)
+        try:
+            synth_only = is_synthetic_instance_only(env=src)
+        except RuntimeError:
+            synth_only = True
+        raw_extra = src.get("EMULATRX_FORBIDDEN_LEGACY_ROOTS")
+        has_explicit_extra = "EMULATRX_FORBIDDEN_LEGACY_ROOTS" in src and (
+            not isinstance(raw_extra, str) or raw_extra.strip() != ""
+        )
+        ordered: list[str] = list(DEFAULT_FORBIDDEN_LEGACY_ROOTS) if (synth_only or has_explicit_extra) else []
+        if isinstance(raw_extra, str):
+            for item in raw_extra.split(os.pathsep):
+                cleaned = item.strip()
+                if cleaned and cleaned not in ordered:
+                    ordered.append(cleaned)
         return ordered
 
 
@@ -111,7 +120,8 @@ SCHEMA_VERSION = "emulatrx-retention-dryrun-report-v1"
 POLICY_VERSION = "emulatrx-m1b-4h-v1"
 MODE_DRY_RUN_ZERO_WRITE = "dry_run_zero_write"
 
-TERMINAL_TTL_SECONDS = 14400
+DEFAULT_RETENTION_SECONDS = 14400
+TERMINAL_TTL_SECONDS = DEFAULT_RETENTION_SECONDS
 INFLIGHT_MAX_SECONDS = 1800
 PENDING_ACK_PROTECT_SECONDS = 14400
 HARD_CEILING_SECONDS = 86400
@@ -1563,7 +1573,7 @@ def _validate_run_timestamps(
     state: str,
     eval_now_utc: datetime,
 ) -> tuple[datetime | None, str, str | None]:
-    """Validate ALL present timestamp fields in ``status.json`` for format, future skew, and ordering.
+    """Validate ALL present timestamp fields in ``status.json`` for format, future skew, ordering, and B2 completeness.
 
     Returns ``(anchor_dt, anchor_field_used, error_reason_code_or_None)``.
     """
@@ -1582,24 +1592,18 @@ def _validate_run_timestamps(
         parsed_ts[key] = dt
 
     if is_inflight:
-        if "queued_utc" in parsed_ts:
-            anchor_dt = parsed_ts["queued_utc"]
-            anchor_field = "status.queued_utc"
-        elif "started_utc" in parsed_ts:
-            anchor_dt = parsed_ts["started_utc"]
-            anchor_field = "status.started_utc"
-        else:
-            return None, "none", "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP"
+        anchor_hint = (
+            "status.queued_utc"
+            if "queued_utc" in parsed_ts
+            else ("status.started_utc" if "started_utc" in parsed_ts else "none")
+        )
     else:
-        if "finished_utc" not in parsed_ts:
-            return None, "none", "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
-        anchor_dt = parsed_ts["finished_utc"]
-        anchor_field = "status.finished_utc"
+        anchor_hint = "status.finished_utc" if "finished_utc" in parsed_ts else "none"
 
     # Every present persisted timestamp must be within +60s future clock-skew tolerance.
     for _k, dt in parsed_ts.items():
         if (eval_now_utc - dt).total_seconds() < -float(MAX_CLOCK_SKEW_SECONDS):
-            return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+            return None, anchor_hint, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
 
     # Enforce strict chronological ordering across all present lifecycle timestamps.
     ordered_pairs = (
@@ -1612,9 +1616,83 @@ def _validate_run_timestamps(
     for earlier_key, later_key in ordered_pairs:
         if earlier_key in parsed_ts and later_key in parsed_ts:
             if parsed_ts[later_key] < parsed_ts[earlier_key]:
-                return None, anchor_field, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+                return None, anchor_hint, "TIMESTAMP_CLOCK_SKEW_OR_FUTURE"
+
+    if is_inflight:
+        if "queued_utc" in parsed_ts:
+            anchor_dt = parsed_ts["queued_utc"]
+            anchor_field = "status.queued_utc"
+        elif "started_utc" in parsed_ts:
+            anchor_dt = parsed_ts["started_utc"]
+            anchor_field = "status.started_utc"
+        else:
+            return None, "none", "MISSING_OR_INVALID_INFLIGHT_TIMESTAMP"
+    else:
+        if "queued_utc" not in parsed_ts or "finished_utc" not in parsed_ts:
+            return None, "none", "MISSING_OR_INVALID_TERMINAL_TIMESTAMP"
+        anchor_dt = parsed_ts["finished_utc"]
+        anchor_field = "status.finished_utc"
 
     return anchor_dt, anchor_field, None
+
+
+def resolve_retention_window_parameters(
+    retention_seconds: int | None = None,
+    hard_ceiling_seconds: int | None = None,
+    *,
+    default_retention_seconds: int = DEFAULT_RETENTION_SECONDS,
+    env: Mapping[str, Any] | None = None,
+) -> tuple[int, int, int]:
+    """Resolve ``(terminal_ttl_seconds, pending_ack_protect_seconds, hard_ceiling_seconds)`` without 24h collision."""
+    src = env if env is not None else os.environ
+    if not isinstance(src, Mapping):
+        _raise_contract_error("INTERNAL_DRYRUN_ERROR")
+
+    if retention_seconds is not None:
+        if type(retention_seconds) is not int or retention_seconds < 60:
+            _raise_contract_error("INVALID_CLI_ARGUMENTS")
+        eff_ttl = int(retention_seconds)
+    elif "EMULATRX_RETENTION_SECONDS" in src and src["EMULATRX_RETENTION_SECONDS"] is not None:
+        raw_ret = src["EMULATRX_RETENTION_SECONDS"]
+        if not isinstance(raw_ret, str):
+            _raise_contract_error("INVALID_CLI_ARGUMENTS")
+        stripped = raw_ret.strip()
+        if stripped == "":
+            eff_ttl = int(default_retention_seconds)
+        else:
+            try:
+                eff_ttl = int(stripped)
+            except ValueError:
+                _raise_contract_error("INVALID_CLI_ARGUMENTS")
+            if eff_ttl < 60:
+                _raise_contract_error("INVALID_CLI_ARGUMENTS")
+    else:
+        eff_ttl = int(default_retention_seconds)
+
+    eff_pending_ack = min(PENDING_ACK_PROTECT_SECONDS, eff_ttl)
+
+    if hard_ceiling_seconds is not None:
+        if type(hard_ceiling_seconds) is not int or hard_ceiling_seconds < eff_ttl:
+            _raise_contract_error("INVALID_CLI_ARGUMENTS")
+        eff_hard = int(hard_ceiling_seconds)
+    elif "EMULATRX_RETENTION_HARD_CEILING_SECONDS" in src and src["EMULATRX_RETENTION_HARD_CEILING_SECONDS"] is not None:
+        raw_hc = src["EMULATRX_RETENTION_HARD_CEILING_SECONDS"]
+        if not isinstance(raw_hc, str):
+            _raise_contract_error("INVALID_CLI_ARGUMENTS")
+        stripped_hc = raw_hc.strip()
+        if stripped_hc == "":
+            eff_hard = HARD_CEILING_SECONDS if eff_ttl <= 14400 else max(HARD_CEILING_SECONDS, eff_ttl + HARD_CEILING_SECONDS)
+        else:
+            try:
+                eff_hard = int(stripped_hc)
+            except ValueError:
+                _raise_contract_error("INVALID_CLI_ARGUMENTS")
+            if eff_hard < eff_ttl:
+                _raise_contract_error("INVALID_CLI_ARGUMENTS")
+    else:
+        eff_hard = HARD_CEILING_SECONDS if eff_ttl <= 14400 else max(HARD_CEILING_SECONDS, eff_ttl + HARD_CEILING_SECONDS)
+
+    return eff_ttl, eff_pending_ack, eff_hard
 
 
 def _evaluate_single_run(
@@ -1625,6 +1703,9 @@ def _evaluate_single_run(
     eval_now_utc: datetime,
     salt: str,
     env: dict[str, str] | None,
+    terminal_ttl_seconds: int = TERMINAL_TTL_SECONDS,
+    pending_ack_protect_seconds: int = PENDING_ACK_PROTECT_SECONDS,
+    hard_ceiling_seconds: int = HARD_CEILING_SECONDS,
 ) -> dict[str, Any]:
     tenant_h = hash_tenant(salt, namespace)
     object_h = hash_object(salt, namespace, "run", run_id)
@@ -1868,32 +1949,37 @@ def _evaluate_single_run(
             },
         }
 
-    ttl_reclaim_dt = anchor_dt + timedelta(seconds=TERMINAL_TTL_SECONDS)
-    hard_cap_dt = anchor_dt + timedelta(seconds=HARD_CEILING_SECONDS)
+    ttl_reclaim_dt = anchor_dt + timedelta(seconds=terminal_ttl_seconds)
+    hard_cap_dt = anchor_dt + timedelta(seconds=hard_ceiling_seconds)
 
-    if delta > float(HARD_CEILING_SECONDS):
+    if delta > float(hard_ceiling_seconds):
         decision = "WOULD_FORCE_EVICT_24H"
         reason_code = "HARD_CAP_24H_FORCED_EVICTION"
         est_reclaim = _format_utc_z(hard_cap_dt)
     elif state in ("completed", "blocked") and handback_state == "pending_ack":
-        if delta <= float(PENDING_ACK_PROTECT_SECONDS):
+        if delta <= float(pending_ack_protect_seconds):
             decision = "KEEP_PROTECTED"
             reason_code = "PROTECTED_PENDING_ACK_UNDER_4H"
+            est_reclaim = _format_utc_z(ttl_reclaim_dt)
+        elif delta <= float(terminal_ttl_seconds):
+            decision = "KEEP_WITHIN_TTL"
+            reason_code = "WITHIN_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
         else:
             decision = "WOULD_EVICT_TTL"
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
     elif state in ("completed", "blocked") and handback_state == "acked":
-        decision = "WOULD_EVICT_TTL"
-        if delta > float(TERMINAL_TTL_SECONDS):
+        if delta > float(terminal_ttl_seconds):
+            decision = "WOULD_EVICT_TTL"
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
         else:
+            decision = "KEEP_WITHIN_TTL"
             reason_code = "ACKED_ELIGIBLE_FOR_EVICTION"
-            est_reclaim = _format_utc_z(eval_now_utc)
+            est_reclaim = _format_utc_z(ttl_reclaim_dt)
     else:
-        if delta > float(TERMINAL_TTL_SECONDS):
+        if delta > float(terminal_ttl_seconds):
             decision = "WOULD_EVICT_TTL"
             reason_code = "EXPIRED_4H_TERMINAL_TTL"
             est_reclaim = _format_utc_z(ttl_reclaim_dt)
@@ -1939,6 +2025,8 @@ def _evaluate_single_session(
     protected_runs_referencing_sid: dict[str, set[str]],
     terminal_run_finished_by_id: dict[str, datetime],
     terminal_runs_referencing_sid: dict[str, list[datetime]],
+    terminal_ttl_seconds: int = TERMINAL_TTL_SECONDS,
+    hard_ceiling_seconds: int = HARD_CEILING_SECONDS,
 ) -> dict[str, Any]:
     tenant_h = hash_tenant(salt, namespace)
     object_h = hash_object(salt, namespace, "session", session_id)
@@ -2135,6 +2223,31 @@ def _evaluate_single_session(
             },
         }
 
+    if any(req_key not in parsed_sess_by_key for req_key in SESSION_META_TIMESTAMP_KEYS):
+        return {
+            "_raw_id": session_id,
+            "_namespace": namespace,
+            "_anchor_dt": None,
+            "_is_anomaly": True,
+            "_is_cross_tenant": False,
+            "entry": {
+                "tenant_hash": tenant_h,
+                "object_hash": object_h,
+                "object_type": "session",
+                "state": "unknown",
+                "handback_state": "not_applicable",
+                "anchor_field_used": "none",
+                "age_seconds": None,
+                "referenced_by_protected_run_count": ref_count,
+                "quota_rank_in_deletable_pool": None,
+                "object_bytes": obj_bytes,
+                "tree_manifest_sha256": tree_sha,
+                "estimated_reclaim_utc": None,
+                "decision": "FAIL_CLOSED_SKIP",
+                "reason_code": "MISSING_OR_INVALID_SESSION_TIMESTAMP",
+            },
+        }
+
     if ref_count > 0:
         best_anchor_dt, best_anchor_field = max(parsed_meta_anchors, key=lambda item: item[0])
         age_val = _format_age((eval_now_utc - best_anchor_dt).total_seconds())
@@ -2171,14 +2284,14 @@ def _evaluate_single_session(
 
     anchor_dt, anchor_field = max(candidate_anchors, key=lambda item: item[0])
     delta = (eval_now_utc - anchor_dt).total_seconds()
-    ttl_reclaim_dt = anchor_dt + timedelta(seconds=TERMINAL_TTL_SECONDS)
-    hard_cap_dt = anchor_dt + timedelta(seconds=HARD_CEILING_SECONDS)
+    ttl_reclaim_dt = anchor_dt + timedelta(seconds=terminal_ttl_seconds)
+    hard_cap_dt = anchor_dt + timedelta(seconds=hard_ceiling_seconds)
 
-    if delta > float(HARD_CEILING_SECONDS):
+    if delta > float(hard_ceiling_seconds):
         decision = "WOULD_FORCE_EVICT_24H"
         reason_code = "HARD_CAP_24H_FORCED_EVICTION"
         est_reclaim = _format_utc_z(hard_cap_dt)
-    elif delta > float(TERMINAL_TTL_SECONDS):
+    elif delta > float(terminal_ttl_seconds):
         decision = "WOULD_EVICT_TTL"
         reason_code = "EXPIRED_4H_TERMINAL_TTL"
         est_reclaim = _format_utc_z(ttl_reclaim_dt)
@@ -2606,6 +2719,9 @@ def _scan_namespace_readonly(
     eval_now_utc: datetime,
     salt: str,
     env: dict[str, str] | None,
+    terminal_ttl_seconds: int = TERMINAL_TTL_SECONDS,
+    pending_ack_protect_seconds: int = PENDING_ACK_PROTECT_SECONDS,
+    hard_ceiling_seconds: int = HARD_CEILING_SECONDS,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
     """Read-only evaluation of one namespace with per-segment ``os.lstat`` before descending into any child."""
     anomaly_entries: list[dict[str, Any]] = []
@@ -2926,6 +3042,9 @@ def _scan_namespace_readonly(
                             eval_now_utc=eval_now_utc,
                             salt=salt,
                             env=env,
+                            terminal_ttl_seconds=terminal_ttl_seconds,
+                            pending_ack_protect_seconds=pending_ack_protect_seconds,
+                            hard_ceiling_seconds=hard_ceiling_seconds,
                         )
                     )
 
@@ -3077,6 +3196,8 @@ def _scan_namespace_readonly(
                         protected_runs_referencing_sid=protected_runs_referencing_sid,
                         terminal_run_finished_by_id=terminal_run_finished_by_id,
                         terminal_runs_referencing_sid=terminal_runs_referencing_sid,
+                        terminal_ttl_seconds=terminal_ttl_seconds,
+                        hard_ceiling_seconds=hard_ceiling_seconds,
                     )
                     if sw["_is_cross_tenant"]:
                         cross_tenant_count += 1
@@ -3419,9 +3540,11 @@ def evaluate_retention_dryrun(
     all_namespaces: bool = False,
     now_utc: datetime | str | None = None,
     audit_salt_file: str | Path | None = None,
+    retention_seconds: int | None = None,
+    hard_ceiling_seconds: int | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run a strictly read-only, zero-write 4-hour retention dry-run evaluation."""
+    """Run a strictly read-only, zero-write retention dry-run evaluation (standalone fallback 14400s)."""
     src = env if env is not None else os.environ
 
     synth_invalid = False
@@ -3447,6 +3570,12 @@ def evaluate_retention_dryrun(
     else:
         scope_mode = "all_namespaces"
 
+    eff_ttl, eff_pending_ack, eff_hard_ceiling = resolve_retention_window_parameters(
+        retention_seconds,
+        hard_ceiling_seconds,
+        default_retention_seconds=DEFAULT_RETENTION_SECONDS,
+        env=src,
+    )
     eval_dt, clock_source = _resolve_now_utc(now_utc)
     validated_runs_root = validate_runs_dir_readonly(runs_dir, env=src)
     salt, salt_mode, salt_fp = resolve_audit_salt(audit_salt_file=audit_salt_file, env=src)
@@ -3457,10 +3586,10 @@ def evaluate_retention_dryrun(
     )
 
     policy_params = {
-        "terminal_ttl_seconds": TERMINAL_TTL_SECONDS,
+        "terminal_ttl_seconds": eff_ttl,
         "inflight_max_seconds": INFLIGHT_MAX_SECONDS,
-        "pending_ack_protect_seconds": PENDING_ACK_PROTECT_SECONDS,
-        "hard_ceiling_seconds": HARD_CEILING_SECONDS,
+        "pending_ack_protect_seconds": eff_pending_ack,
+        "hard_ceiling_seconds": eff_hard_ceiling,
         "soft_max_runs_per_user": SOFT_MAX_RUNS_PER_USER,
         "soft_max_sessions_per_user": SOFT_MAX_SESSIONS_PER_USER,
         "hard_protected_max_runs_per_user": HARD_PROTECTED_MAX_RUNS_PER_USER,
@@ -3590,6 +3719,9 @@ def evaluate_retention_dryrun(
             eval_now_utc=eval_dt,
             salt=salt,
             env=src,
+            terminal_ttl_seconds=eff_ttl,
+            pending_ack_protect_seconds=eff_pending_ack,
+            hard_ceiling_seconds=eff_hard_ceiling,
         )
         namespace_summaries.append(ns_sum)
         ns_summary_by_name[ns] = ns_sum
@@ -3855,6 +3987,7 @@ def main(
 __all__ = [
     "ALLOWED_DECISIONS",
     "ALLOWED_REASON_CODES",
+    "DEFAULT_RETENTION_SECONDS",
     "EVICTION_DECISIONS",
     "HARD_CEILING_SECONDS",
     "HARD_PROTECTED_MAX_RUNS_PER_USER",
@@ -3882,6 +4015,7 @@ __all__ = [
     "parse_strict_utc_iso",
     "resolve_audit_salt",
     "resolve_retention_pause_state",
+    "resolve_retention_window_parameters",
     "serialize_dryrun_report",
     "validate_report_out_path",
     "validate_runs_dir_readonly",

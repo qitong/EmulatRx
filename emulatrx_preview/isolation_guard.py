@@ -13,6 +13,7 @@ import stat
 from emulatrx_tte._common import (
     ContractError,
     is_blank_or_synthetic_volume_required,
+    is_retention_dry_run_enabled,
     is_startup_purge_disabled,
     is_synthetic_instance_only,
     parse_strict_bool_env,
@@ -25,7 +26,8 @@ from emulatrx_tte.sample_cohorts import (
     builtin_syn_sample_digests,
 )
 
-ALWAYS_FORBIDDEN_LEGACY_ROOTS = ("/opt/emulatrx-preview",)
+DEFAULT_FORBIDDEN_LEGACY_ROOTS = ("/opt/emulatrx-preview",)
+ALWAYS_FORBIDDEN_LEGACY_ROOTS = DEFAULT_FORBIDDEN_LEGACY_ROOTS
 RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 SESSION_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _ALLOWED_SESSION_TOP_FILES = frozenset(
@@ -88,14 +90,29 @@ _EXPLICIT_ID_COLUMNS_SET = frozenset(_EXPLICIT_ID_COLUMNS)
 
 
 def forbidden_legacy_roots(env: dict[str, str] | None = None) -> list[str]:
-    """Return non-removable ``/opt/emulatrx-preview`` plus ``EMULATRX_FORBIDDEN_LEGACY_ROOTS``."""
+    """Return active forbidden legacy roots.
+
+    ``DEFAULT_FORBIDDEN_LEGACY_ROOTS`` (``/opt/emulatrx-preview``) is enforced ONLY when
+    ``EMULATRX_SYNTHETIC_INSTANCE_ONLY=1`` OR when ``EMULATRX_FORBIDDEN_LEGACY_ROOTS`` is
+    explicitly set in ``env``. When ``EMULATRX_SYNTHETIC_INSTANCE_ONLY=0`` and
+    ``EMULATRX_FORBIDDEN_LEGACY_ROOTS`` is unset (standard ``:8602`` demo deployment),
+    ``/opt/emulatrx-preview`` is allowed.
+    """
     src = env if env is not None else os.environ
-    ordered: list[str] = list(ALWAYS_FORBIDDEN_LEGACY_ROOTS)
-    extra = src.get("EMULATRX_FORBIDDEN_LEGACY_ROOTS", "")
-    for item in extra.split(os.pathsep):
-        cleaned = item.strip()
-        if cleaned and cleaned not in ordered:
-            ordered.append(cleaned)
+    try:
+        synth_only = is_synthetic_instance_only(env=src)
+    except RuntimeError:
+        synth_only = True
+    raw_extra = src.get("EMULATRX_FORBIDDEN_LEGACY_ROOTS")
+    has_explicit_extra = "EMULATRX_FORBIDDEN_LEGACY_ROOTS" in src and (
+        not isinstance(raw_extra, str) or raw_extra.strip() != ""
+    )
+    ordered: list[str] = list(DEFAULT_FORBIDDEN_LEGACY_ROOTS) if (synth_only or has_explicit_extra) else []
+    if isinstance(raw_extra, str):
+        for item in raw_extra.split(os.pathsep):
+            cleaned = item.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
     return ordered
 
 
@@ -649,6 +666,74 @@ def verify_synthetic_run_dir(rdir: Path) -> dict:
     return status
 
 
+_AUDIT_FILE_RE = re.compile(r"\Aretention_events(?:-\d{4}-\d{2}-\d{2})?\.jsonl\Z")
+_AUDIT_ALLOWED_KEYS = frozenset(
+    {
+        "event_utc",
+        "policy_version",
+        "event_code",
+        "reason_code",
+        "tenant_hash",
+        "object_hash",
+        "object_type",
+    }
+)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _inspect_zero_pii_audit_dir(audit_dir: Path) -> tuple[bool, str]:
+    """Verify an optional ``_audit`` directory is mode ``0700`` and holds only Zero-PII ``0600`` JSONL logs."""
+    try:
+        ast = os.lstat(audit_dir)
+    except OSError as exc:
+        return False, f"unable to lstat _audit directory: {exc}"
+    if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
+        return False, "'_audit' entry is not a regular directory"
+    if (stat.S_IMODE(ast.st_mode) & 0o177) != 0:
+        return False, f"'_audit' directory mode {oct(stat.S_IMODE(ast.st_mode))} exposes group/other permissions"
+    for child in sorted(audit_dir.iterdir(), key=lambda p: p.name):
+        try:
+            cst = os.lstat(child)
+        except OSError as exc:
+            return False, f"unable to lstat _audit/{child.name}: {exc}"
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
+            return False, f"_audit/{child.name!r} is not a regular file"
+        if child.name == ".audit_salt":
+            if (stat.S_IMODE(cst.st_mode) & 0o177) != 0:
+                return False, "_audit/.audit_salt has non-private mode"
+            try:
+                salt_raw = child.read_bytes().strip()
+            except OSError as exc:
+                return False, f"unable to read _audit/.audit_salt: {exc}"
+            if not (32 <= len(salt_raw) <= 256) or b"/" in salt_raw or b"SYN-" in salt_raw:
+                return False, "_audit/.audit_salt has invalid length or prohibited bytes"
+            continue
+        if not _AUDIT_FILE_RE.fullmatch(child.name):
+            return False, f"unexpected file {child.name!r} inside _audit directory"
+        if (stat.S_IMODE(cst.st_mode) & 0o177) != 0:
+            return False, f"_audit/{child.name!r} has non-private mode {oct(stat.S_IMODE(cst.st_mode))}"
+        try:
+            raw_bytes = child.read_bytes()
+        except OSError as exc:
+            return False, f"unable to read _audit/{child.name!r}: {exc}"
+        if b"/" in raw_bytes or b"SYN-" in raw_bytes:
+            return False, f"_audit/{child.name!r} contains prohibited path separator or subject token"
+        for line_no, raw_line in enumerate(raw_bytes.splitlines(), start=1):
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                return False, f"_audit/{child.name!r} line {line_no} is invalid JSON: {exc}"
+            if not isinstance(rec, dict) or set(rec.keys()) != _AUDIT_ALLOWED_KEYS:
+                return False, f"_audit/{child.name!r} line {line_no} violates strict 7-field Zero-PII allowlist"
+            if not isinstance(rec.get("tenant_hash"), str) or not _HEX64_RE.fullmatch(rec["tenant_hash"]):
+                return False, f"_audit/{child.name!r} line {line_no} has invalid tenant_hash"
+            if not isinstance(rec.get("object_hash"), str) or not _HEX64_RE.fullmatch(rec["object_hash"]):
+                return False, f"_audit/{child.name!r} line {line_no} has invalid object_hash"
+    return True, "ok"
+
+
 def verify_volume_blank_or_synthetic(raw_root: str | Path) -> None:
     """Read-only startup check ensuring ``raw_root`` is blank or contains only verified ``SYN-*`` state."""
     root = Path(raw_root).expanduser()
@@ -675,6 +760,11 @@ def verify_volume_blank_or_synthetic(raw_root: str | Path) -> None:
                 )
 
     for entry in root.iterdir():
+        if entry.name == "_audit":
+            ok_aud, aud_detail = _inspect_zero_pii_audit_dir(entry)
+            if not ok_aud:
+                raise RuntimeError(f"SYNTHETIC_VOLUME_CONTAMINATION: {aud_detail}")
+            continue
         if entry.name in ("users", "upload_tickets"):
             if not entry.is_dir() or any(entry.iterdir()):
                 raise RuntimeError(
@@ -701,11 +791,13 @@ def verify_volume_blank_or_synthetic(raw_root: str | Path) -> None:
 
 __all__ = [
     "ALWAYS_FORBIDDEN_LEGACY_ROOTS",
+    "DEFAULT_FORBIDDEN_LEGACY_ROOTS",
     "assert_disjoint_from_legacy_roots",
     "forbidden_legacy_roots",
     "inspect_synthetic_run_dir",
     "inspect_synthetic_session_dir",
     "is_blank_or_synthetic_volume_required",
+    "is_retention_dry_run_enabled",
     "is_startup_purge_disabled",
     "is_synthetic_instance_only",
     "parse_strict_bool_env",
