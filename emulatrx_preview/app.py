@@ -1229,12 +1229,20 @@ async def show_run(request):
             run_parent = runner._path(run_id, user_namespace=ns).parent
             is_running = result["state"] in ("queued", "running")
             handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
+            if result.get("kind") == "sequential_trials":
+                from emulatrx_tte._common import is_sequential_trials_enabled
+                if not is_sequential_trials_enabled():
+                    return _contract_error_json(ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled"))
+                root = runner._path(run_id, user_namespace=ns)
+                report = runner._assert_run_artifact_contained(root, root / "sequential_report.html")
+                if not report.is_file(): return page("运行报告不存在。", status=404)
+                return Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
             if result.get("kind", "synthetic_tte") != "synthetic_tte":
                 rendered_body = handback_banner + _render_dualmode_or_ccw(result)
             else:
                 rendered_body = handback_banner + result_view(result, run_parent)
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED"):
             return _contract_error_json(exc)
         return page("运行不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):
@@ -1273,6 +1281,17 @@ async def show_report(request):
             result = runner.get(run_id)
             if result["state"] not in ("completed", "blocked"):
                 return page("报告尚未生成。", status=409)
+            if result.get("kind") == "sequential_trials":
+                from emulatrx_tte._common import is_sequential_trials_enabled
+                if not is_sequential_trials_enabled():
+                    return _contract_error_json(ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled"))
+                root = runner._path(run_id, user_namespace=ns)
+                report = runner._assert_run_artifact_contained(root, root / "sequential_report.html")
+                if not report.is_file(): return page("报告不存在或已过期。", status=404)
+                response = Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
+                if request.query_params.get("download") == "1":
+                    response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-sequential-report-{run_id}.html"'
+                return response
             run_parent = runner._path(run_id, user_namespace=ns).parent
             if result.get("kind", "synthetic_tte") != "synthetic_tte":
                 pmode = result.get("project_mode", "dual")
@@ -1297,7 +1316,7 @@ async def show_report(request):
                 response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
             return response
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED"):
             return _contract_error_json(exc)
         return page("报告不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):

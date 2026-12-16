@@ -18,7 +18,7 @@ import numpy as np
 from starlette.testclient import TestClient
 
 from emulatrx_tte._common import ContractError, GateBlockedError
-from emulatrx_tte.sequential_trials import _estimate, _safe_public, evaluate_sequential_coverage_mc, read_person_period, run_sequential, sequential_synthetic_truth_rd, subject_block_bootstrap, synth_sequential, validate_sequential_protocol
+from emulatrx_tte.sequential_trials import _check_ipcw_probability, _check_pre_truncation_weights, _estimate, _period_diagnostics, _safe_public, _visit_diagnostics, evaluate_sequential_coverage_mc, read_person_period, run_sequential, sequential_synthetic_truth_rd, subject_block_bootstrap, synth_sequential, validate_sequential_protocol
 
 ROOT=Path(__file__).resolve().parents[1]
 BASE=json.loads((ROOT/'examples/tte_sequential_v1.json').read_text())
@@ -34,6 +34,11 @@ class SequentialTrialsTest(unittest.TestCase):
         self.assertIn('SEQUENTIAL_TRIALS_DISABLED',proc.stderr)
 
     def test_protocol_gates(self):
+        schema=json.loads((ROOT/'schemas/tte-sequential-v1.schema.json').read_text())
+        self.assertFalse(schema['additionalProperties'])
+        self.assertIn('period_eligibility',schema['properties'])
+        self.assertIn('weight_truncation_cap',schema['properties'])
+        self.assertEqual(schema['then']['properties']['outcome']['required'],['max_visit_rate_ratio'])
         with self.assertRaises(ContractError): evaluate_sequential_coverage_mc(BASE,mc_replications=199)
         p=json.loads(json.dumps(BASE));p['outcome'].pop('surveillance_dependency')
         with self.assertRaises(ContractError) as cm: validate_sequential_protocol(p)
@@ -45,6 +50,9 @@ class SequentialTrialsTest(unittest.TestCase):
         p['covariates']['baseline_risk']['assessed_period_offset']=float('-inf')
         with self.assertRaises(ContractError) as cm: validate_sequential_protocol(p)
         self.assertEqual(cm.exception.code,'FUTURE_COVARIATE_IN_ELIGIBILITY')
+        p=json.loads(json.dumps(BASE));p['weight_truncation_cap']=21.
+        with self.assertRaises(ContractError) as cm:validate_sequential_protocol(p)
+        self.assertEqual(cm.exception.code,'INVALID_SEQUENTIAL_PROTOCOL')
 
     def test_synthetic_id_and_row_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,6 +96,82 @@ class SequentialTrialsTest(unittest.TestCase):
             for cell in result['period_diagnostics']:
                 if cell['count']=='<5': self.assertIsNone(cell['ess'])
             self.assertTrue(any(cell['count']=='<5' for cell in result['period_diagnostics']))
+            hidden=[c for c in result['period_diagnostics'] if not isinstance(c['count'],int)]
+            self.assertGreaterEqual(len(hidden),2)
+            if isinstance(result['n_person_trials'],int):
+                self.assertGreaterEqual(result['n_person_trials']-sum(c['count'] for c in result['period_diagnostics'] if isinstance(c['count'],int)),5)
+
+    def test_protocol_public_scan_and_malformed_histories(self):
+        for field,value in (('title','SYN-_ABC'),('title','SYN--ABC'),('title','SYN-ABC'),('title','SIM-9'),('raw_records',[])):
+            p=json.loads(json.dumps(BASE));p[field]=value
+            with self.subTest(field=field,value=value), self.assertRaises(ContractError) as cm:
+                validate_sequential_protocol(p)
+            self.assertEqual(cm.exception.code,'ROW_LEVEL_DATA_PROHIBITED')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);protocol=root/'protocol.json';protocol.write_text(json.dumps(BASE))
+            cohort=root/'cohort.csv';synth_sequential(protocol,42,100,cohort)
+            with cohort.open() as f: source=list(csv.DictReader(f))
+            headers=list(source[0]);sid=source[0]['subject_id']
+            cases={
+                'missing_origin':[r for r in source if not (r['subject_id']==sid and r['period']=='0')],
+                'undeclared_event':[dict(r,event='99') if r is source[0] else r for r in source],
+                'simultaneous':[dict(r,event='1',censored='1') if r is source[0] else r for r in source],
+                'post_terminal':[dict(r,event='1') if r is source[0] else r for r in source],
+            }
+            for label,records in cases.items():
+                with self.subTest(label=label):
+                    with cohort.open('w',newline='') as f:
+                        writer=csv.DictWriter(f,fieldnames=headers);writer.writeheader();writer.writerows(records)
+                    with self.assertRaises(ContractError) as cm: read_person_period(cohort,BASE)
+                    self.assertEqual(cm.exception.code,'INVALID_SEQUENTIAL_COHORT')
+            bad=json.loads(json.dumps(BASE));bad['title']='SYN-_ABC';protocol.write_text(json.dumps(bad))
+            with self.assertRaises(ContractError):run_sequential(protocol,cohort,root/'out')
+            self.assertFalse((root/'out').exists())
+
+    def test_raw_ipcw_positivity_and_soft_tail_gate(self):
+        rng=np.random.default_rng(21)
+        heavy=np.concatenate((rng.uniform(.8,1.2,850),rng.uniform(40,49.9,150)))
+        p={**BASE,'max_pre_truncation_stabilized_weight':50.,'weight_truncation_cap':10.,'max_clipped_fraction':.02}
+        with self.assertRaises(GateBlockedError) as cm: _check_pre_truncation_weights(heavy,p)
+        self.assertEqual(cm.exception.code,'WEIGHT_EXPLOSION_BLOCKED')
+        with self.assertRaises(GateBlockedError) as cm: _check_ipcw_probability(np.array([1e-6]),1e-4)
+        self.assertEqual(cm.exception.code,'SEQUENTIAL_POSITIVITY_VIOLATION')
+        with self.assertRaises(GateBlockedError) as cm: _check_pre_truncation_weights(np.array([500.]),BASE)
+        self.assertEqual(cm.exception.code,'WEIGHT_EXPLOSION_BLOCKED')
+        tiny={**BASE,'enrollment_periods':2}
+        cells,total=_period_diagnostics([],np.array([0,1]),np.array([0,0]),np.array([1.,1.]),tiny)
+        self.assertEqual(total,'<10')
+        self.assertTrue(all(c['ess'] is None for c in cells))
+        visit_protocol={**BASE,'trial_followup_periods':2}
+        visit_rows=[{'visit':1},{'visit':1},{'visit':1},{'visit':0}]
+        visit_diag,overall=_visit_diagnostics(visit_rows,np.array([0,1,0,1]),np.array([0,1]),np.array([0,0,1,1]),np.ones(4),visit_protocol)
+        self.assertEqual(overall,2.)
+        self.assertEqual(visit_diag['zero_or_missing_visit_periods'],[1])
+        self.assertFalse(visit_diag['overall_unidentifiable'])
+
+    def test_time_varying_strict_null_per_protocol_and_bootstrap(self):
+        from scipy.special import expit
+        p={**BASE,'enrollment_periods':4,'trial_followup_periods':4,'estimand':'per_protocol',
+           'covariates':{'tv_severity':{'assessed_period_offset':0}},'positivity_epsilon':1e-5,
+           'max_pre_truncation_stabilized_weight':50.,'weight_truncation_cap':50.}
+        rng=np.random.default_rng(211);rows=[]
+        for i in range(1500):
+            previous=0.;treated=0
+            for t in range(7):
+                # Bounded innovations preserve overlap for the prespecified positivity gate.
+                severity=.3*previous+1.8*rng.uniform(-.5,.5);previous=severity
+                if not treated: treated=int(rng.random()<(.5 if t==0 else expit(-.3+2.2*severity)))
+                event=int(rng.random()<expit(-2.6+1.5*severity))
+                censored=int(event==0 and rng.random()<expit(-3+.7*severity))
+                rows.append({'subject_id':f'SYN-{i:06d}','period':t,'treatment':treated,'event':event,
+                             'censored':censored,'visit_observed':1,'tv_severity':severity})
+                if event or censored:break
+        result=_estimate(rows,p,tiers=False)
+        self.assertLess(abs(result['risk_difference']),.05)
+        self.assertLessEqual(result['risk_difference_ci95'][0],0.)
+        self.assertGreaterEqual(result['risk_difference_ci95'][1],0.)
+        boot=subject_block_bootstrap(rows,p,replications=30,seed=11)
+        self.assertLess(abs(boot['bootstrap_se_rd']/result['clustered_sandwich_se_rd']-1),.25)
 
     def test_future_sidecars_and_all_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,9 +215,23 @@ class SequentialTrialsTest(unittest.TestCase):
                     self.assertIn('SEQUENTIAL_TRIALS_SYNTHETIC_ONLY',mcp_response.text)
                     invalid=json.loads(json.dumps(BASE));invalid['outcome']['surveillance_dependency']='visit_detected_asymptomatic'
                     self.assertEqual(client.post(endpoint,headers=auth,json={'protocol':invalid}).status_code,422)
+                    for poisoned in ({**BASE,'title':'SYN-_ABC'},{**BASE,'raw_records':[]}):
+                        leak=client.post(endpoint,headers=auth,json={'protocol':poisoned})
+                        self.assertEqual(leak.status_code,422,leak.text)
+                        self.assertIn('ROW_LEVEL_DATA_PROHIBITED',leak.text)
                     response=client.post(endpoint,headers=auth,json={'protocol':BASE,'cases':400})
                     self.assertEqual(response.status_code,200,response.text)
                     rid=response.json()['run_id']
+                    for route in (f'/runs/{rid}',f'/runs/{rid}/report'):
+                        report=client.get(route,headers=auth)
+                        self.assertEqual(report.status_code,200,report.text)
+                        self.assertIn('Sequential target trials',report.text)
+                    mcp_summary=client.post('/mcp',headers=mcp_auth,json={'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_tte_result_summary','arguments':{'run_id':rid}}})
+                    self.assertEqual(mcp_summary.status_code,200,mcp_summary.text)
+                    self.assertIn('sequential_trials',mcp_summary.text)
+                    self.assertIn('comparison_tiers',mcp_summary.text)
+                    resources=client.post('/mcp',headers=mcp_auth,json={'jsonrpc':'2.0','id':3,'method':'resources/list','params':{}})
+                    self.assertIn('emulatrx://schemas/tte-sequential-v1',resources.text)
                     summary=client.get(f'/runs/{rid}/executive-dossier',headers=auth)
                     self.assertEqual(summary.status_code,200,summary.text)
                     self.assertIn('Three-tier comparison',summary.text)
@@ -141,9 +239,24 @@ class SequentialTrialsTest(unittest.TestCase):
                     verify_synthetic_run_dir(service.runner._path(rid))
                     manifest=service.runner.artifact_manifest(rid)
                     self.assertTrue(all(len(item['sha256'])==64 for item in manifest['artifacts']))
+                    blocked_protocol={**BASE,'min_cluster_ess_per_arm':500.}
+                    blocked_response=client.post(endpoint,headers=auth,json={'protocol':blocked_protocol,'cases':400})
+                    self.assertEqual(blocked_response.status_code,200,blocked_response.text)
+                    blocked_id=blocked_response.json()['run_id']
+                    blocked_summary=client.post('/mcp',headers=mcp_auth,json={'jsonrpc':'2.0','id':31,'method':'tools/call','params':{'name':'get_tte_result_summary','arguments':{'run_id':blocked_id}}})
+                    self.assertIn('sequential_diagnostics',str(service.runner.artifacts(blocked_id)))
+                    blocked_payload=json.loads(blocked_summary.json()['result']['content'][0]['text'])
+                    self.assertIsNone(blocked_payload['estimates'])
+                    self.assertIn('period_diagnostics',blocked_payload['diagnostics'])
                     with patch.dict(os.environ,{'EMULATRX_ENABLE_SEQUENTIAL_TRIALS':'0'}):
                         self.assertEqual(client.post(endpoint,headers=auth,json={'protocol':BASE}).status_code,503)
                         self.assertEqual(client.get(f'/runs/{rid}/artifacts/sequential_estimates.json',headers=auth).status_code,503)
+                        self.assertEqual(client.get(f'/runs/{rid}',headers=auth).status_code,503)
+                        self.assertEqual(client.get(f'/runs/{rid}/report',headers=auth).status_code,503)
+                        disabled_summary=client.post('/mcp',headers=mcp_auth,json={'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'get_tte_result_summary','arguments':{'run_id':rid}}})
+                        self.assertIn('SEQUENTIAL_TRIALS_DISABLED',disabled_summary.text)
+                        disabled_manifest=client.post('/mcp',headers=mcp_auth,json={'jsonrpc':'2.0','id':5,'method':'tools/call','params':{'name':'get_tte_artifact_manifest','arguments':{'run_id':rid}}})
+                        self.assertIn('SEQUENTIAL_TRIALS_DISABLED',disabled_manifest.text)
 
     def test_gate_blocks_effect_files_and_hard_event_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +282,9 @@ class SequentialTrialsTest(unittest.TestCase):
             with self.assertRaises(GateBlockedError) as cm: run_sequential(proto,cohort,p/'blocked')
             self.assertEqual(cm.exception.code,'SURVEILLANCE_BIAS_UNIDENTIFIABLE_OR_EXCEEDED')
             self.assertEqual(sorted(x.name for x in (p/'blocked').iterdir()),['sequential_diagnostics.json','sequential_report.html'])
+            blocked_diag=json.loads((p/'blocked'/'sequential_diagnostics.json').read_text())
+            for key in ('ess_by_arm','weighted_smd','max_pre_truncation_weight','surveillance_diagnostics','period_diagnostics'):
+                self.assertIn(key,blocked_diag)
             self.assertIn('Analysis blocked',(p/'blocked'/'sequential_report.html').read_text())
             proto.write_text(json.dumps(BASE))
             for row in rows:

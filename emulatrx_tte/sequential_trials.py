@@ -30,7 +30,10 @@ def enabled():
 
 def validate_sequential_protocol(protocol: dict) -> dict:
     enabled()
-    if not isinstance(protocol, dict) or protocol.get('data_mode') != 'synthetic_only':
+    if not isinstance(protocol, dict):
+        raise ContractError('SEQUENTIAL_TRIALS_SYNTHETIC_ONLY','data_mode must be synthetic_only')
+    _safe_public(protocol)
+    if protocol.get('data_mode') != 'synthetic_only':
         raise ContractError('SEQUENTIAL_TRIALS_SYNTHETIC_ONLY','data_mode must be synthetic_only')
     outcome = protocol.get('outcome')
     dep = outcome.get('surveillance_dependency') if isinstance(outcome,dict) else None
@@ -63,6 +66,10 @@ def validate_sequential_protocol(protocol: dict) -> dict:
         val=protocol.get(key,DEFAULTS[key])
         if not is_strict_number(val) or (key=='min_total_primary_events' and type(val) is not int) or not lo <= float(val) <= hi or (key=='max_abs_smd' and val==0):
             raise ContractError('INVALID_SEQUENTIAL_PROTOCOL',f'{key} outside ({lo},{hi}]')
+    if 'weight_truncation_cap' in protocol:
+        cap=protocol['weight_truncation_cap']
+        if not is_strict_number(cap) or not 2 <= cap <= 50 or cap>protocol.get('max_pre_truncation_stabilized_weight',20.):
+            raise ContractError('INVALID_SEQUENTIAL_PROTOCOL','weight_truncation_cap must be in [2,50] and no greater than the maximum weight')
     if protocol.get('weighting','overlap') not in ('overlap','siptw') or protocol.get('estimand','itt').lower() not in ('itt','per_protocol'):
         raise ContractError('INVALID_SEQUENTIAL_PROTOCOL','weighting must be overlap or siptw; estimand must be itt or per_protocol')
     for c in outcome.get('competing_event_codes',[]):
@@ -123,10 +130,15 @@ def read_person_period(path: Path, protocol: dict) -> list[dict]:
         raise ContractError('INVALID_SEQUENTIAL_COHORT',str(exc)) from exc
     data.sort(key=lambda r:(r['subject_id'],r['period']))
     if not data: raise ContractError('INVALID_SEQUENTIAL_COHORT','empty cohort')
-    last={}
+    last={};terminal=set(); declared={0,1,*protocol['outcome'].get('competing_event_codes',[])}
     for rec in data:
         sid=rec['subject_id']; p=rec['period']
+        if sid not in last and p!=0: raise ContractError('INVALID_SEQUENTIAL_COHORT','each subject history must start at period 0')
         if sid in last and p!=last[sid]+1: raise ContractError('INVALID_SEQUENTIAL_COHORT','periods must be unique and contiguous')
+        if sid in terminal: raise ContractError('INVALID_SEQUENTIAL_COHORT','row follows a terminal event or censoring')
+        if rec['event'] not in declared: raise ContractError('INVALID_SEQUENTIAL_COHORT','undeclared event code')
+        if rec['event'] and rec['censored']: raise ContractError('INVALID_SEQUENTIAL_COHORT','event and censoring cannot coincide')
+        if rec['event'] or rec['censored']: terminal.add(sid)
         last[sid]=p
     return data
 
@@ -174,9 +186,76 @@ def _logistic_fit(X,y,w=None):
     return fit.x
 
 
+def _period_diagnostics(starts, A, M, w, protocol):
+    cells=[]
+    for m in range(protocol['enrollment_periods']):
+        for a in (0,1):
+            select=(M==m)&(A==a);count=int(np.sum(select));weights=w[select]
+            cells.append({'period':m,'arm':a,'count':count,'ess':float(sum(weights)**2/sum(weights*weights)) if count else None})
+    hidden={j for j,c in enumerate(cells) if c['count']<5}
+    if hidden and (len(hidden)<2 or sum(cells[j]['count'] for j in hidden)<5):
+        for j in sorted((j for j in range(len(cells)) if j not in hidden),key=lambda j:(cells[j]['count'],cells[j]['period'],cells[j]['arm'])):
+            hidden.add(j)
+            if len(hidden)>=2 and sum(cells[k]['count'] for k in hidden)>=5: break
+    total=sum(c['count'] for c in cells)
+    public_total=total if not hidden or (len(hidden)>=2 and sum(cells[j]['count'] for j in hidden)>=5) else '<10'
+    for j in hidden:
+        cells[j]['count']='<5' if cells[j]['count']<5 else 'suppressed_complementary'
+        cells[j]['ess']=None
+    return cells,public_total
+
+
+def _check_ipcw_probability(probability, epsilon):
+    if np.any(~np.isfinite(probability)) or np.any(np.asarray(probability)<=epsilon):
+        raise GateBlockedError('SEQUENTIAL_POSITIVITY_VIOLATION','raw longitudinal IPCW probability below positivity threshold')
+
+
+def _drop_zero_change_columns(full, baseline_width):
+    keep=list(range(baseline_width))
+    keep.extend(j for j in range(baseline_width,full.shape[1]) if np.any(np.abs(full[:,j])>1e-12))
+    return full[:,keep]
+
+
+def _check_pre_truncation_weights(raw_weights, protocol):
+    maximum=float(np.max(raw_weights))
+    max_w=protocol.get('max_pre_truncation_stabilized_weight',20.)
+    if not math.isfinite(maximum) or maximum>max_w:
+        raise GateBlockedError('WEIGHT_EXPLOSION_BLOCKED',f'pre-truncation maximum weight {maximum:.6g} exceeds {max_w:.6g}')
+    soft_cap=protocol.get('weight_truncation_cap',min(10.,max_w*.5))
+    fraction=float(np.mean(np.asarray(raw_weights)>soft_cap))
+    if fraction>protocol.get('max_clipped_fraction',.02):
+        raise GateBlockedError('WEIGHT_EXPLOSION_BLOCKED',f'candidate clipped fraction {fraction:.6g} exceeds {protocol.get("max_clipped_fraction",.02):.6g}')
+    return maximum,fraction
+
+
+def _visit_diagnostics(follow, fidx, A, u, W, protocol):
+    visits=np.array([r['visit'] if r['visit'] is not None else np.nan for r in follow],float)
+    rates={}
+    for a in (0,1):
+        mask=A[fidx]==a
+        rates[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.any(mask) and np.all(np.isfinite(visits[mask])) else None
+    overall_vrr=math.inf if None in rates.values() or min(rates.values())<=0 else max(rates['1']/rates['0'],rates['0']/rates['1'])
+    period_rates=[];finite=[]
+    for t in range(protocol['trial_followup_periods']):
+        cell={}
+        for a in (0,1):
+            mask=(A[fidx]==a)&(u==t)
+            cell[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.any(mask) and np.all(np.isfinite(visits[mask])) else None
+        ratio=math.inf if None in cell.values() or min(cell.values())<=0 else max(cell['1']/cell['0'],cell['0']/cell['1'])
+        period_rates.append({'followup_period':t,'rates':cell,'visit_rate_ratio':ratio if math.isfinite(ratio) else None})
+        if math.isfinite(ratio): finite.append(ratio)
+    dep=protocol['outcome']['surveillance_dependency']
+    return {'rates':rates,'visit_rate_ratio':overall_vrr if math.isfinite(overall_vrr) else None,'overall_visit_rate_ratio':overall_vrr if math.isfinite(overall_vrr) else None,'overall_unidentifiable':not math.isfinite(overall_vrr),'max_period_visit_rate_ratio':max(finite) if finite else None,'zero_or_missing_visit_periods':[x['followup_period'] for x in period_rates if x['visit_rate_ratio'] is None],'by_followup_period':period_rates,'warning':bool(dep=='hard_clinical_event' and None not in rates.values() and overall_vrr>1.25)},overall_vrr
+
+
 def _estimate(data, protocol, *, inference=True, tiers=True):
     starts,follow=stack_trials(data,protocol)
     cov=sorted(protocol.get('covariates',{})); n=len(starts); N=len({s['subject_id'] for s in starts})
+    partial={'n_unique_subjects':N,'n_person_trial_periods':len(follow),'gate_status':'blocked'}
+    def block(code,detail):
+        exc=GateBlockedError(code,detail)
+        exc.diagnostics=_safe_public(partial.copy())
+        raise exc
     A=np.array([s['a'] for s in starts]); M=np.array([s['m'] for s in starts]); X0=np.array([[1.,s['m']/max(1,protocol['enrollment_periods']-1)]+[s['x'][c] for c in cov] for s in starts]); alpha=_logistic_fit(X0,A)
     e=expit(X0@alpha); eps=protocol.get('positivity_epsilon',1e-4)
     if np.any((e<=eps)|(e>=1-eps)) or any(len(set(A[M==m]))<2 for m in set(M)):
@@ -185,9 +264,13 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
     else:
         nums={m:float(np.mean(A[M==m])) for m in set(M)}
         w=np.array([(nums[m] if a else 1-nums[m])/(p if a else 1-p) for m,a,p in zip(M,A,e)])
+    partial['period_diagnostics'],partial['n_person_trials']=_period_diagnostics(starts,A,M,w,protocol)
+    if any(c['period']==0 and c['count']=='<5' for c in partial['period_diagnostics']):
+        partial['n_unique_subjects']='suppressed_complementary'
     ess={}; ids=np.array([s['subject_id'] for s in starts])
     events=len({starts[r['start']]['subject_id'] for r in follow if r['event']==1})
-    if events<protocol.get('min_total_primary_events',10): raise GateBlockedError('SEQUENTIAL_INSUFFICIENT_EVENTS','primary events below threshold')
+    partial['total_primary_events']=events
+    if events<protocol.get('min_total_primary_events',10): block('SEQUENTIAL_INSUFFICIENT_EVENTS','primary events below threshold')
     smd={}
     for c in cov:
         v=np.array([s['x'][c] for s in starts]); mu=[]; var=[]
@@ -195,20 +278,23 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
             z=v[A==a]; ww=w[A==a]; avg=np.average(z,weights=ww);mu.append(avg);var.append(np.average((z-avg)**2,weights=ww))
         smd[c]=float(abs(mu[1]-mu[0])/max(1e-12,math.sqrt((var[0]+var[1])/2)))
     smd_blocked=bool(smd and max(smd.values())>protocol.get('max_abs_smd',.10))
+    partial['weighted_smd']=smd
     fidx=np.array([r['start'] for r in follow]); u=np.array([r['u'] for r in follow]); event=np.array([r['event'] for r in follow]); W=w[fidx].copy()
     retained=np.array([1-r['censored'] for r in follow])
-    CT=None;delta=None;cp=None;AD=None;AY=None;gamma=None;den=None;adherence_keys=[]
+    CT=None;CNum=None;eta=None;delta=None;cp=None;cn=None;AD=None;ANum=None;zeta=None;AY=None;gamma=None;den=None;numerator=None;adherence_keys=[]
     if len(set(retained))>1:
-        CT=np.array([[1.,float(A[j]),float(t)/max(1,protocol['trial_followup_periods']-1),float(M[j])/max(1,protocol['enrollment_periods']-1)]+[starts[j]['x'][c] for c in cov] for j,t in zip(fidx,u)])
+        CNum=np.array([[1.,float(A[j]),float(t)/max(1,protocol['trial_followup_periods']-1),float(M[j])/max(1,protocol['enrollment_periods']-1)]+[starts[j]['x'][c] for c in cov] for j,t in zip(fidx,u)])
+        CT=np.array([list(base)+[(starts[j]['trajectory'][M[j]+t+int(protocol['covariates'][c]['assessed_period_offset'])][c]-starts[j]['x'][c]) if t>=1 and M[j]+t+int(protocol['covariates'][c]['assessed_period_offset'])>=0 and M[j]+t+int(protocol['covariates'][c]['assessed_period_offset']) in starts[j]['trajectory'] else 0. for c in cov] for base,j,t in zip(CNum,fidx,u)])
+        CT=_drop_zero_change_columns(CT,CNum.shape[1])
         delta=_logistic_fit(CT,retained)
-        cp=np.clip(expit(CT@delta),1e-4,1.)
-        cn={(a,t):float(np.mean(retained[(A[fidx]==a)&(u==t)])) for a in (0,1) for t in set(u) if np.any((A[fidx]==a)&(u==t))}
-        if any(value<=eps for value in cn.values()):
-            raise GateBlockedError('SEQUENTIAL_POSITIVITY_VIOLATION','zero follow-up retention support in an arm-period')
+        eta=_logistic_fit(CNum,retained)
+        cp=expit(CT@delta);cn=expit(CNum@eta)
+        try: _check_ipcw_probability(cp,eps);_check_ipcw_probability(cn,eps)
+        except GateBlockedError as exc: block(exc.code,str(exc).split(': ',1)[-1])
         running=np.ones(n)
         for h,(j,t) in enumerate(zip(fidx,u)):
             W[h]*=running[j]
-            if retained[h]: running[j]*=cn[(int(A[j]),t)]/cp[h]
+            if retained[h]: running[j]*=cn[h]/cp[h]
     if protocol.get('estimand','itt').lower()=='per_protocol':
         adherence_features=[]; adherence_y=[]
         observed_keys={(r['start'],r['u']):j for j,r in enumerate(follow)}
@@ -217,63 +303,47 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
                 prior=s['trajectory'].get(s['m']+t-1); current=s['trajectory'].get(s['m']+t)
                 if prior is None or current is None or prior['event'] or prior['censored']: break
                 feature=[1.,float(s['a']),t/max(1,protocol['trial_followup_periods']-1),s['m']/max(1,protocol['enrollment_periods']-1)]+[s['x'][c] for c in cov]
-                adherence_features.append(feature);adherence_y.append(int(current['treatment']==s['a']));adherence_keys.append((j,t))
+                changing=[current[c]-s['x'][c] if int(protocol['covariates'][c]['assessed_period_offset'])==0 else (s['trajectory'].get(s['m']+t+int(protocol['covariates'][c]['assessed_period_offset'])) or current)[c]-s['x'][c] for c in cov]
+                adherence_features.append((feature,feature+changing));adherence_y.append(int(current['treatment']==s['a']));adherence_keys.append((j,t))
                 if current['treatment']!=s['a']: break
         if adherence_y:
-            AD=np.asarray(adherence_features); AY=np.asarray(adherence_y)
+            ANum=np.asarray([x[0] for x in adherence_features]);AD=_drop_zero_change_columns(np.asarray([x[1] for x in adherence_features]),ANum.shape[1]); AY=np.asarray(adherence_y)
             if len(set(AY))>1:
-                gamma=_logistic_fit(AD,AY);den=np.clip(expit(AD@gamma),1e-4,1.)
+                gamma=_logistic_fit(AD,AY);den=expit(AD@gamma)
+                zeta=_logistic_fit(ANum,AY);numerator=expit(ANum@zeta)
             else: den=np.ones(len(AY))
-            adherence_counts={}
-            for (j,t),value in zip(adherence_keys,AY):
-                key=(int(A[j]),t);accepted,total=adherence_counts.get(key,(0,0))
-                adherence_counts[key]=(accepted+int(value),total+1)
-            numerator={key:accepted/total for key,(accepted,total) in adherence_counts.items()}
-            if any(value<=eps for value in numerator.values()):
-                raise GateBlockedError('SEQUENTIAL_POSITIVITY_VIOLATION','zero adherence support in an arm-period')
+            if numerator is None: numerator=np.ones(len(AY))
+            try: _check_ipcw_probability(den,eps);_check_ipcw_probability(numerator,eps)
+            except GateBlockedError as exc: block(exc.code,str(exc).split(': ',1)[-1])
             cumulative=np.ones(n)
             for h,(j,t) in enumerate(adherence_keys):
                 if AY[h]:
-                    cumulative[j]*=numerator[(int(A[j]),t)]/den[h]
+                    cumulative[j]*=numerator[h]/den[h]
                     pos=observed_keys.get((j,t))
                     if pos is not None: W[pos]*=cumulative[j]
-    max_w=protocol.get('max_pre_truncation_stabilized_weight',20.)
-    if np.max(W)>max_w: raise GateBlockedError('WEIGHT_EXPLOSION_BLOCKED',f'pre-truncation maximum weight {float(np.max(W)):.6g} exceeds {max_w:.6g}')
-    clipped=float(np.mean(W>np.quantile(W,.99)))
-    if clipped>protocol.get('max_clipped_fraction',.02): raise GateBlockedError('WEIGHT_EXPLOSION_BLOCKED',f'candidate clipped fraction {clipped:.6g} exceeds {protocol.get("max_clipped_fraction",.02):.6g}')
     follow_ids=ids[fidx];follow_arm=A[fidx]
     cluster_index={sid:k for k,sid in enumerate(sorted(set(ids)))}
     follow_cluster=np.fromiter((cluster_index[sid] for sid in follow_ids),dtype=int,count=len(follow_ids))
     for a in (0,1):
         mask=follow_arm==a;sums=np.bincount(follow_cluster[mask],weights=W[mask],minlength=N);ess[str(a)]=float(sum(sums)**2/sum(sums*sums))
-        if ess[str(a)]<protocol.get('min_cluster_ess_per_arm',30.): raise GateBlockedError('SEQUENTIAL_SPARSE_EFFECTIVE_SAMPLE','subject-level arm ESS below threshold')
-    if smd_blocked: raise GateBlockedError('COVARIATE_IMBALANCE_BLOCKED','weighted covariate SMD exceeds threshold')
+    partial['ess_by_arm']=ess
+    surveillance,overall_vrr=_visit_diagnostics(follow,fidx,A,u,W,protocol)
+    partial['surveillance_diagnostics']=surveillance
+    partial['max_pre_truncation_weight']=float(np.max(W))
+    partial['clipped_fraction']=float(np.mean(W>protocol.get('weight_truncation_cap',min(10.,protocol.get('max_pre_truncation_stabilized_weight',20.)*.5))))
+    try: _,clipped=_check_pre_truncation_weights(W,protocol)
+    except GateBlockedError as exc: block(exc.code,str(exc).split(': ',1)[-1])
+    if any(v<protocol.get('min_cluster_ess_per_arm',30.) for v in ess.values()): block('SEQUENTIAL_SPARSE_EFFECTIVE_SAMPLE','subject-level arm ESS below threshold')
+    if smd_blocked: block('COVARIATE_IMBALANCE_BLOCKED','weighted covariate SMD exceeds threshold')
     ipcw_factors=W/w[fidx]
-    visits=np.array([r['visit'] if r['visit'] is not None else np.nan for r in follow],float)
-    rates={}
-    for a in (0,1):
-        mask=A[fidx]==a
-        rates[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.all(np.isfinite(visits[mask])) else None
-    if None in rates.values() or min(rates.values())<=0: vrr=math.inf
-    else: vrr=max(rates['1']/rates['0'],rates['0']/rates['1'])
-    period_visit_rates=[]
-    for t in range(protocol['trial_followup_periods']):
-        cell={}
-        for a in (0,1):
-            mask=(A[fidx]==a)&(u==t)
-            cell[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.any(mask) and np.all(np.isfinite(visits[mask])) else None
-        if None in cell.values() or min(cell.values())<=0: ratio=math.inf
-        else: ratio=max(cell['1']/cell['0'],cell['0']/cell['1'])
-        period_visit_rates.append({'followup_period':t,'rates':cell,'visit_rate_ratio':ratio if math.isfinite(ratio) else None})
-        vrr=max(vrr,ratio)
     dep=protocol['outcome']['surveillance_dependency']
-    if dep=='visit_detected_asymptomatic' and (not math.isfinite(vrr) or vrr>protocol['outcome']['max_visit_rate_ratio']):
-        raise GateBlockedError('SURVEILLANCE_BIAS_UNIDENTIFIABLE_OR_EXCEEDED','visit rate ratio unavailable or exceeds prespecified limit')
+    if dep=='visit_detected_asymptomatic' and (not math.isfinite(overall_vrr) or overall_vrr>protocol['outcome']['max_visit_rate_ratio']):
+        block('SURVEILLANCE_BIAS_UNIDENTIFIABLE_OR_EXCEEDED','pooled visit rate ratio unavailable or exceeds prespecified limit')
     def outcome_row(a,t,s):
         tt=t/max(1,protocol['trial_followup_periods']-1);mm=s['m']/max(1,protocol['enrollment_periods']-1)
         return [1.,float(a),tt,*([tt*tt] if protocol['trial_followup_periods']>=3 else []),float(a)*tt,mm,*([mm*mm] if protocol['enrollment_periods']>=3 else [])]+[s['x'][c] for c in cov]
     Z=np.array([outcome_row(A[j],uu,starts[j]) for j,uu in zip(fidx,u)])
-    codes=[1]+sorted(set(event)-{0,1}); betas=[_logistic_fit(Z,(event==code).astype(float),W) for code in codes]
+    codes=[1]+sorted(set(protocol['outcome'].get('competing_event_codes',[])) & set(event)); betas=[_logistic_fit(Z,(event==code).astype(float),W) for code in codes]
     def curves(beta_list):
         out=[]
         for a in (1,0):
@@ -284,12 +354,7 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
             out.append(history)
         return out
     curve=curves(betas); mu=np.array([curve[0][-1],curve[1][-1]]); rd=float(mu[0]-mu[1]); rr=float(mu[0]/mu[1]) if mu[1]>0 else None
-    period_diagnostics=[]
-    for m in range(protocol['enrollment_periods']):
-        for a in (0,1):
-            select=(M==m)&(A==a);count=int(np.sum(select)); weights=w[select]
-            period_diagnostics.append({'period':m,'arm':a,'count':count if count>=5 else '<5','ess':float(sum(weights)**2/sum(weights*weights)) if count>=5 else None})
-    result={'n_unique_subjects':N,'n_person_trials':n,'n_person_trial_periods':len(follow),'total_primary_events':events,'ess_by_arm':ess,'period_diagnostics':period_diagnostics,'max_pre_truncation_weight':float(np.max(W)),'clipped_fraction':clipped,'weighted_smd':smd,'surveillance_diagnostics':{'rates':rates,'visit_rate_ratio':vrr if math.isfinite(vrr) else None,'by_followup_period':period_visit_rates,'warning':bool(dep=='hard_clinical_event' and None not in rates.values() and vrr>1.25)},'cif_by_arm':{'1':curve[0],'0':curve[1]},'risk_difference':rd,'risk_ratio':rr}
+    result={**partial,'n_person_trials':partial['n_person_trials'],'surveillance_diagnostics':surveillance,'cif_by_arm':{'1':curve[0],'0':curve[1]},'risk_difference':rd,'risk_ratio':rr,'gate_status':'passed'}
     if inference:
         # Joint estimating equations: propensity, each cause-specific outcome, and two marginal CIFs.
         p=X0.shape[1]; q=Z.shape[1]; ids_unique=sorted(set(ids)); loc={sid:j for j,sid in enumerate(ids_unique)}; theta=np.concatenate([alpha]+betas+[mu]); L=len(theta)
@@ -332,14 +397,12 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
                 sensitivity[h]=running.get(j,np.zeros(dim))
                 if retained[h]: running[j]=sensitivity[h]-(1-cp[h])*CT[h]
             nuisance.append((nc,tc,-CT.T@((cp*(1-cp))[:,None]*CT),sensitivity,None))
-            groups=sorted(cn);dim=len(groups);index={key:k for k,key in enumerate(groups)}
-            score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens=np.zeros((len(follow),dim));running={};hess=np.zeros((dim,dim))
-            for h,(j,t) in enumerate(zip(fidx,u)):
-                key=(int(A[j]),int(t));k=index[key];hess[k,k]-=1
-                contribution=retained[h]-cn[key];score[loc[starts[j]['subject_id']],k]+=contribution;trial_score[j,k]+=contribution
+            dim=CNum.shape[1];score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens=np.zeros((len(follow),dim));running={}
+            for h,j in enumerate(fidx):
+                contribution=CNum[h]*(retained[h]-cn[h]);score[loc[starts[j]['subject_id']]]+=contribution;trial_score[j]+=contribution
                 sens[h]=running.get(j,np.zeros(dim))
-                if retained[h]:
-                    nxt=sens[h].copy();nxt[k]+=1/cn[key];running[j]=nxt
+                if retained[h]: running[j]=sens[h]+(1-cn[h])*CNum[h]
+            hess=-CNum.T@((cn*(1-cn))[:,None]*CNum)
             nuisance.append((score,trial_score,hess,sens,None))
         if gamma is not None:
             dim=AD.shape[1];na=np.zeros((N,dim));ta=np.zeros((n,dim));sensitivity=np.zeros((len(follow),dim));step_map={}
@@ -349,15 +412,14 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
             for h,(j,t) in enumerate(zip(fidx,u)):
                 sensitivity[h]=sum((v for tt,v in step_map.get(j,[]) if tt<=t),np.zeros(dim))
             nuisance.append((na,ta,-AD.T@((den*(1-den))[:,None]*AD),sensitivity,None))
-            groups=sorted(numerator);dim=len(groups);index={key:k for k,key in enumerate(groups)}
-            score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens=np.zeros((len(follow),dim));hess=np.zeros((dim,dim));contrib={}
+            dim=ANum.shape[1];score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens=np.zeros((len(follow),dim));contrib={}
             for h,(j,t) in enumerate(adherence_keys):
-                key=(int(A[j]),int(t));k=index[key];hess[k,k]-=1
-                contribution=AY[h]-numerator[key];score[loc[starts[j]['subject_id']],k]+=contribution;trial_score[j,k]+=contribution
-                if AY[h]: contrib.setdefault(j,[]).append((t,k,1/numerator[key]))
+                contribution=ANum[h]*(AY[h]-numerator[h]);score[loc[starts[j]['subject_id']]]+=contribution;trial_score[j]+=contribution
+                if AY[h]: contrib.setdefault(j,[]).append((t,(1-numerator[h])*ANum[h]))
             for h,(j,t) in enumerate(zip(fidx,u)):
-                for tt,k,v in contrib.get(j,[]):
-                    if tt<=t: sens[h,k]+=v
+                for tt,v in contrib.get(j,[]):
+                    if tt<=t: sens[h]+=v
+            hess=-ANum.T@((numerator*(1-numerator))[:,None]*ANum)
             nuisance.append((score,trial_score,hess,sens,None))
         if protocol.get('weighting','overlap')=='siptw':
             periods=sorted(set(M));dim=len(periods);score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens_start=np.zeros((n,dim));hess=np.zeros((dim,dim))
@@ -380,10 +442,10 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
                 cross[p+h*q:p+(h+1)*q,:]=Z.T@((W*residual)[:,None]*sensitivity)
             if mu_cross is not None: cross[-2:,:]=mu_cross
             try:
-                nuisance_if=-(np.linalg.pinv(nuisance_jac,rcond=1e-10)@nuisance_score.T).T if protocol['enrollment_periods']==1 else -np.linalg.solve(nuisance_jac,nuisance_score.T).T
+                nuisance_if=-(np.linalg.pinv(nuisance_jac,rcond=1e-10)@nuisance_score.T).T
                 influence-=solve_joint(cross@nuisance_if.T).T
                 if independent is not None:
-                    nuisance_if_trial=-(np.linalg.pinv(nuisance_jac,rcond=1e-10)@nuisance_trial.T).T if protocol['enrollment_periods']==1 else -np.linalg.solve(nuisance_jac,nuisance_trial.T).T
+                    nuisance_if_trial=-(np.linalg.pinv(nuisance_jac,rcond=1e-10)@nuisance_trial.T).T
                     independent-=solve_joint(cross@nuisance_if_trial.T).T
             except np.linalg.LinAlgError as exc:
                 raise GateBlockedError('SEQUENTIAL_INFERENCE_UNSTABLE','longitudinal IPCW score Jacobian is singular') from exc
@@ -438,7 +500,7 @@ def run_sequential(protocol_path:Path, cohort_path:Path, out:Path):
     data=read_person_period(cohort_path,protocol)
     try: result=_estimate(data,protocol)
     except GateBlockedError as exc:
-        payload=_safe_public({'status':'blocked','error_code':exc.code,'detail':str(exc)})
+        payload=_safe_public({'status':'blocked','error_code':exc.code,'detail':str(exc),**getattr(exc,'diagnostics',{})})
         out=Path(out);out.mkdir(parents=False,exist_ok=False);(out/'sequential_diagnostics.json').write_bytes(json_bytes(payload))
         banner=f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Sequential trial gate blocked</title><main><strong style="background:#B00020;color:#FFFFFF">Analysis blocked: {exc.code}</strong><p>No effect estimate or counterfactual curve was released.</p></main></html>\n'
         _safe_public(banner)
