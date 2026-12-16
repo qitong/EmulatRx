@@ -192,13 +192,21 @@ def _period_diagnostics(starts, A, M, w, protocol):
         for a in (0,1):
             select=(M==m)&(A==a);count=int(np.sum(select));weights=w[select]
             cells.append({'period':m,'arm':a,'count':count,'ess':float(sum(weights)**2/sum(weights*weights)) if count else None})
-    hidden={j for j,c in enumerate(cells) if c['count']<5}
-    if hidden and (len(hidden)<2 or sum(cells[j]['count'] for j in hidden)<5):
-        for j in sorted((j for j in range(len(cells)) if j not in hidden),key=lambda j:(cells[j]['count'],cells[j]['period'],cells[j]['arm'])):
-            hidden.add(j)
-            if len(hidden)>=2 and sum(cells[k]['count'] for k in hidden)>=5: break
+    primary_hidden={j for j,c in enumerate(cells) if c['count']<5}
+    companion_hidden=set()
+    hidden_sum=sum(cells[j]['count'] for j in primary_hidden)
+    if primary_hidden:
+        candidates=sorted((j for j,c in enumerate(cells) if c['count']>=5),
+                          key=lambda j:(0 if cells[j]['count']>=6 else 1,cells[j]['count'],cells[j]['period'],cells[j]['arm']))
+        for j in candidates:
+            if companion_hidden and hidden_sum>=len(primary_hidden)+5*len(companion_hidden)+1:
+                break
+            companion_hidden.add(j)
+            hidden_sum+=cells[j]['count']
+    hidden=primary_hidden|companion_hidden
     total=sum(c['count'] for c in cells)
-    public_total=total if not hidden or (len(hidden)>=2 and sum(cells[j]['count'] for j in hidden)>=5) else '<10'
+    safe_total=not primary_hidden or (bool(companion_hidden) and hidden_sum>=len(primary_hidden)+5*len(companion_hidden)+1)
+    public_total=total if safe_total else 'suppressed_complementary'
     for j in hidden:
         cells[j]['count']='<5' if cells[j]['count']<5 else 'suppressed_complementary'
         cells[j]['ess']=None
@@ -265,7 +273,8 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
         nums={m:float(np.mean(A[M==m])) for m in set(M)}
         w=np.array([(nums[m] if a else 1-nums[m])/(p if a else 1-p) for m,a,p in zip(M,A,e)])
     partial['period_diagnostics'],partial['n_person_trials']=_period_diagnostics(starts,A,M,w,protocol)
-    if any(c['period']==0 and c['count']=='<5' for c in partial['period_diagnostics']):
+    earliest_enrolled=int(min(M))
+    if any(c['period'] in (0,earliest_enrolled) and not isinstance(c['count'],int) for c in partial['period_diagnostics']):
         partial['n_unique_subjects']='suppressed_complementary'
     ess={}; ids=np.array([s['subject_id'] for s in starts])
     events=len({starts[r['start']]['subject_id'] for r in follow if r['event']==1})

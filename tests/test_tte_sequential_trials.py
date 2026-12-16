@@ -10,6 +10,7 @@ from unittest.mock import patch
 from unittest import mock
 import base64
 import importlib
+import itertools
 import os
 import subprocess
 import sys
@@ -140,7 +141,7 @@ class SequentialTrialsTest(unittest.TestCase):
         self.assertEqual(cm.exception.code,'WEIGHT_EXPLOSION_BLOCKED')
         tiny={**BASE,'enrollment_periods':2}
         cells,total=_period_diagnostics([],np.array([0,1]),np.array([0,0]),np.array([1.,1.]),tiny)
-        self.assertEqual(total,'<10')
+        self.assertEqual(total,'suppressed_complementary')
         self.assertTrue(all(c['ess'] is None for c in cells))
         visit_protocol={**BASE,'trial_followup_periods':2}
         visit_rows=[{'visit':1},{'visit':1},{'visit':1},{'visit':0}]
@@ -148,6 +149,65 @@ class SequentialTrialsTest(unittest.TestCase):
         self.assertEqual(overall,2.)
         self.assertEqual(visit_diag['zero_or_missing_visit_periods'],[1])
         self.assertFalse(visit_diag['overall_unidentifiable'])
+
+    def test_complementary_suppression_has_multiple_feasible_sparse_values(self):
+        tables=(
+            {(0,0):100,(0,1):9,(1,0):90,(1,1):5,(2,0):80,(2,1):1},
+            {(0,0):5,(0,1):5,(1,0):5,(1,1):5,(2,0):5,(2,1):1},
+            {(0,0):80,(0,1):6,(1,0):70,(1,1):4,(2,0):60,(2,1):4},
+            {(0,0):5,(0,1):5,(1,0):5,(1,1):5,(2,0):5,(2,1):0},
+        )
+        for counts in tables:
+            with self.subTest(counts=counts):
+                arms=np.array([a for (m,a),count in sorted(counts.items()) for _ in range(count)])
+                periods=np.array([m for (m,a),count in sorted(counts.items()) for _ in range(count)])
+                cells,total=_period_diagnostics([],arms,periods,np.ones(len(arms)),{'enrollment_periods':3})
+                primary=[c for c in cells if c['count']=='<5']
+                companions=[c for c in cells if c['count']=='suppressed_complementary']
+                self.assertTrue(primary)
+                if not isinstance(total,int):
+                    self.assertEqual(total,'suppressed_complementary')
+                    continue
+                self.assertTrue(companions)
+                hidden_sum=total-sum(c['count'] for c in cells if isinstance(c['count'],int))
+                self.assertGreaterEqual(hidden_sum,len(primary)+5*len(companions)+1)
+                lower=0 if any(count==0 for count in counts.values()) else 1
+                feasible=[set() for _ in primary]
+                for assignment in itertools.product(range(lower,5),repeat=len(primary)):
+                    if hidden_sum-sum(assignment)>=5*len(companions):
+                        for j,value in enumerate(assignment):feasible[j].add(value)
+                self.assertTrue(all(len(values)>=2 for values in feasible))
+
+    def test_period_zero_companion_suppresses_subject_total_in_passed_and_blocked_outputs(self):
+        protocol={**BASE,'enrollment_periods':3,'trial_followup_periods':2}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'cohort.csv';proto=root/'protocol.json';records=[]
+            for i in range(400):
+                for period in range(4):
+                    event=int((period==0 and 100<=i<110) or (period==1 and 200<=i<205)
+                              or (period==2 and 250<=i<255) or (period==3 and 300<=i<310))
+                    treatment=int(i<35 or (35<=i<75 and period>=1) or (75<=i<78 and period>=2))
+                    records.append({'subject_id':f'SYN-{i:06d}','period':period,'treatment':treatment,
+                                    'event':event,'censored':0,'visit_observed':1,'baseline_risk':float(i%2)*2-1})
+                    if event:break
+            with source.open('w',newline='') as f:
+                writer=csv.DictWriter(f,fieldnames=list(records[0]));writer.writeheader();writer.writerows(records)
+            proto.write_text(json.dumps(protocol))
+            result=run_sequential(proto,source,root/'passed')
+            self.assertEqual(result['n_unique_subjects'],'suppressed_complementary')
+            self.assertEqual(result['period_diagnostics'][1]['count'],'suppressed_complementary')
+            self.assertEqual(result['period_diagnostics'][-1]['count'],'<5')
+            for name in ('sequential_diagnostics.json','sequential_estimates.json'):
+                output=json.loads((root/'passed'/name).read_text())
+                self.assertEqual(output['n_unique_subjects'],'suppressed_complementary')
+            single=result['comparison_tiers']['tier_1']['single_origin_m0']
+            self.assertFalse(any(key.startswith('n_') or key in ('subjects','patients','rows') for key in single))
+            blocked_protocol={**protocol,'min_cluster_ess_per_arm':500.}
+            proto.write_text(json.dumps(blocked_protocol))
+            with self.assertRaises(GateBlockedError):run_sequential(proto,source,root/'blocked')
+            blocked=json.loads((root/'blocked'/'sequential_diagnostics.json').read_text())
+            self.assertEqual(blocked['n_unique_subjects'],'suppressed_complementary')
+            self.assertEqual(blocked['period_diagnostics'][1]['count'],'suppressed_complementary')
 
     def test_time_varying_strict_null_per_protocol_and_bootstrap(self):
         from scipy.special import expit
