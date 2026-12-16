@@ -34,6 +34,10 @@ class GFormulaContractTests(unittest.TestCase):
                 path.write_text(head+rows)
                 with self.assertRaises(ContractError) as ctx:read_gformula_cohort(path,P)
                 self.assertEqual(ctx.exception.code,code)
+            for bad in ('subject_id,SUBJECT_ID,period,treatment,event,censored,baseline_risk,biomarker\nSYN-A,REAL-1,0,0,0,0,0,0\n','subject_id,period,treatment,event,censored,baseline_risk,biomarker\nSYN-A,0,0,0,0,0,0,EXTRA\n'):
+                path.write_text(bad)
+                with self.assertRaises(ContractError) as ctx:read_gformula_cohort(path,P)
+                self.assertEqual(ctx.exception.code,'INVALID_GFORMULA_COHORT')
 
     def test_disabled(self):
         old=os.environ.get('EMULATRX_ENABLE_GFORMULA')

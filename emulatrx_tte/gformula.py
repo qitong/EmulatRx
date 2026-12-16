@@ -75,10 +75,12 @@ def read_gformula_cohort(path,p):
         with Path(path).open(encoding='utf-8-sig',newline='') as f:
             reader=csv.DictReader(f); fields=reader.fieldnames or []; lower={x.lower():x for x in fields}; ids=[x for x in fields if x.lower() in IDS]
             if not ids: _err('GFORMULA_SYNTHETIC_ONLY','subject ID column required')
+            if len(lower)!=len(fields): _err('INVALID_GFORMULA_COHORT','duplicate case-insensitive column')
             if any(FUTURE.search(x) for x in fields): _err('FUTURE_COVARIATE_PROHIBITED','future column')
             required={'period','treatment','event','censored',*[c['name'].lower() for c in p['time_varying_covariates']],*[c['name'].lower() for c in p.get('baseline_covariates',[])]}
             if not required.issubset(lower): _err('INVALID_GFORMULA_COHORT','missing required columns')
             for row in reader:
+                if None in row or any(v is None for v in row.values()): _err('INVALID_GFORMULA_COHORT','ragged CSV row')
                 if any(not re.fullmatch(r'SYN-[A-Za-z0-9_-]+',str(row[x] or '')) for x in ids): _err('GFORMULA_SYNTHETIC_ONLY','non SYN ID')
                 for key,val in row.items():
                     if key and key.lower().endswith(('__assessed_period_offset','__assessed_day_offset')):
