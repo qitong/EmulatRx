@@ -138,8 +138,12 @@ _AGGREGATE_AUDIT_ARTIFACTS = (
     "ccw_estimates.json",
     "tipping_point_contour.json",
     "tipping_point_contour.svg",
+    "subgroup_hte.json",
+    "subgroup_hte.svg",
     "bundle/tipping_point_contour.json",
     "bundle/tipping_point_contour.svg",
+    "bundle/subgroup_hte.json",
+    "bundle/subgroup_hte.svg",
     "audit_report.md",
     "cif_curves.csv",
     "curves/ccw_cif_curves.csv",
@@ -1417,6 +1421,7 @@ def render_executive_dossier(
     estimates: dict[str, Any] | None = None,
     curve_series: list[dict[str, Any]] | None = None,
     benchmark_result: dict[str, Any] | None = None,
+    subgroup_hte: dict[str, Any] | None = None,
     artifact_sha256_map: dict[str, str] | None = None,
     code_commit: str | None = None,
     code_dirty: bool | None = None,
@@ -1441,6 +1446,7 @@ def render_executive_dossier(
         "estimates": estimates,
         "curve_series": curve_series,
         "benchmark_result": benchmark_result,
+        "subgroup_hte": subgroup_hte,
         "artifact_sha256_map": artifact_sha256_map,
         "code_commit": code_commit,
         "code_dirty": code_dirty,
@@ -1460,6 +1466,7 @@ def render_executive_dossier(
         ("ccw_attrition", ccw_attrition),
         ("estimates", estimates),
         ("benchmark_result", benchmark_result),
+        ("subgroup_hte", subgroup_hte),
         ("artifact_sha256_map", artifact_sha256_map),
         ("dep_versions", dep_versions),
         ("tipping_contour", tipping_contour),
@@ -1649,6 +1656,22 @@ def render_executive_dossier(
         curve_series=eff_curves,
         tipping_contour=eff_tipping,
     )
+    subgroup_html = ""
+    if gate_passed and source_mode == SOURCE_MODE_SYNTHETIC_ONLY and subgroup_hte is not None:
+        from .subgroup_hte import DISCLAIMER, assert_no_row_level_data, is_subgroup_hte_enabled, render_subgroup_svg
+        if is_subgroup_hte_enabled():
+            assert_no_row_level_data(subgroup_hte)
+            svg = render_subgroup_svg(subgroup_hte)
+            gray = (
+                '<p class="small-muted">阴性对照结局提示残余混杂：阳性亚组方向一致性解读已置灰。</p>'
+                if nco_alert else ""
+            )
+            subgroup_cls = "blocked-panel" if nco_alert else "subcard"
+            revoked = '<span class="badge badge-revoked">阴性对照红灯：亚组阳性解读已撤销</span>' if nco_alert else ""
+            subgroup_html = (
+                '<section id="subgroup-hte"><h2 class="chapter-title">预设亚组效应异质性（HTE）森林图与层内均衡体检</h2>'
+                f'{revoked}<div class="{subgroup_cls}" style="overflow:auto">{svg}</div>{gray}<p>{_esc(DISCLAIMER)}</p></section>'
+            )
 
     # Chapter 3
     chapter3_html = _render_chapter3_benchmark_html(
@@ -2003,6 +2026,8 @@ def render_executive_dossier(
     {chapter2_html}
   </section>
 
+  {subgroup_html}
+
   <section id="chapter-3">
     <h2 class="chapter-title">第三章 · 目标 RCT 公开结果对标与阴性对照（NCO）残余混杂体检卡</h2>
     {chapter3_html}
@@ -2303,6 +2328,11 @@ def render_executive_dossier_from_run_dir(
         ),
     )
     est_obj = read_strict_json(est_file, max_bytes=2 * 1024 * 1024)[1] if est_file is not None else None
+    subgroup_file = _first_existing_file(run_dir, ("subgroup_hte.json", "bundle/subgroup_hte.json"))
+    subgroup_obj = (
+        read_strict_json(subgroup_file, max_bytes=2 * 1024 * 1024)[1]
+        if subgroup_file is not None else None
+    )
 
     eff_benchmark = benchmark_result
     if eff_benchmark is None:
@@ -2402,6 +2432,7 @@ def render_executive_dossier_from_run_dir(
         estimates=est_obj,
         curve_series=curves,
         benchmark_result=eff_benchmark,
+        subgroup_hte=subgroup_obj,
         artifact_sha256_map=artifact_shas,
         code_commit=code_commit,
         code_dirty=code_dirty,

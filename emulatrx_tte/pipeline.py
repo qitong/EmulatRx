@@ -48,6 +48,7 @@ from .executive_dossier import attach_executive_dossier_to_bundle_dir
 from .protocol import load_and_validate_protocol, validate_protocol_command, validate_protocol_dict
 from .protocol_doc import write_protocol_documents_to_dir
 from .synthetic import generate_synthetic_cohort
+from .subgroup_hte import analyze_subgroup_hte, is_subgroup_hte_enabled, render_subgroup_svg
 from .tipping_point import attach_tipping_contour_to_bundle_dir
 from .weighting import ALLOWED_WEIGHT_METHODS, parse_truncate_quantiles
 
@@ -103,6 +104,8 @@ def run_synthetic_pipeline(
     parsed_trunc = parse_truncate_quantiles(truncate_quantiles)
 
     raw_proto, protocol = load_and_validate_protocol(protocol_path)
+    if protocol.get("prespecified_subgroups") and protocol.get("project_mode", SOURCE_MODE_SYNTHETIC_ONLY) != SOURCE_MODE_SYNTHETIC_ONLY:
+        raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "SUBGROUP_HTE_SYNTHETIC_ONLY: Prespecified subgroup HTE requires synthetic_only project_mode")
     competing_codes = protocol["outcomes"]["competing_event_codes"]
     if (
         protocol["outcomes"]["competing_event_handling"] != "explicit_cif_and_subdistribution"
@@ -236,6 +239,19 @@ def run_synthetic_pipeline(
             ci_level=float(ci_level),
         )
 
+        hte_files: list[tuple[str, Path]] = []
+        if protocol.get("prespecified_subgroups") and is_subgroup_hte_enabled():
+            hte = analyze_subgroup_hte(
+                protocol, synth_dir / "cohort.csv", data_mode=SOURCE_MODE_SYNTHETIC_ONLY,
+                overall_gate_passed=True, seed=seed,
+                bootstrap_iterations=max(20, bootstrap_iterations), horizon=horizons[0],
+            )
+            hte_dir = work / "05_subgroup_hte"
+            hte_dir.mkdir()
+            (hte_dir / "subgroup_hte.json").write_bytes(json_bytes(hte))
+            (hte_dir / "subgroup_hte.svg").write_text(render_subgroup_svg(hte), encoding="utf-8")
+            hte_files = [(name, hte_dir / name) for name in ("subgroup_hte.json", "subgroup_hte.svg")]
+
         files_to_copy: list[tuple[str, Path]] = [
             ("normalized_protocol.json", val_dir / "normalized_protocol.json"),
             ("protocol_check_report.md", val_dir / "protocol_check_report.md"),
@@ -250,6 +266,7 @@ def run_synthetic_pipeline(
             ("estimates.json", est_dir / "estimates.json"),
             ("audit_report.md", est_dir / "audit_report.md"),
         ]
+        files_to_copy.extend(hte_files)
         for curve_file in sorted((est_dir / "curves").glob("*.csv")):
             files_to_copy.append((f"curves/{curve_file.name}", curve_file))
 
@@ -285,6 +302,7 @@ def run_synthetic_pipeline(
                 "dependency_versions": deps,
                 "output_paths": output_paths,
                 "output_sha256": {p: sha256_file(stage / p) for p in output_paths},
+                "output_bytes": {p: (stage / p).stat().st_size for p, _ in hte_files},
                 "run_at_utc": utc_now_iso(),
             }
             (stage / "run_manifest.json").write_bytes(json_bytes(manifest))
