@@ -330,12 +330,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Namespace for stdio MCP calls (or set EMULATRX_DEFAULT_USER_NAMESPACE). Named users are stored under users/<namespace>/.",
     )
 
+    vs = subparsers.add_parser("validate-sequential-protocol", help="Validate synthetic sequential target-trial protocol")
+    vs.add_argument("--protocol", type=Path, required=True)
+    ss = subparsers.add_parser("synth-sequential", help="Generate synthetic person-period cohort")
+    ss.add_argument("--protocol", type=Path, required=True)
+    ss.add_argument("--seed", type=_parse_strict_cli_int, default=42)
+    ss.add_argument("--cases", type=_parse_strict_cli_int, default=500)
+    ss.add_argument("--out", type=Path, required=True)
+    rs = subparsers.add_parser("run-sequential", help="Run synthetic sequential target trials")
+    rs.add_argument("--protocol", type=Path, required=True)
+    rs.add_argument("--cohort", type=Path, required=True)
+    rs.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.command == "mcp-serve":
-        from mcp.server.fastmcp import FastMCP
-
-        from emulatrx_preview.mcp_tools import register_tools
-        from emulatrx_preview.tte_runner import TTERunner
         from emulatrx_preview.user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, coerce_user_namespace
 
         try:
@@ -354,15 +362,25 @@ def main(argv: list[str] | None = None) -> int:
         CURRENT_USER_NAMESPACE.set(namespace)
         runs_dir = args.runs_dir.expanduser()
         allow = [Path(item).expanduser().resolve() for item in (args.allow_ingest_dir or [])]
-        local_runner = TTERunner(runs_dir)
-        server = FastMCP("EmulatRx TTE", stateless_http=True, json_response=True)
-        register_tools(server, local_runner, transport="stdio", allow_ingest_dirs=allow)
+        from .mcp_server import make_stdio_server
+        server = make_stdio_server(runs_dir, allow_ingest_dirs=allow)
         server.run(transport="stdio")
         return 0
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-protocol":
+        if args.command == "validate-sequential-protocol":
+            from .sequential_trials import validate_sequential_protocol
+            _, protocol = read_strict_json(args.protocol)
+            validate_sequential_protocol(protocol)
+            result, exit_code = {"status": "valid"}, 0
+        elif args.command == "run-sequential":
+            from .sequential_trials import run_sequential
+            result, exit_code = run_sequential(args.protocol, args.cohort, args.out), 0
+        elif args.command == "synth-sequential":
+            from .sequential_trials import synth_sequential
+            result, exit_code = synth_sequential(args.protocol, args.seed, args.cases, args.out), 0
+        elif args.command == "validate-protocol":
             result = validate_protocol_command(args.protocol, args.out)
             exit_code = 0
         elif args.command == "render-protocol":

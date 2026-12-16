@@ -76,6 +76,7 @@ CANONICAL_TOOLS = (
     "diagnose_tte_feasibility",
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
+    "run_sequential_target_trials",
     "get_tte_run_status",
     "get_tte_artifact_manifest",
     "acknowledge_tte_handback",
@@ -166,7 +167,7 @@ def _remediation(failures: list[dict], *, is_ccw: bool = False) -> list[dict]:
 
 
 def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: list[Path] | None = None) -> None:
-    """Register 17 core tools, the gated benchmark tool, 6 aliases and 6 resources."""
+    """Register core TTE tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
 
     def _resolve_file(file_path: str) -> Path:
@@ -1441,6 +1442,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
                 session_id=session_id or None,
             )
         return {"run_id": status["run_id"], "gate_status": status["gate_status"], "state": status["state"], "run_type": "grace_period_ccw", "engine_status": result.get("status")}
+
+    @mcp.tool(description="Run synthetic-only sequential target trials and persist aggregate artifacts.")
+    def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
+        return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv)
 
     def _status_payload(run_id: str) -> dict:
         status = runner.get(run_id)

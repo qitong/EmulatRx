@@ -82,10 +82,11 @@ class ContractError(Exception):
     exit_code = 2
 
     def __init__(self, code: str, detail: str, *, extra: dict | None = None):
-        if code == "SYNTHETIC_INSTANCE_ONLY" and not str(detail).startswith("SYNTHETIC_INSTANCE_ONLY:"):
-            detail = f"SYNTHETIC_INSTANCE_ONLY: {detail}"
+        if not str(detail).startswith(f"{code}:"):
+            detail = f"{code}: {detail}"
         super().__init__(detail)
         self.code = code
+        self.detail = detail
         self.extra = dict(extra) if isinstance(extra, dict) else None
 
 
@@ -95,6 +96,8 @@ class GateBlockedError(Exception):
     exit_code = 3
 
     def __init__(self, code: str, detail: str, *, gate_failures: list[dict] | None = None):
+        if not str(detail).startswith(f"{code}:"):
+            detail = f"{code}: {detail}"
         super().__init__(detail)
         self.code = code
         self.detail = detail
@@ -272,6 +275,14 @@ def parse_strict_bool_env(
         f"SYNTHETIC_ISOLATION_VIOLATION: invalid boolean value {raw!r} for {name} "
         "(expected one of 1/true/yes/on or 0/false/no/off)"
     )
+
+
+def is_sequential_trials_enabled(env: dict[str, str] | None = None) -> bool:
+    """Strict, default-on switch for the synthetic sequential-trials module."""
+    try:
+        return parse_strict_bool_env("EMULATRX_ENABLE_SEQUENTIAL_TRIALS", default=True, env=env)
+    except RuntimeError as exc:
+        raise ContractError("SEQUENTIAL_TRIALS_DISABLED", str(exc)) from exc
 
 
 def is_synthetic_instance_only(env: dict[str, str] | None = None) -> bool:
