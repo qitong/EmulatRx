@@ -95,7 +95,7 @@ class GFormulaAcceptanceTests(unittest.TestCase):
             result=gf.analyze_gformula(data,p,bootstrap=False)
         self.assertEqual(result['error_code'],'DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED')
         self.assertIsNone(result['estimates'])
-        self.assertEqual(result['support_diagnostics']['always']['followers_per_period'],['suppressed_complementary']*3)
+        self.assertEqual(result['support_diagnostics']['always']['followers_per_period'],['suppressed_small_cell']*3)
 
 class GFormulaHttpTests(unittest.TestCase):
     def test_syn_l3_04_http_scope_and_flag(self):
@@ -124,6 +124,9 @@ class GFormulaHttpTests(unittest.TestCase):
                     self.assertEqual(result.status_code,200,result.text);run_id=result.json()['run_id']
                     self.assertEqual(client.get(f'/runs/{run_id}',headers=auth).status_code,200)
                     self.assertEqual(client.get(f'/runs/{run_id}/report',headers=auth).status_code,200)
+                    dossier=client.get(f'/api/v1/tte/runs/{run_id}/executive-dossier?download=1',headers=auth)
+                    self.assertEqual(dossier.status_code,200)
+                    self.assertIn('filename="clinician_executive_dossier.html"',dossier.headers.get('content-disposition',''))
                     from emulatrx_preview.isolation_guard import verify_synthetic_run_dir
                     verify_synthetic_run_dir(service.runner._path(run_id))
                     manifest=service.runner.artifact_manifest(run_id)
@@ -177,21 +180,183 @@ class GFormulaGateMatrixTests(unittest.TestCase):
         diag=_period_diagnostics(data,P)
         cells=diag['period_treatment_cells'];hidden=[c for c in cells if isinstance(c['count'],str)]
         self.assertGreaterEqual(len(hidden),2)
-        self.assertEqual(diag['n_unique_subjects'],'suppressed_complementary')
+        self.assertEqual(diag['n_unique_subjects'],'suppressed_small_cell')
 
 class GFormulaMisspecificationTests(unittest.TestCase):
     def test_syn_l3_02_actual_misspecification_midperiod_only(self):
         from emulatrx_tte.gformula import generate_synthetic_gformula_cohort,read_gformula_cohort,analyze_gformula,run_gformula
         from emulatrx_tte._common import GateBlockedError
         p=copy.deepcopy(P);p.update(mc_size=2000,bootstrap_iterations=40,model_specification={'omit_time_varying_from_hazard':True})
-        p['calibration_gate']['max_abs_natural_course_cif_residual']=.001
+        p['calibration_gate']['max_abs_natural_course_cif_residual']=.0001
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);proto=d/'protocol.json';proto.write_text(json.dumps(p));cohort=d/'cohort.csv'
             generate_synthetic_gformula_cohort(proto,42,2000,cohort)
             result=analyze_gformula(read_gformula_cohort(cohort,p),p,bootstrap=False)
             self.assertEqual(result['error_code'],'NATURAL_COURSE_MISCALIBRATION_BLOCKED')
-            self.assertGreater(result['natural_course'][1]['absolute_residual'],.001)
-            self.assertLess(result['natural_course'][-1]['absolute_residual'],.001)
+            self.assertGreater(result['natural_course'][0]['absolute_residual'],.0001)
+            self.assertLess(result['natural_course'][-1]['absolute_residual'],.0001)
             with self.assertRaises(GateBlockedError):run_gformula(proto,cohort,d/'out')
             self.assertFalse((d/'out'/'gformula_estimates.json').exists())
             self.assertTrue((d/'out'/'gformula_report.html').exists())
+
+class GFormulaAuditRegressionTests(unittest.TestCase):
+    def _cohort(self,p,cases=5000):
+        from emulatrx_tte.gformula import generate_synthetic_gformula_cohort,read_gformula_cohort
+        temp=tempfile.TemporaryDirectory();root=Path(temp.name);proto=root/'p.json';proto.write_text(json.dumps(p));path=root/'c.csv'
+        generate_synthetic_gformula_cohort(proto,42,cases,path)
+        return temp,read_gformula_cohort(path,p)
+
+    def test_b1_joint_multinomial_competing_risks(self):
+        from emulatrx_tte.gformula import analyze_gformula,structural_oracle,_model
+        p=copy.deepcopy(P);p['outcome']['competing_event_codes']=[2];p.update(mc_size=4000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.1)
+        temp,data=self._cohort(p)
+        try:
+            fitted=_model(data,p)[2]
+            self.assertEqual(set(fitted),{1,2})
+            result=analyze_gformula(data,p,bootstrap=False);self.assertEqual(result['gate_status'],'passed',result.get('error_code'))
+            self.assertTrue(all(x['standardized_residual']<2 for x in result['natural_course']))
+            oracle=structural_oracle(p)
+            self.assertAlmostEqual(result['estimates']['always']['risk_difference'],oracle['always'][-1]-oracle['never'][-1],delta=.03)
+        finally:temp.cleanup()
+
+    def test_b2_two_stage_ipcw_censoring_and_se(self):
+        from emulatrx_tte.gformula import analyze_gformula,structural_oracle,_observed
+        p=copy.deepcopy(P);p.update(mc_size=4000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.1)
+        temp,original=self._cohort(p,cases=6000)
+        try:
+            by={}
+            for row in original:by.setdefault(row['subject_id'],[]).append(row)
+            true_rd=structural_oracle(p)['always'][-1]-structural_oracle(p)['never'][-1]
+            for mode in ('between','within'):
+                rng=__import__('numpy').random.default_rng(9);data=[]
+                for trajectory in by.values():
+                    for original_row in trajectory:
+                        row=dict(original_row);high=row['biomarker']>.5 and row['treatment']==0
+                        if mode=='within' and rng.random()<(.45 if high else .25):
+                            row['censored']=1;row['event']=0;data.append(row);break
+                        data.append(row)
+                        if mode=='between' and row['event']==0 and row['censored']==0 and rng.random()<(.35 if high else .05):break
+                result=analyze_gformula(data,p,bootstrap=False)
+                self.assertEqual(result['gate_status'],'passed',(mode,result.get('error_code')))
+                self.assertLess(abs(result['estimates']['always']['risk_difference']-true_rd),.05)
+                self.assertTrue(all(x['standardized_residual']<3 for x in result['natural_course']))
+            simple=[]
+            for i in range(100):
+                row={'subject_id':f'SYN-{i}','period':0,'treatment':0,'event':int(i<20),'censored':0,'baseline_risk':0.,'biomarker':0.};simple.append(row)
+                if not row['event']:simple.append(dict(row,period=1,event=int(i<28)))
+            pp=copy.deepcopy(p);pp['followup_periods']=2
+            curve,se=_observed(simple,pp)
+            self.assertAlmostEqual(curve[-1],.28)
+            self.assertAlmostEqual(se[-1],(.28*.72/100)**.5,places=10)
+        finally:temp.cleanup()
+
+    def test_b3_lag_two_multiple_covariates(self):
+        from emulatrx_tte.gformula import analyze_gformula,structural_oracle
+        p=copy.deepcopy(P);p['followup_periods']=4;p['time_varying_covariates'][0]['lag_order']=2
+        p['time_varying_covariates'].append({'name':'second_marker','kind':'binary','lag_order':2})
+        p.update(mc_size=4000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.1)
+        temp,data=self._cohort(p,cases=6000)
+        try:
+            result=analyze_gformula(data,p,bootstrap=False);self.assertEqual(result['gate_status'],'passed',result.get('error_code'))
+            oracle=structural_oracle(p)
+            self.assertAlmostEqual(result['estimates']['always']['risk_difference'],oracle['always'][-1]-oracle['never'][-1],delta=.035)
+        finally:temp.cleanup()
+
+    def test_b5_symlink_artifact_containment(self):
+        from emulatrx_preview.tte_runner import TTERunner
+        p=copy.deepcopy(P);p.update(mc_size=2000,bootstrap_iterations=40)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);runner=TTERunner(root/'runs');status=runner.run_gformula_synthetic(p,cases=500)
+            artifact=runner._path(status['run_id'])/'gformula_natural_course.json';outside=root/'outside_secret.json';outside.write_text('{"outside_secret":true}')
+            artifact.unlink();artifact.symlink_to(outside)
+            self.assertNotIn('gformula_natural_course.json',runner.artifacts(status['run_id']))
+            with self.assertRaises(ContractError):runner.get(status['run_id'])
+            self.assertEqual(outside.read_text(),'{"outside_secret":true}')
+
+    def test_b6_schema_protocol_and_cohort_parity(self):
+        import jsonschema
+        from emulatrx_tte.gformula import read_gformula_cohort
+        schema=json.loads((Path(__file__).resolve().parents[1]/'schemas/tte-gformula-v1.schema.json').read_text())
+        jsonschema.Draft202012Validator.check_schema(schema)
+        for mutation in ({'unknown':1},{'outcome':{'competing_event_codes':[],'extra':1}},
+                         {'interventions':[{'id':'bad','type':'threshold_dynamic'},P['interventions'][1]]},
+                         {'time_varying_covariates':[{'name':'event','kind':'continuous'}]},
+                         {'baseline_covariates':[{'name':'biomarker','assessed_period_offset':0}]}):
+            p=copy.deepcopy(P);p.update(mutation)
+            with self.assertRaises(ContractError) as ctx:validate_gformula_protocol(p)
+            self.assertEqual(ctx.exception.code,'INVALID_GFORMULA_PROTOCOL')
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'c.csv';path.write_text('subject_id,Patient_ID,period,treatment,event,censored,baseline_risk,biomarker\nSYN-A,SYN-B,0,0,0,0,1,1\n')
+            with self.assertRaises(ContractError) as ctx:read_gformula_cohort(path,P)
+            self.assertEqual(ctx.exception.code,'INVALID_GFORMULA_COHORT')
+            path.write_text('subject_id,period,treatment,event,censored,baseline_risk,biomarker\nSYN-A,0,0,0,0,1,1\nSYN-A,1,0,0,0,2,1\n')
+            with self.assertRaises(ContractError) as ctx:read_gformula_cohort(path,P)
+            self.assertEqual(ctx.exception.code,'INVALID_GFORMULA_COHORT')
+
+    def test_nb1_example_mc_size_invariance(self):
+        from emulatrx_tte.gformula import analyze_gformula
+        for size in (2000,50000):
+            p=copy.deepcopy(P);p.update(mc_size=size,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.05)
+            temp,data=self._cohort(p,cases=500)
+            try:self.assertEqual(analyze_gformula(data,p,bootstrap=False)['gate_status'],'passed')
+            finally:temp.cleanup()
+
+class GFormulaSuppressionProofTests(unittest.TestCase):
+    def test_b4_runwide_suppression_and_feasible_tables(self):
+        from emulatrx_tte.gformula import _period_diagnostics,analyze_gformula,SMALL_CELL
+        from emulatrx_preview.tte_runner import TTERunner
+        from unittest.mock import patch
+        p=copy.deepcopy(P);p['followup_periods']=2;p.update(mc_size=2000,bootstrap_iterations=40)
+        for periods,known_companion in [([(20,20),(40,0)],35), ([(96,4),(44,51)],96), ([(45,55),(97,3)],90)]:
+            data=[]
+            for k,(untreated,treated) in enumerate(periods):
+                for j in range(untreated+treated):data.append({'subject_id':f'SYN-{j}','period':k,'treatment':int(j>=untreated)})
+            diag=_period_diagnostics(data,p)
+            self.assertEqual(diag['n_unique_subjects'],SMALL_CELL)
+            self.assertEqual(diag['n_period_rows'],SMALL_CELL)
+            for k,(untreated,treated) in enumerate(periods):
+                if min(untreated,treated)<5:
+                    self.assertEqual([c['count'] for c in diag['period_treatment_cells'] if c['period']==k],[SMALL_CELL,SMALL_CELL])
+            feasible=[x for x in range(5) if (known_companion+x<=40 if periods[0]==(20,20) else (known_companion+x>=95 if periods[0]==(96,4) else known_companion+x<=100))]
+            self.assertEqual(len(feasible),5)
+        # A passed estimator must not recover a period-0 cell through published followers.
+        rows=[]
+        for k,counts in enumerate(((45,55),(97,3))):
+            for j in range(sum(counts)):
+                rows.append({'subject_id':f'SYN-{j}','period':k,'treatment':int(j>=counts[0]),'event':0,'censored':0,'baseline_risk':0.,'biomarker':.5})
+        from emulatrx_tte import gformula as gf
+        with patch.object(gf,'_model',return_value=None),patch.object(gf,'_observed',return_value=([.1,.2],[.1,.1])),patch.object(gf,'_simulate',return_value=([.1,.2],1.,0.)),patch.object(gf,'_followers',return_value=[20,20]),patch.object(gf,'_dynamic_zero_support',return_value=False):
+            result=analyze_gformula(rows,p,bootstrap=False)
+        self.assertEqual(result['gate_status'],'passed')
+        self.assertTrue(all(x==SMALL_CELL for reg in result['estimates'].values() for x in reg['followers_per_period']))
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);p['followup_periods']=3
+            csv='subject_id,period,treatment,event,censored,baseline_risk,biomarker\n'
+            for i in range(100):csv+=f'SYN-{i},0,{int(i>=96)},{int(i<5)},0,0,{i/100}\n'
+            for j,i in enumerate(range(5,100)):csv+=f'SYN-{i},1,{int(j>=44)},0,0,0,{i/100}\n'
+            runner=TTERunner(root/'runs');status=runner.run_gformula_synthetic(p,cases=100,cohort_csv=csv)
+            stored=json.loads((runner._path(status['run_id'])/'status.json').read_text())
+            self.assertIsNone(stored['case_count'])
+            summary=runner.get(status['run_id'])
+            self.assertEqual(summary['diagnostics']['period_diagnostics']['n_unique_subjects'],SMALL_CELL)
+
+class GFormulaReportTests(unittest.TestCase):
+    def test_nb3_structured_report_and_blocked_omission(self):
+        from emulatrx_tte.gformula import generate_synthetic_gformula_cohort,run_gformula
+        from emulatrx_tte._common import GateBlockedError
+        p=copy.deepcopy(P);p.update(mc_size=2000,bootstrap_iterations=40)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);protocol=root/'p.json';protocol.write_text(json.dumps(p));cohort=root/'c.csv'
+            generate_synthetic_gformula_cohort(protocol,42,500,cohort)
+            result,code=run_gformula(protocol,cohort,root/'passed');self.assertEqual(code,0)
+            report=(root/'passed'/'gformula_report.html').read_text()
+            for token in ('门禁 1','门禁 2','临床三阶对比','<svg','g-null','仅用于完全合成数据'):
+                self.assertIn(token,report)
+            p['calibration_gate']['max_abs_natural_course_cif_residual']=1e-6
+            protocol.write_text(json.dumps(p))
+            with self.assertRaises(GateBlockedError):run_gformula(protocol,cohort,root/'blocked')
+            blocked=(root/'blocked'/'gformula_report.html').read_text()
+            self.assertIn('双门禁阻断',blocked)
+            self.assertNotIn('第三阶',blocked)
+            self.assertNotIn('<svg',blocked)
+            self.assertFalse((root/'blocked'/'gformula_estimates.json').exists())

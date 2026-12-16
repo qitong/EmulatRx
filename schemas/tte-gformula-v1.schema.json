@@ -57,6 +57,68 @@
     "interventions": {
       "items": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "threshold_dynamic"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "required": [
+                "covariate",
+                "operator",
+                "threshold"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "always_treat",
+                    "never_treat"
+                  ]
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "covariate"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "operator"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "threshold"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "sustain_once_initiated"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
         "properties": {
           "covariate": {
             "type": "string"
@@ -143,6 +205,7 @@
       "type": "string"
     },
     "seed": {
+      "maximum": 4294967295,
       "minimum": 0,
       "type": "integer"
     },

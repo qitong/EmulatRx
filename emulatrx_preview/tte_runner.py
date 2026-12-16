@@ -3279,7 +3279,7 @@ class TTERunner:
 
     def run_gformula_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         """Publish an aggregate synthetic g-formula run under the tenant lock."""
-        from emulatrx_tte.gformula import validate_gformula_protocol, read_gformula_cohort, generate_synthetic_gformula_cohort, run_gformula
+        from emulatrx_tte.gformula import validate_gformula_protocol, read_gformula_cohort, generate_synthetic_gformula_cohort, run_gformula, _needs_suppression
         validate_gformula_protocol(protocol)
         if type(seed) is not int or not 0 <= seed < 2**32 or type(cases) is not int or not 100 <= cases <= 20000:
             raise ContractError("INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_PROTOCOL: invalid seed or cases")
@@ -3291,7 +3291,7 @@ class TTERunner:
             if cohort_csv is None:generate_synthetic_gformula_cohort(protocol_path,seed,cases,cohort_path)
             else:cohort_path.write_text(cohort_csv,encoding='utf-8')
             data=read_gformula_cohort(cohort_path,protocol)
-            case_count=len({r['subject_id'] for r in data});output=temp/'output'
+            case_count=None if _needs_suppression(data,protocol) else len({r['subject_id'] for r in data});output=temp/'output'
             try:result,exit_code=run_gformula(protocol_path,cohort_path,output)
             except GateBlockedError as exc:result={'error_code':exc.code};exit_code=3
             ns=self._namespace();now=self._now_utc_iso()
@@ -4764,8 +4764,8 @@ class TTERunner:
             if not is_gformula_enabled():
                 raise ContractError("GFORMULA_DISABLED", "GFORMULA_DISABLED: module disabled")
             result={**status,"available_artifacts":self.artifacts(run_id,_status_override=status)}
-            result['diagnostics']=json.loads((path/'gformula_natural_course.json').read_text(encoding='utf-8'))
-            if status.get('gate_status')=='passed':result['estimates']=json.loads((path/'gformula_estimates.json').read_text(encoding='utf-8'))
+            result['diagnostics']=json.loads(self._assert_run_artifact_contained(path,path/'gformula_natural_course.json').read_text(encoding='utf-8'))
+            if status.get('gate_status')=='passed':result['estimates']=json.loads(self._assert_run_artifact_contained(path,path/'gformula_estimates.json').read_text(encoding='utf-8'))
             return result
         if kind == "sequential_trials":
             from emulatrx_tte._common import is_sequential_trials_enabled
@@ -4872,7 +4872,12 @@ class TTERunner:
             if not is_gformula_enabled():raise ContractError("GFORMULA_DISABLED","GFORMULA_DISABLED: module disabled")
             names=['status.json','run_manifest.json','gformula_natural_course.json','gformula_report.html']
             if status.get('gate_status')=='passed':names+=['gformula_estimates.json','gformula_cif_curves.svg']
-            return [name for name in names if (path/name).is_file()]
+            visible=[]
+            for name in names:
+                try:
+                    if self._is_contained_regular_artifact(path,name):visible.append(name)
+                except ContractError:pass
+            return visible
         if kind == "grace_period_ccw":
             names = [
                 "status.json",

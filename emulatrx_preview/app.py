@@ -1390,7 +1390,9 @@ async def show_executive_dossier(request):
                 if not is_gformula_enabled():return _contract_error_json(ContractError('GFORMULA_DISABLED','GFORMULA_DISABLED: module disabled'))
                 root=runner._path(run_id,user_namespace=ns);report=runner._assert_run_artifact_contained(root,root/'gformula_report.html')
                 if not report.is_file():return page('报告不存在。',status=404)
-                return Response(report.read_bytes(),media_type='text/html',headers={'Cache-Control':'no-store'})
+                response=Response(report.read_bytes(),media_type='text/html',headers={'Cache-Control':'no-store'})
+                if request.query_params.get('download')=='1':response.headers['Content-Disposition']='attachment; filename="clinician_executive_dossier.html"'
+                return response
         run_id = request.path_params["run_id"]
         html_text = runner.read_executive_dossier_html(run_id)
         headers = {"Cache-Control": "no-store"}

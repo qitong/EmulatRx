@@ -5,6 +5,8 @@ import html
 import math
 from pathlib import Path
 import re
+import json
+from jsonschema import Draft202012Validator
 import numpy as np
 from scipy.special import expit, softmax
 from scipy.optimize import minimize
@@ -32,7 +34,7 @@ def validate_gformula_protocol(p):
     if not isinstance(p,dict): _err('INVALID_GFORMULA_PROTOCOL','object required')
     _safe_public(p)
     if p.get('data_mode')!='synthetic_only': _err('GFORMULA_SYNTHETIC_ONLY','synthetic_only required')
-    K=p.get('followup_periods',p.get('trial_followup_periods'))
+    K=p.get('followup_periods')
     if type(K) is not int or not 2<=K<=24: _err('INVALID_GFORMULA_PROTOCOL','followup_periods must be 2..24')
     p=dict(p);p['followup_periods']=K
     gate=p.get('calibration_gate',{})
@@ -51,12 +53,17 @@ def validate_gformula_protocol(p):
     cov=p.get('time_varying_covariates',[])
     if not isinstance(cov,list) or not cov: _err('INVALID_GFORMULA_PROTOCOL','time_varying_covariates required')
     for c in cov:
-        if not isinstance(c,dict) or not isinstance(c.get('name'),str) or FUTURE.search(c['name']) or c.get('kind') not in ('binary','continuous') or type(c.get('lag_order',1)) is not int or c.get('lag_order',1) not in (1,2): _err('FUTURE_COVARIATE_PROHIBITED','invalid time-varying covariate')
+        if not isinstance(c,dict) or not isinstance(c.get('name'),str): _err('INVALID_GFORMULA_PROTOCOL','invalid time-varying covariate')
+        if FUTURE.search(c['name']): _err('FUTURE_COVARIATE_PROHIBITED','future time-varying covariate')
+        if c.get('kind') not in ('binary','continuous') or type(c.get('lag_order',1)) is not int or c.get('lag_order',1) not in (1,2): _err('INVALID_GFORMULA_PROTOCOL','invalid time-varying covariate kind or lag')
     base=p.get('baseline_covariates',[])
     if not isinstance(base,list): _err('INVALID_GFORMULA_PROTOCOL','baseline_covariates must be a list')
     for c in base:
-        if not isinstance(c,dict) or not isinstance(c.get('name'),str) or FUTURE.search(c['name']) or not is_strict_number(c.get('assessed_period_offset')) or c['assessed_period_offset']>0: _err('FUTURE_COVARIATE_PROHIBITED','invalid baseline assessment offset')
-    codes=p.get('outcome',{}).get('competing_event_codes',[])
+        if not isinstance(c,dict) or not isinstance(c.get('name'),str): _err('INVALID_GFORMULA_PROTOCOL','invalid baseline covariate')
+        if FUTURE.search(c['name']) or not is_strict_number(c.get('assessed_period_offset')) or c['assessed_period_offset']>0: _err('FUTURE_COVARIATE_PROHIBITED','invalid baseline assessment offset')
+    outcome=p.get('outcome',{})
+    if not isinstance(outcome,dict): _err('INVALID_GFORMULA_PROTOCOL','outcome must be an object')
+    codes=outcome.get('competing_event_codes',[])
     if not isinstance(codes,list) or any(type(x) is not int or x<2 for x in codes) or len(set(codes))!=len(codes): _err('INVALID_GFORMULA_PROTOCOL','invalid competing event codes')
     regimes=p.get('interventions')
     if not isinstance(regimes,list) or not 2<=len(regimes)<=4: _err('INVALID_GFORMULA_PROTOCOL','2..4 interventions required')
@@ -67,6 +74,14 @@ def validate_gformula_protocol(p):
         if g['type']=='threshold_dynamic':
             if g.get('covariate') not in [c['name'] for c in cov] or g.get('operator') not in ('>=','<=') or not is_strict_number(g.get('threshold')) or type(g.get('sustain_once_initiated',False)) is not bool: _err('INVALID_GFORMULA_PROTOCOL','invalid dynamic threshold')
     if len(set(names))!=len(names) or p.get('reference_regime_id') not in names: _err('INVALID_GFORMULA_PROTOCOL','unique IDs and reference required')
+    cov_names=[c['name'] for c in base+cov]
+    reserved=IDS|{'period','treatment','event','censored'}
+    if any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',name) or name.lower() in reserved for name in cov_names) or len({x.lower() for x in cov_names})!=len(cov_names):
+        _err('INVALID_GFORMULA_PROTOCOL','covariate names must be unique identifiers outside reserved columns')
+    schema_path=Path(__file__).resolve().parents[1]/'schemas'/'tte-gformula-v1.schema.json'
+    schema=json.loads(schema_path.read_text(encoding='utf-8'))
+    errors=list(Draft202012Validator(schema).iter_errors(p))
+    if errors:_err('INVALID_GFORMULA_PROTOCOL',f'schema violation at {list(errors[0].path)}: {errors[0].message}')
     return p
 
 def read_gformula_cohort(path,p):
@@ -82,6 +97,7 @@ def read_gformula_cohort(path,p):
             for row in reader:
                 if None in row or any(v is None for v in row.values()): _err('INVALID_GFORMULA_COHORT','ragged CSV row')
                 if any(not re.fullmatch(r'SYN-[A-Za-z0-9_-]+',str(row[x] or '')) for x in ids): _err('GFORMULA_SYNTHETIC_ONLY','non SYN ID')
+                if len({row[x] for x in ids})!=1: _err('INVALID_GFORMULA_COHORT','conflicting subject ID aliases')
                 for key,val in row.items():
                     if key and key.lower().endswith(('__assessed_period_offset','__assessed_day_offset')):
                         try: n=float(val)
@@ -100,57 +116,98 @@ def read_gformula_cohort(path,p):
     except (OSError,UnicodeError,csv.Error) as exc: raise ContractError('INVALID_GFORMULA_COHORT',f'INVALID_GFORMULA_COHORT: {exc}') from exc
     data.sort(key=lambda r:(r['subject_id'],r['period']))
     if not data: _err('INVALID_GFORMULA_COHORT','empty cohort')
-    last={}; terminal=set()
+    last={}; terminal=set();baseline={}
     for r in data:
         sid=r['subject_id'];k=r['period']
         if k!=last.get(sid,-1)+1 or sid in terminal: _err('INVALID_GFORMULA_COHORT','period gap, duplicate or post-terminal row')
+        if sid in last and any(r[c['name']]!=baseline[sid][c['name']] for c in p.get('baseline_covariates',[])):
+            _err('INVALID_GFORMULA_COHORT','baseline covariate must be time-invariant within subject')
+        baseline.setdefault(sid,r)
         last[sid]=k
         if r['event'] or r['censored']: terminal.add(sid)
     return data
 
-def _features(r,history,p,*,include_current=True):
-    x=[1.,float(r['period'])/p['followup_periods']]
+def _period_terms(k,p):
+    return [float(k==j) for j in range(1,p['followup_periods'])]
+
+def _features(r,history,p,*,include_current=True,include_biomarkers=True):
+    k=r['period'];x=[1.,*_period_terms(k,p)]
     x += [r[c['name']] for c in p.get('baseline_covariates',[])]
-    x += [r[c['name']] for c in p['time_varying_covariates']]
-    x += [history[-1]['treatment'] if history else 0.,sum(h['treatment'] for h in history)]
-    if include_current: x += [r['treatment']]
+    if include_biomarkers:
+        x += [r[c['name']] for c in p['time_varying_covariates']]
+        x += [history[-1][c['name']] if k>=1 else 0. for c in p['time_varying_covariates']]
+        x += [history[-2][c['name']] if k>=2 else 0. for c in p['time_varying_covariates'] if c.get('lag_order',1)==2]
+    previous=history[-1]['treatment'] if k>=1 else 0.
+    cumulative=sum(h['treatment'] for h in history)
+    x += [previous,cumulative]
+    if include_current:
+        x += [r['treatment'],cumulative+r['treatment']]
     return x
 
 def _outcome_features(r,history,p):
-    x=_features(r,history,p)
-    if p.get('model_specification',{}).get('omit_time_varying_from_hazard'):
-        start=2+len(p.get('baseline_covariates',[]));del x[start:start+len(p['time_varying_covariates'])]
+    return _features(r,history,p,include_biomarkers=not p.get('model_specification',{}).get('omit_time_varying_from_hazard',False))
+
+def _transition_features(cur,history,p,cov_index):
+    k=cur['period'];prev=history[-1]
+    x=[1.,*_period_terms(k,p)]
+    x += [cur[c['name']] for c in p.get('baseline_covariates',[])]
+    x += [cur[c['name']] for c in p['time_varying_covariates'][:cov_index]]
+    x += [prev[c['name']] for c in p['time_varying_covariates']]
+    x += [history[-2][c['name']] if k>=2 else 0. for c in p['time_varying_covariates'] if c.get('lag_order',1)==2]
+    prior=0. if p.get('model_specification',{}).get('omit_prior_treatment_from_transition') else prev['treatment']
+    x += [prior,sum(h['treatment'] for h in history)]
     return x
 
 def _fit(X,y,kind):
     X=np.asarray(X,float);y=np.asarray(y,float)
     if kind=='continuous':
-        b=np.linalg.lstsq(X,y,rcond=None)[0];sigma=float(np.std(y-X@b,ddof=min(X.shape[1],len(y)-1))) if len(y)>1 else 0.
+        b=np.linalg.lstsq(X,y,rcond=None)[0]
+        rank=np.linalg.matrix_rank(X)
+        sigma=float(np.sqrt(np.sum((y-X@b)**2)/max(len(y)-rank,1)))
         return b,sigma
     def fun(b):
-        z=X@b;return float(np.logaddexp(0,z).sum()-y@z+1e-5*(b@b)), X.T@(expit(z)-y)+2e-5*b
-    fit=minimize(fun,np.zeros(X.shape[1]),jac=True,method='L-BFGS-B');return fit.x,0.
+        z=X@b;p=expit(z);ridge=1e-6*np.dot(b[1:],b[1:])
+        loss=np.logaddexp(0,z).sum()-y@z+ridge
+        grad=X.T@(p-y);grad[1:]+=2e-6*b[1:]
+        return float(loss),grad
+    fit=minimize(fun,np.zeros(X.shape[1]),jac=True,method='L-BFGS-B')
+    return fit.x,0.
+
+def _multinomial_fit(X,y,codes):
+    from scipy.special import logsumexp
+    X=np.asarray(X,float);y=np.asarray(y,int);q=len(codes);width=X.shape[1]
+    targets=np.column_stack([y==code for code in codes]).astype(float)
+    def fun(flat):
+        beta=flat.reshape(q,width);eta=np.column_stack([np.zeros(len(X)),X@beta.T]);lse=logsumexp(eta,axis=1)
+        probs=np.exp(eta-lse[:,None])[:,1:]
+        loss=lse.sum()-np.sum(targets*(X@beta.T))+1e-6*np.sum(beta[:,1:]**2)
+        grad=(probs-targets).T@X;grad[:,1:]+=2e-6*beta[:,1:]
+        return float(loss),grad.ravel()
+    fitted=minimize(fun,np.zeros(q*width),jac=True,method='L-BFGS-B',options={'maxiter':500})
+    beta=fitted.x.reshape(q,width)
+    return {code:beta[j] for j,code in enumerate(codes)}
 
 def _model(data,p):
     by={}
-    for r in data: by.setdefault(r['subject_id'],[]).append(r)
+    for r in data:by.setdefault(r['subject_id'],[]).append(r)
     transition={}
-    for c in p['time_varying_covariates']:
+    for m,c in enumerate(p['time_varying_covariates']):
         X=[];y=[]
         for traj in by.values():
             for k in range(1,len(traj)):
-                prev=traj[k-1];cur=traj[k]
-                x=[1.,k/p['followup_periods']]+[cur[b['name']] for b in p.get('baseline_covariates',[])]+[prev[v['name']] for v in p['time_varying_covariates']]+[0. if p.get('model_specification',{}).get('omit_prior_treatment_from_transition') else prev['treatment'],sum(t['treatment'] for t in traj[:k])]
-                if c.get('lag_order',1)==2: x += [traj[max(0,k-2)][c['name']]]
-                X.append(x);y.append(cur[c['name']])
-        transition[c['name']]=_fit(X,y,c['kind']) if X else (np.zeros(4+len(p.get('baseline_covariates',[]))+len(p['time_varying_covariates'])+(c.get('lag_order',1)==2)),0.)
+                X.append(_transition_features(traj[k],traj[:k],p,m));y.append(traj[k][c['name']])
+        if not X:_err('INVALID_GFORMULA_COHORT','insufficient longitudinal transitions')
+        transition[c['name']]=_fit(X,y,c['kind'])
     X=[];A=[];H=[];Y=[]
     for traj in by.values():
         for k,r in enumerate(traj):
-            hist=traj[:k];X.append(_features(r,hist,p,include_current=False));A.append(r['treatment']);H.append(_outcome_features(r,hist,p));Y.append(r['event'])
+            hist=traj[:k];X.append(_features(r,hist,p,include_current=False));A.append(r['treatment'])
+            if not r['censored']:
+                H.append(_outcome_features(r,hist,p));Y.append(r['event'])
     propensity=_fit(X,A,'binary')[0]
     codes=[1]+p.get('outcome',{}).get('competing_event_codes',[])
-    hazards={code:_fit(H,[int(y==code) for y in Y],'binary')[0] for code in codes}
+    if not H:_err('INVALID_GFORMULA_COHORT','no uncensored outcome rows')
+    hazards={1:_fit(H,[int(y==1) for y in Y],'binary')[0]} if len(codes)==1 else _multinomial_fit(H,Y,codes)
     return transition,propensity,hazards
 
 def _regime(g,r,previous):
@@ -160,10 +217,22 @@ def _regime(g,r,previous):
     val=r[g['covariate']];hit=val>=g['threshold'] if g['operator']=='>=' else val<=g['threshold']
     return int(hit or (g.get('sustain_once_initiated',False) and previous))
 
+def _observed_adherence_probability(data,p,prop,g):
+    by={}
+    for r in data:by.setdefault(r['subject_id'],[]).append(r)
+    probabilities=[]
+    for traj in by.values():
+        for k,r in enumerate(traj):
+            if k and any(traj[j]['treatment']!=_regime(g,traj[j],traj[j-1]['treatment'] if j else 0) for j in range(k)):break
+            action=_regime(g,r,traj[k-1]['treatment'] if k else 0)
+            probability=float(expit(np.dot(_features(r,traj[:k],p,include_current=False),prop)))
+            probabilities.append(probability if action else 1-probability)
+    return float(np.quantile(probabilities,.005)) if probabilities else 0.
+
 def _simulate(data,p,models,g,seed):
     trans,prop,haz=models;K=p['followup_periods'];M=p.get('mc_size',10000);rng=np.random.default_rng(seed)
     baseline=[r for r in data if r['period']==0];chosen=rng.integers(0,len(baseline),M);cur=[dict(baseline[i]) for i in chosen];history=[[] for _ in range(M)]
-    S=np.ones(M);C=np.zeros(M);curve=[];min_prob=1.;extrap=np.zeros(M,bool)
+    S=np.ones(M);C=np.zeros(M);curve=[];min_prob=1. if g is None else _observed_adherence_probability(data,p,prop,g);extrap=np.zeros(M,bool)
     bounds={}
     for k in range(1,K):
         for c in p['time_varying_covariates']:
@@ -173,11 +242,10 @@ def _simulate(data,p,models,g,seed):
     for k in range(K):
         if k:
             for j,r in enumerate(cur):
-                prev=history[j][-1]
-                for c in p['time_varying_covariates']:
+                r['period']=k
+                for m,c in enumerate(p['time_varying_covariates']):
                     b,sigma=trans[c['name']]
-                    x=[1.,k/K]+[r[z['name']] for z in p.get('baseline_covariates',[])]+[prev[z['name']] for z in p['time_varying_covariates']]+[0. if p.get('model_specification',{}).get('omit_prior_treatment_from_transition') else prev['treatment'],sum(t['treatment'] for t in history[j])]
-                    if c.get('lag_order',1)==2: x += [history[j][max(0,k-2)][c['name']]]
+                    x=_transition_features(r,history[j],p,m)
                     value=float(np.dot(x,b))
                     r[c['name']]=float(rng.normal(value,sigma)) if c['kind']=='continuous' else int(rng.random()<expit(value))
                     if (k,c['name']) in bounds:
@@ -185,22 +253,62 @@ def _simulate(data,p,models,g,seed):
         for j,r in enumerate(cur):
             r['period']=k;prob=float(expit(np.dot(_features(r,history[j],p,include_current=False),prop)))
             u=rng.random();a=int(u<prob) if g is None else _regime(g,r,history[j][-1]['treatment'] if history[j] else 0)
-            if g is not None: min_prob=min(min_prob,prob if a else 1-prob)
             r['treatment']=a
-            h=np.array([expit(np.dot(_outcome_features(r,history[j],p),b)) for b in haz.values()]);h=h/(1+h.sum()) if len(h)>1 else np.clip(h,0.,1.-1e-12)
+            x=_outcome_features(r,history[j],p)
+            h=np.array([expit(np.dot(x,next(iter(haz.values()))))]) if len(haz)==1 else softmax(np.array([0.,*(np.dot(x,b) for b in haz.values())]))[1:]
+            if h.sum()>=1.:h=h*(1.-1e-12)/h.sum()
             C[j]+=S[j]*h[0];S[j]*=1-h.sum();history[j].append(dict(r))
         curve.append(float(C.mean()))
-    return curve,min_prob,float(extrap.mean())
+    return curve,min_prob,float(np.dot(extrap.astype(float),S)/max(S.sum(),1e-12))
 
 def _observed(data,p):
-    K=p['followup_periods'];risk=len({r['subject_id'] for r in data});surv=1.;cif=0.;curve=[];se=[]
-    for k in range(K):
-        rows=[r for r in data if r['period']==k];n=len(rows)
-        if n:
-            e=sum(r['event']==1 for r in rows);all_events=sum(r['event']!=0 for r in rows)
-            cif+=surv*e/n;surv*=1-all_events/n
-        curve.append(cif);se.append(math.sqrt(max(cif*(1-cif),1e-8)/max(risk,1)))
-    return curve,se
+    """Two-stage IPCW Aalen-Johansen CIF and subject influence-function SE."""
+    K=p['followup_periods'];by={}
+    for r in data:by.setdefault(r['subject_id'],[]).append(r)
+    ids=list(by);n0=len(ids);index={sid:i for i,sid in enumerate(ids)}
+    rows_by_period=[[r for r in data if r['period']==k] for k in range(K)]
+    within={};continuation={}
+    for k,rows in enumerate(rows_by_period):
+        if not rows:continue
+        X=[_outcome_features(r,by[r['subject_id']][:k],p) for r in rows]
+        y=[1-r['censored'] for r in rows]
+        within[k]=None if all(y) else _fit(X,y,'binary')[0]
+        if k<K-1:
+            survivors=[r for r in rows if r['censored']==0 and r['event']==0]
+            outcomes=[int(len(by[r['subject_id']])>k+1) for r in survivors]
+            if survivors:continuation[k]=None if all(outcomes) else _fit([_outcome_features(r,by[r['subject_id']][:k],p) for r in survivors],outcomes,'binary')[0]
+    enter=np.ones(n0);S=1.;cif=0.;psi_s=np.zeros(n0);psi_cif=np.zeros(n0);curve=[];ses=[]
+    codes=[1]+p.get('outcome',{}).get('competing_event_codes',[])
+    for k,rows in enumerate(rows_by_period):
+        if not rows:
+            curve.append(cif);ses.append(float(np.sqrt(np.sum(psi_cif**2))/n0));continue
+        uncensored=[];weights=[]
+        for r in rows:
+            if r['censored']:continue
+            i=index[r['subject_id']];x=_outcome_features(r,by[r['subject_id']][:k],p)
+            pi=1. if within.get(k) is None else float(expit(np.dot(x,within[k])))
+            w=enter[i]/max(pi,.01)
+            uncensored.append(r);weights.append(w)
+        if not weights:
+            curve.append(cif);ses.append(float(np.sqrt(np.sum(psi_cif**2))/n0));continue
+        denominator=sum(weights);hazards=[];influences=[]
+        for code in codes:
+            h=sum(w*(r['event']==code) for r,w in zip(uncensored,weights))/denominator
+            influence=np.zeros(n0)
+            for r,w in zip(uncensored,weights):
+                influence[index[r['subject_id']]]+=n0*w*((r['event']==code)-h)/denominator
+            hazards.append(h);influences.append(influence)
+        old_s=S;old_psi_s=psi_s.copy();h1=hazards[0]
+        cif+=old_s*h1;psi_cif+=h1*old_psi_s+old_s*influences[0]
+        S=old_s*(1-sum(hazards));psi_s=(1-sum(hazards))*old_psi_s-old_s*sum(influences)
+        curve.append(float(cif));ses.append(float(np.sqrt(np.sum(psi_cif**2))/n0))
+        if k<K-1:
+            for r,w in zip(uncensored,weights):
+                if r['event']!=0 or len(by[r['subject_id']])<=k+1:continue
+                x=_outcome_features(r,by[r['subject_id']][:k],p)
+                pi=1. if continuation.get(k) is None else float(expit(np.dot(x,continuation[k])))
+                enter[index[r['subject_id']]]=w/max(pi,.01)
+    return curve,ses
 
 def _followers(data,p,g):
     by={}
@@ -214,19 +322,27 @@ def _followers(data,p,g):
         counts.append(n)
     return counts
 
+SMALL_CELL = 'suppressed_small_cell'
+
 def _period_diagnostics(data,p):
     cells=[{'period':k,'treatment':a,'count':sum(r['period']==k and r['treatment']==a for r in data)} for k in range(p['followup_periods']) for a in (0,1)]
-    primary={j for j,c in enumerate(cells) if c['count']<5};comp=set();hidden=sum(cells[j]['count'] for j in primary)
-    if primary:
-        candidates=sorted((j for j,c in enumerate(cells) if c['count']>=5),key=lambda j:(0 if cells[j]['count']>=6 else 1,cells[j]['count'],j))
-        for j in candidates:
-            if comp and hidden>=len(primary)+5*len(comp)+1:break
-            comp.add(j);hidden+=cells[j]['count']
-    possible=bool(comp) and hidden>=len(primary)+5*len(comp)+1
-    for j in primary:cells[j]['count']='suppressed_primary'
-    for j in comp:cells[j]['count']='suppressed_complementary'
-    total=sum(1 for r in data if r['period']==0)
-    return {'period_treatment_cells':cells,'n_unique_subjects':'suppressed_complementary' if primary or any(cells[j]['period']==0 for j in comp) else total,'n_period_rows':'suppressed_complementary' if primary and not possible else len(data)}
+    hidden_periods={c['period'] for c in cells if c['count']<5}
+    if hidden_periods:
+        for cell in cells:
+            if cell['period'] in hidden_periods:cell['count']=SMALL_CELL
+    return {'period_treatment_cells':cells,
+            'n_unique_subjects':SMALL_CELL if hidden_periods else sum(r['period']==0 for r in data),
+            'n_period_rows':SMALL_CELL if hidden_periods else len(data)}
+
+def _needs_suppression(data,p):
+    if _period_diagnostics(data,p)['n_unique_subjects']==SMALL_CELL:return True
+    return any(any(x<5 for x in _followers(data,p,g)) for g in p['interventions'])
+
+def _suppress_counts(value):
+    if isinstance(value,dict):
+        return {k:([SMALL_CELL]*len(v) if k=='followers_per_period' and isinstance(v,list) else _suppress_counts(v)) for k,v in value.items()}
+    if isinstance(value,list):return [_suppress_counts(v) for v in value]
+    return value
 
 def _clinical_tiers(data,p):
     base=[c['name'] for c in p.get('baseline_covariates',[])];tv=[c['name'] for c in p['time_varying_covariates']];K=p['followup_periods'];result={}
@@ -250,8 +366,11 @@ def _dynamic_zero_support(data,p,g):
 
 def analyze_gformula(data,p,*,bootstrap=True):
     p=validate_gformula_protocol(p);models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
-    diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/se[i]} for i in range(len(nc))]
-    out={'status':'passed','gate_status':'passed','natural_course':diagnostics,'period_diagnostics':_period_diagnostics(data,p),'primary_time':p['followup_periods'],'estimates':None}
+    diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/max(se[i],1e-12)} for i in range(len(nc))]
+    suppressed=_needs_suppression(data,p)
+    period_diag=_period_diagnostics(data,p)
+    if suppressed:period_diag['n_unique_subjects']=SMALL_CELL;period_diag['n_period_rows']=SMALL_CELL
+    out={'status':'passed','gate_status':'passed','natural_course':diagnostics,'period_diagnostics':period_diag,'primary_time':p['followup_periods'],'estimates':None}
     if any(d['absolute_residual']>threshold or d['standardized_residual']>zlim for d in diagnostics):
         out.update(status='blocked',gate_status='blocked',error_code='NATURAL_COURSE_MISCALIBRATION_BLOCKED');return out
     regimes={}
@@ -259,7 +378,7 @@ def analyze_gformula(data,p,*,bootstrap=True):
         curve,minimum,extrap=_simulate(data,p,models,g,p.get('seed',42));followers=_followers(data,p,g)
         regimes[g['id']]={'cif_curve':curve,'risk':curve[-1],'followers_per_period':followers,'minimum_adherence_probability':minimum,'extrapolated_trajectory_fraction':extrap}
         if min(followers)<p.get('min_regime_followers_per_period',10) or _dynamic_zero_support(data,p,g) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
-            out.update(status='blocked',gate_status='blocked',error_code='DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED',support_diagnostics={name:{k:((['suppressed_complementary']*len(v) if any(x<5 for x in v) else v) if k=='followers_per_period' else v) for k,v in item.items() if k not in ('cif_curve','risk')} for name,item in regimes.items()});return out
+            out.update(status='blocked',gate_status='blocked',error_code='DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED',support_diagnostics={name:{k:v for k,v in item.items() if k not in ('cif_curve','risk')} for name,item in regimes.items()});return _suppress_counts(out) if suppressed else out
     ref=regimes[p['reference_regime_id']]['risk']
     for item in regimes.values():item['risk_difference']=item['risk']-ref;item['risk_ratio']=item['risk']/ref if ref else None
     if bootstrap:
@@ -278,11 +397,39 @@ def analyze_gformula(data,p,*,bootstrap=True):
     out['estimates']=regimes
     out['comparison_tiers']={**_clinical_tiers(data,p),'tier_3_parametric_gformula':regimes}
     out['limitations']='Synthetic teaching simulation only; model specification and g-null paradox limit interpretation. Not clinical prescribing evidence.'
-    return _safe_public(out)
+    return _safe_public(_suppress_counts(out) if suppressed else out)
+
+def _render_gformula_report(result,svg=None):
+    blocked=result['gate_status']=='blocked'
+    css='body{font-family:system-ui,sans-serif;max-width:980px;margin:2rem auto;color:#18334a;line-height:1.5}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #d5e1e8;padding:.55rem;text-align:left}th{background:#eef5f7}.red{background:#fee2e2;color:#991b1b;padding:1rem}.green{background:#dcfce7;color:#166534;padding:1rem}.note{background:#f1f5f9;padding:1rem}section{margin:1.5rem 0}svg{max-width:100%}'
+    tag='red' if blocked else 'green'
+    parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>参数化 g-formula 合成纵向推演</title><style>',css,'</style><main><h1>参数化 g-formula 合成纵向推演</h1><p class="note">仅用于完全合成数据方法学教学；参数模型设定与 g-null 悖论限制解释，不构成真实临床疗效证据或处方依据。</p>',f'<p class="{tag}">{"双门禁阻断：不输出反事实策略估计" if blocked else "自然病程校准与动态支撑门禁通过"}</p>']
+    parts.append('<section><h2>门禁 1 · 自然病程全期校准</h2><table><thead><tr><th>期末 t</th><th>观测 CIF</th><th>推演 CIF</th><th>绝对残差</th><th>标准化残差</th></tr></thead><tbody>')
+    for row in result['natural_course']:
+        parts.append('<tr>'+''.join(f'<td>{html.escape(str(row[key]))}</td>' for key in ('time','observed_cif','predicted_cif','absolute_residual','standardized_residual'))+'</tr>')
+    parts.append('</tbody></table></section><section><h2>门禁 2 · 动态正值性与外推</h2><table><thead><tr><th>策略</th><th>逐期遵循人数</th><th>条件遵循概率</th><th>生存加权外推比例</th></tr></thead><tbody>')
+    support=result.get('support_diagnostics') or result.get('estimates') or {}
+    for name,row in support.items():
+        parts.append('<tr><td>'+html.escape(str(name))+'</td>'+''.join('<td>'+html.escape(str(row.get(key)))+'</td>' for key in ('followers_per_period','minimum_adherence_probability','extrapolated_trajectory_fraction'))+'</tr>')
+    if not support:parts.append('<tr><td colspan="4">自然病程门禁先行阻断，未发布策略支撑诊断。</td></tr>')
+    parts.append('</tbody></table></section>')
+    if not blocked:
+        tiers=result['comparison_tiers'];parts.append('<section><h2>临床三阶对比</h2><table><thead><tr><th>层级</th><th>持续给药风险</th><th>从不给药风险</th><th>风险差</th></tr></thead><tbody>')
+        for key,label in (('tier_1_naive_baseline','第一阶 · 朴素基线调整'),('tier_2_conventional_time_varying','第二阶 · 传统时变回归')):
+            row=tiers[key];parts.append('<tr><td>'+label+'</td>'+''.join(f'<td>{row[v]:.6f}</td>' for v in ('always_treat_risk','never_treat_risk','risk_difference'))+'</tr>')
+        parts.append('</tbody></table><h3>第三阶 · 参数化 g-formula 策略边际风险</h3><table><thead><tr><th>策略</th><th>末期 CIF</th><th>风险差</th><th>风险比</th><th>95% Bootstrap CI (RD)</th></tr></thead><tbody>')
+        for name,row in result['estimates'].items():
+            ci=row.get('bootstrap_95_ci',{}).get('risk_difference');parts.append('<tr><td>'+html.escape(name)+'</td>'+''.join(f'<td>{row[key]:.6f}</td>' for key in ('risk','risk_difference','risk_ratio'))+'<td>'+html.escape(str(ci))+'</td></tr>')
+        parts.append('</tbody></table>')
+        if svg:parts.append('<figure>'+svg+'<figcaption>各策略 1..K 期累计发生率</figcaption></figure>')
+        parts.append('</section>')
+    parts.append('</main></html>')
+    return _safe_public(''.join(parts))
 
 def run_gformula(protocol_path,cohort_path,out):
     _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p);check_destination(Path(out));data=read_gformula_cohort(Path(cohort_path),p);result=analyze_gformula(data,p)
     out=Path(out);out.mkdir();(out/'gformula_natural_course.json').write_bytes(json_bytes(_safe_public({k:v for k,v in result.items() if k not in ('estimates','comparison_tiers')})))
+    svg=None
     if result['estimates'] is not None:
         (out/'gformula_estimates.json').write_bytes(json_bytes(_safe_public({**result['estimates'],'comparison_tiers':result.get('comparison_tiers')})))
         paths=[]
@@ -292,55 +439,84 @@ def run_gformula(protocol_path,cohort_path,out):
             paths.append(f'<polyline fill="none" stroke="{palette[i]}" stroke-width="2" points="{coords}"/>')
         svg='<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">'+''.join(paths)+'</svg>'
         (out/'gformula_cif_curves.svg').write_text(_safe_public(svg),encoding='utf-8')
-    body=html.escape(str(_safe_public(result))); banner='<h1 style="color:#b91c1c">GATE BLOCKED</h1>' if result['gate_status']=='blocked' else '<h1 style="color:#166534">GATE PASSED</h1>'; report='<!doctype html><title>G-formula diagnostics</title>'+banner+'<pre>'+body+'</pre>'; (out/'gformula_report.html').write_text(_safe_public(report),encoding='utf-8')
+    report=_render_gformula_report(result,svg if result['estimates'] is not None else None)
+    (out/'gformula_report.html').write_text(report,encoding='utf-8')
     if result['gate_status']=='blocked':
         code=result['error_code'];raise GateBlockedError(code,f'{code}: statistical gate blocked')
     return result,0
 
+def _dgp_hazards(marker,a,lag1,lag2,has_comp):
+    eta1=-3+.9*marker-.55*a+.2*lag1+.1*lag2
+    if not has_comp:return expit(eta1),None
+    probs=softmax(np.stack([np.zeros_like(eta1),eta1,-4+.2*marker],axis=0),axis=0)
+    return probs[1],probs[2]
+
 def generate_synthetic_gformula_cohort(protocol_path:Path,seed:int,cases:int,out:Path):
-    """Generate deterministic treatment-confounder feedback trajectories."""
+    """Generate deterministic longitudinal treatment-confounder feedback trajectories."""
     _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p)
     if type(seed) is not int or not 0<=seed<2**32 or type(cases) is not int or not 100<=cases<=20000:_err('INVALID_GFORMULA_PROTOCOL','invalid seed or cases')
     check_destination(Path(out));rng=np.random.default_rng(seed)
     base=p.get('baseline_covariates',[]);cov=p['time_varying_covariates'];names=['subject_id','period','treatment','event','censored']+[c['name'] for c in base+cov]
-    rows=[];comp=p.get('outcome',{}).get('competing_event_codes',[])
+    rows=[];comp=p.get('outcome',{}).get('competing_event_codes',[]);K=p['followup_periods']
     for i in range(cases):
         v={c['name']:int(rng.random()<.5) for c in base}
         l={c['name']:(int(rng.random()<.5) if c['kind']=='binary' else float(rng.normal(.7,.5))) for c in cov}
-        last=0
-        for k in range(p['followup_periods']):
+        history=[];last_a=0
+        for k in range(K):
             marker=l[cov[0]['name']]
-            a=int(rng.random()<expit(-.5+1.1*marker+.2*last))
-            event=int(rng.random()<expit(-3+.9*marker-.55*a))
-            if not event and comp and rng.random()<.015:event=int(comp[0])
-            censored=int(not event and rng.random()<.01)
+            lag1=history[-1][cov[0]['name']] if k and cov[0].get('lag_order',1)==2 else 0.
+            lag2=history[-2][cov[0]['name']] if k>=2 and cov[0].get('lag_order',1)==2 else 0.
+            a=int(rng.random()<expit(-.5+1.1*marker+.2*last_a+.15*lag1))
+            p1,p2=_dgp_hazards(marker,a,lag1,lag2,bool(comp))
+            censored=int(rng.random()<.01)
+            u=rng.random();event=0 if censored else (1 if u<p1 else (int(comp[0]) if p2 is not None and u<p1+p2 else 0))
             r={'subject_id':f'SYN-{i:06d}','period':k,'treatment':a,'event':event,'censored':censored,**v,**l};rows.append(r)
             if event or censored:break
+            next_l={}
             for c in cov:
-                name=c['name']
-                if c['kind']=='binary':l[name]=int(rng.random()<expit(-.3+1.1*l[name]-.9*a))
-                else:l[name]=float(.35+.65*l[name]-.8*a+rng.normal(0,.35))
-            last=a
+                name=c['name'];old=l[name]
+                lag_two=history[-1][name] if k>=1 and c.get('lag_order',1)==2 else 0.
+                contemporaneous=.1*sum(next_l.values())
+                if c['kind']=='binary':next_l[name]=int(rng.random()<expit(-.3+1.1*old-.9*a+.2*lag_two+contemporaneous))
+                else:next_l[name]=float(.35+.65*old-.4*a+.15*lag_two+contemporaneous+rng.normal(0,.35))
+            history.append(dict(r));l=next_l;last_a=a
     with Path(out).open('w',encoding='utf-8',newline='') as f:
         writer=csv.DictWriter(f,fieldnames=names,lineterminator='\n');writer.writeheader();writer.writerows(rows)
     return {'status':'generated','case_count':cases,'period_rows':len(rows)}
 
 def structural_oracle(p:dict,*,cases:int=200000,seed:int=7001):
-    """Independent large-sample known-DGP risk under each deterministic strategy."""
+    """Independent vectorized oracle using the exact synthetic structural equations."""
     p=validate_gformula_protocol(p)
     if type(cases) is not int or cases<200000:_err('INVALID_GFORMULA_PROTOCOL','oracle requires at least 200000 cases')
     rng=np.random.default_rng(seed);cov=p['time_varying_covariates'];K=p['followup_periods'];out={}
-    base_marker=rng.normal(.7,.5,cases);noise=rng.normal(size=(K,cases));event_u=rng.random((K,cases));comp_u=rng.random((K,cases))
+    initial={c['name']:(rng.binomial(1,.5,cases).astype(float) if c['kind']=='binary' else rng.normal(.7,.5,cases)) for c in cov}
+    transition_u={(k,c['name']):rng.random(cases) for k in range(1,K) for c in cov if c['kind']=='binary'}
+    transition_z={(k,c['name']):rng.normal(size=cases) for k in range(1,K) for c in cov if c['kind']=='continuous'}
+    event_u=rng.random((K,cases));comp=bool(p.get('outcome',{}).get('competing_event_codes'))
     for g in p['interventions']:
-        marker=base_marker.copy();survive=np.ones(cases,bool);cif=np.zeros(K);prior=np.zeros(cases,int)
+        state={name:values.copy() for name,values in initial.items()};hist=[];survive=np.ones(cases,bool);cif=np.zeros(K);prior=np.zeros(cases,int)
         for k in range(K):
+            marker=state[cov[0]['name']]
             if g['type']=='always_treat':a=np.ones(cases,int)
             elif g['type']=='never_treat':a=np.zeros(cases,int)
             else:
-                hit=marker>=g['threshold'] if g['operator']=='>=' else marker<=g['threshold'];a=np.asarray(hit|(g.get('sustain_once_initiated',False)&(prior==1)),int)
-            event=(event_u[k]<expit(-3+.9*marker-.55*a))&survive
-            other=(comp_u[k]<.015)&survive&~event if p.get('outcome',{}).get('competing_event_codes') else np.zeros(cases,bool)
-            cif[k]=((~survive & False)|event).sum() /cases+(cif[k-1] if k else 0)
-            survive &=~event&~other;marker=.35+.65*marker-.8*a+.35*noise[k];prior=a
+                val=state[g['covariate']];hit=val>=g['threshold'] if g['operator']=='>=' else val<=g['threshold']
+                a=np.asarray(hit|(g.get('sustain_once_initiated',False)&(prior==1)),int)
+            lag1=hist[-1][cov[0]['name']] if k and cov[0].get('lag_order',1)==2 else 0.
+            lag2=hist[-2][cov[0]['name']] if k>=2 and cov[0].get('lag_order',1)==2 else 0.
+            p1,p2=_dgp_hazards(marker,a,lag1,lag2,comp)
+            event=(event_u[k]<p1)&survive
+            other=(event_u[k]>=p1)&(event_u[k]<p1+p2)&survive if comp else np.zeros(cases,bool)
+            cif[k]=(cif[k-1] if k else 0)+event.mean()
+            survive &=~event&~other
+            if k<K-1:
+                new={}
+                for c in cov:
+                    name=c['name'];old=state[name]
+                    lag_two=hist[-1][name] if k>=1 and c.get('lag_order',1)==2 else 0.
+                    contemporaneous=.1*sum(new.values()) if new else 0.
+                    if c['kind']=='binary':new[name]=(transition_u[k+1,name]<expit(-.3+1.1*old-.9*a+.2*lag_two+contemporaneous)).astype(float)
+                    else:new[name]=.35+.65*old-.4*a+.15*lag_two+contemporaneous+.35*transition_z[k+1,name]
+                hist.append({**state,'treatment':a});state=new;prior=a
         out[g['id']]=cif.tolist()
     return out
