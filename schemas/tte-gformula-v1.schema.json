@@ -49,6 +49,11 @@
     "data_mode": {
       "const": "synthetic_only"
     },
+    "dgp_censoring_probability": {
+      "maximum": 0.5,
+      "minimum": 0,
+      "type": "number"
+    },
     "followup_periods": {
       "maximum": 24,
       "minimum": 2,

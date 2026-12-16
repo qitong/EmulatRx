@@ -45,6 +45,8 @@ def validate_gformula_protocol(p):
     for name,lo,hi,default in [('min_regime_followers_per_period',5,50,10),('min_conditional_adherence_prob',.005,.10,.01),('max_extrapolated_trajectory_fraction',0,.10,.05)]:
         x=p.get(name,default)
         if not is_strict_number(x) or not lo<=x<=hi or (name.startswith('min_regime') and type(x) is not int): _err('INVALID_GFORMULA_PROTOCOL',f'invalid {name}')
+    dgp_censor=p.get('dgp_censoring_probability',.01)
+    if not is_strict_number(dgp_censor) or not 0<=dgp_censor<=.5:_err('INVALID_GFORMULA_PROTOCOL','invalid synthetic censoring probability')
     for name,lo,hi,default in [('mc_size',2000,50000,10000),('bootstrap_iterations',40,500,100),('seed',0,2**32-1,42)]:
         x=p.get(name,default)
         if type(x) is not int or not lo<=x<=hi: _err('INVALID_GFORMULA_PROTOCOL',f'invalid {name}')
@@ -468,7 +470,7 @@ def generate_synthetic_gformula_cohort(protocol_path:Path,seed:int,cases:int,out
             lag2=history[-2][cov[0]['name']] if k>=2 and cov[0].get('lag_order',1)==2 else 0.
             a=int(rng.random()<expit(-.5+1.1*marker+.2*last_a+.15*lag1))
             p1,p2=_dgp_hazards(marker,a,lag1,lag2,bool(comp))
-            censored=int(rng.random()<.01)
+            censored=int(rng.random()<p.get('dgp_censoring_probability',.01))
             u=rng.random();event=0 if censored else (1 if u<p1 else (int(comp[0]) if p2 is not None and u<p1+p2 else 0))
             r={'subject_id':f'SYN-{i:06d}','period':k,'treatment':a,'event':event,'censored':censored,**v,**l};rows.append(r)
             if event or censored:break

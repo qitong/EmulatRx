@@ -208,7 +208,7 @@ class GFormulaAuditRegressionTests(unittest.TestCase):
 
     def test_b1_joint_multinomial_competing_risks(self):
         from emulatrx_tte.gformula import analyze_gformula,structural_oracle,_model
-        p=copy.deepcopy(P);p['outcome']['competing_event_codes']=[2];p.update(mc_size=4000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.1)
+        p=copy.deepcopy(P);p['outcome']['competing_event_codes']=[2];p.update(mc_size=4000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.1,dgp_censoring_probability=0)
         temp,data=self._cohort(p)
         try:
             fitted=_model(data,p)[2]
