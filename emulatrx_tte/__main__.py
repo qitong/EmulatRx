@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 from ._common import (
@@ -84,7 +85,7 @@ def _assert_cli_cohort_syn_ids(cohort_path: Path) -> None:
                     )
                 for col_idx, col_label in matched_id_cols:
                     val = str(row[col_idx]).strip()
-                    if not val.startswith("SYN-") or len(val) <= 4:
+                    if not re.fullmatch(r"SYN-[A-Za-z0-9_-]+", val):
                         raise ContractError(
                             "SYNTHETIC_INSTANCE_ONLY",
                             f"纯合成隔离实例拒绝非 SYN-* 受试者标识（列 {col_label}: {val!r}）。",
@@ -141,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tc = subparsers.add_parser(
         "tipping-contour",
-        help="Compute model-free analytical Ding & VanderWeele 2D (RR_UD, RR_UY) tipping-point contour JSON/SVG (S1-Slice 1)",
+        help="Compute Ding & VanderWeele 2D (RR_UD, RR_UY) tipping-point contour JSON/SVG with optional baseline covariate benchmarks (S1-Slice 2)",
     )
     tc.add_argument("--rr", type=float, default=None)
     tc.add_argument("--ci-low", type=float, default=None)
@@ -150,6 +151,10 @@ def main(argv: list[str] | None = None) -> int:
     tc.add_argument("--measure-label", default=None)
     tc.add_argument("--horizon-days", type=float, default=None)
     tc.add_argument("--run-dir", type=Path, default=None)
+    tc.add_argument("--benchmarks-json", type=Path, default=None)
+    tc.add_argument("--cohort", type=Path, default=None)
+    tc.add_argument("--protocol", type=Path, default=None)
+    tc.add_argument("--no-benchmarks", action="store_true", default=False)
     tc.add_argument("--out-json", type=Path, default=None)
     tc.add_argument("--out-svg", type=Path, default=None)
 
@@ -397,25 +402,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 0
         elif args.command == "tipping-contour":
-            if synth_only and args.run_dir is not None and args.run_dir.is_dir() and not args.run_dir.is_symlink():
-                for rel_ing in ("ingest_manifest.json", "bundle/ingest_manifest.json"):
-                    ing_cand = args.run_dir / rel_ing
-                    if ing_cand.is_file() and not ing_cand.is_symlink():
-                        _assert_cli_ingest_manifest_syn(ing_cand)
-                for rel_csv in (
-                    "cohort.csv",
-                    "cohort/cohort.csv",
-                    "screen/eligible_cohort.csv",
-                    "standardized_cohort.csv",
-                    "bundle/standardized_cohort.csv",
-                    "bundle/cohort.csv",
-                    "weighted_cohort.csv",
-                    "diagnostics/weighted_cohort.csv",
-                    "bundle/weighted_cohort.csv",
-                ):
-                    csv_cand = args.run_dir / rel_csv
-                    if csv_cand.is_file() and not csv_cand.is_symlink():
-                        _assert_cli_cohort_syn_ids(csv_cand)
+            if synth_only:
+                if args.cohort is not None:
+                    _assert_cli_cohort_syn_ids(args.cohort)
+                if args.run_dir is not None and args.run_dir.is_dir() and not args.run_dir.is_symlink():
+                    for rel_ing in ("ingest_manifest.json", "bundle/ingest_manifest.json"):
+                        ing_cand = args.run_dir / rel_ing
+                        if ing_cand.is_file() and not ing_cand.is_symlink():
+                            _assert_cli_ingest_manifest_syn(ing_cand)
+                    for rel_csv in (
+                        "cohort.csv",
+                        "cohort/cohort.csv",
+                        "screen/eligible_cohort.csv",
+                        "standardized_cohort.csv",
+                        "bundle/standardized_cohort.csv",
+                        "bundle/cohort.csv",
+                        "weighted_cohort.csv",
+                        "diagnostics/weighted_cohort.csv",
+                        "bundle/weighted_cohort.csv",
+                    ):
+                        csv_cand = args.run_dir / rel_csv
+                        if csv_cand.is_file() and not csv_cand.is_symlink():
+                            _assert_cli_cohort_syn_ids(csv_cand)
             result = tipping_contour_command(
                 rr=args.rr,
                 ci_low=args.ci_low,
@@ -424,6 +432,10 @@ def main(argv: list[str] | None = None) -> int:
                 measure_label=args.measure_label,
                 horizon_days=args.horizon_days,
                 run_dir=args.run_dir,
+                benchmarks_json=args.benchmarks_json,
+                cohort_csv=args.cohort,
+                protocol_json=args.protocol,
+                no_benchmarks=bool(args.no_benchmarks),
                 out_json=args.out_json,
                 out_svg=args.out_svg,
             )
