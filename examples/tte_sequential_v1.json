@@ -1,0 +1,10 @@
+{
+  "data_mode": "synthetic_only",
+  "enrollment_periods": 12,
+  "trial_followup_periods": 4,
+  "weighting": "overlap",
+  "estimand": "ITT",
+  "covariates": {"baseline_risk": {"assessed_period_offset": 0}},
+  "period_eligibility": {},
+  "outcome": {"surveillance_dependency": "hard_clinical_event", "competing_event_codes": []}
+}

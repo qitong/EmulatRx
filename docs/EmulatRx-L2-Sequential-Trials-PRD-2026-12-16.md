@@ -1,0 +1,15 @@
+一眼摘要：逐期序贯目标试验仅接受 SYN-* 完全合成纵向队列。
+一眼摘要：每个可入组期重新确认洗脱、在险与期初协变量，主要区间按唯一主体聚类。
+一眼摘要：缺失预指定检出偏倚阈值或统计门禁失败时阻断效应输出。
+
+# EmulatRx-L2 Sequential Trials
+
+The protocol schema is `schemas/tte-sequential-v1.schema.json`; a 12-origin example is `examples/tte_sequential_v1.json`. `data_mode` must be `synthetic_only`. CLI commands `validate-sequential-protocol`, `synth-sequential`, and `run-sequential` validate the protocol, produce a seeded synthetic person-period CSV, and estimate the stacked trial contrast.
+
+Each source CSV row is one `(subject_id, period)` observation. Required columns are a recognized `SYN-*` subject ID, nonnegative integer `period`, binary `treatment`, nonnegative integer `event`, and binary `censored`; `visit_observed` is needed for an asymptomatic visit-detected endpoint. Source rows are sorted by `(subject_id, period)` before stacking. Eligibility at each origin checks prior event, loss to follow-up, treatment washout, declared covariate assessment offsets, and period-specific rules. Follow-up is aligned to the trial origin. The analysis supports `itt` and `per_protocol`; the latter artificially censors deviations and applies stabilized longitudinal adherence and retention weights.
+
+The three comparison tiers are the naive ever-versus-never risk and adjusted trial `m=0` result; an unclustered pooled reference; and the full sequential estimator. The full model uses overlap or period-stabilized inverse propensity weighting, pooled discrete-time cause-specific hazards (including competing events), standardized primary-event CIFs, risk difference, and risk ratio. Its primary 95% interval uses a subject-level joint-score sandwich including propensity, outcome, longitudinal weight, and standardization equations. Subject-block bootstrap resamples complete trajectories and refits all models. `evaluate_sequential_coverage_mc` simulates at least 200 independent cohorts and reports clustered and naive empirical coverage against the fixed binomial tolerance.
+
+The fixed safety gates are unique-subject arm ESS at least 30, at least 10 primary events, propensity scores inside the configured epsilon, pre-truncation weight at most 20, candidate clipped fraction at most 2%, and weighted absolute SMD at most 0.10, unless a stricter allowed protocol value is set. `outcome.surveillance_dependency` is mandatory. A visit-detected endpoint must explicitly set `max_visit_rate_ratio` in `(1,3]`; missing visit information or excessive imbalance blocks effects. A hard clinical endpoint with visit-rate ratio above 1.25 remains estimable and displays an amber warning.
+
+Output artifacts contain aggregates only: `sequential_diagnostics.json`, `sequential_estimates.json`, `sequential_cif_comparison.svg`, and `sequential_report.html`. On a statistical block only diagnostics and a red-banner report are released. The REST endpoint is `POST /api/v1/tte/sequential/run-synthetic`; MCP exposes `run_sequential_target_trials`. Both use the tenant-scoped runner, private run storage, SHA-256 artifact manifest, and synthetic-volume verifier. CLI contract failures exit 2 and statistical blocks exit 3.

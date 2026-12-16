@@ -23,7 +23,7 @@ from emulatrx_tte import (
     search_candidate_rcts,
     verify_and_enrich_target_rct,
 )
-from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES
+from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES, is_sequential_trials_enabled
 from emulatrx_tte.ccw import run_ccw_synthetic_pipeline, validate_ccw_protocol_dict
 from emulatrx_tte.cohort_ingest import detect_missing_clinical_semantics, ingest_user_cohort
 from emulatrx_tte.diagnostics import diagnose_cohort
@@ -78,6 +78,7 @@ CANONICAL_TOOLS = (
     "diagnose_tte_feasibility",
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
+    "run_sequential_target_trials",
     "get_tte_run_status",
     "get_tte_artifact_manifest",
     "acknowledge_tte_handback",
@@ -98,6 +99,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-protocol-v1",
     "emulatrx://schemas/tte-ccw-v1",
     "emulatrx://schemas/tte-benchmark-v1",
+    "emulatrx://schemas/tte-sequential-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -169,7 +171,7 @@ def _remediation(failures: list[dict], *, is_ccw: bool = False) -> list[dict]:
 
 
 def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: list[Path] | None = None) -> None:
-    """Register core tools, including aggregate-only subgroup HTE, aliases and resources."""
+    """Register core TTE and subgroup tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
     register_subgroup_hte_tool(mcp, runner)
 
@@ -1446,6 +1448,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             )
         return {"run_id": status["run_id"], "gate_status": status["gate_status"], "state": status["state"], "run_type": "grace_period_ccw", "engine_status": result.get("status")}
 
+    @mcp.tool(description="Run synthetic-only sequential target trials and persist aggregate artifacts.")
+    def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
+        return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv)
+
     def _status_payload(run_id: str) -> dict:
         status = runner.get(run_id)
         state = status.get("state")
@@ -1467,12 +1473,20 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def get_tte_run_status(run_id: str) -> dict:
         return _status_payload(run_id)
 
+    def _sequential_read_guard(run_id: str) -> None:
+        root = runner._path(run_id)
+        status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
+        if status.get("kind") == "sequential_trials" and not is_sequential_trials_enabled():
+            raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled")
+
     @mcp.tool(description="List every allowed run artifact with its full byte count and SHA-256 for Agent verification.")
     def get_tte_artifact_manifest(run_id: str) -> dict:
+        _sequential_read_guard(run_id)
         return runner.artifact_manifest(run_id)
 
     @mcp.tool(description="Declare that the Agent saved and verified a complete manifest; retries are idempotent.")
     def acknowledge_tte_handback(run_id: str, manifest_sha256: str, client_saved_confirmed: bool, verified_artifacts: list[dict] | None = None, client_note: str = "") -> dict:
+        _sequential_read_guard(run_id)
         return runner.acknowledge_handback(run_id, manifest_sha256=manifest_sha256, client_saved_confirmed=client_saved_confirmed, verified_artifacts=verified_artifacts, client_note=client_note)
 
     @mcp.tool(description="Legacy alias of get_tte_run_status that also returns the bounded run payload.")
@@ -1508,6 +1522,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             return root / "ccw_estimates.json", "grace_period_ccw"
         if kind == "synthetic_tte":
             return root / "estimates" / "estimates.json", "static_or_landmark"
+        if kind == "sequential_trials":
+            _sequential_read_guard(run_id)
+            return root / "sequential_estimates.json", "sequential_trials"
         return root / "bundle" / "estimates.json", "static_or_landmark"
 
     @mcp.tool(description="Return the clinician-facing 3-tier summary. Blocked runs omit point estimates.")
@@ -1515,6 +1532,19 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
+        if kind == "sequential_trials":
+            _sequential_read_guard(run_id)
+            diagnostics_path = runner._assert_run_artifact_contained(root, root / "sequential_diagnostics.json")
+            diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8")) if diagnostics_path.is_file() else {}
+            estimates_path = runner._assert_run_artifact_contained(root, root / "sequential_estimates.json")
+            passed = status.get("gate_status") == "passed" and estimates_path.is_file()
+            estimates = json.loads(estimates_path.read_text(encoding="utf-8")) if passed else None
+            return {"run_id": run_id, "user_namespace": status.get("user_namespace") or "default",
+                    "run_type": "sequential_trials", "project_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                    "gate_status": "passed" if passed else "blocked", "diagnostics": diagnostics,
+                    "estimates": estimates, "comparison_tiers": estimates.get("comparison_tiers") if estimates else None,
+                    "surveillance_diagnostics": diagnostics.get("surveillance_diagnostics"),
+                    "methodology_notes": "Synthetic-only sequential target trials; subject-clustered joint-score sandwich inference and period-aligned surveillance gates."}
         project_mode = status.get("project_mode") or SOURCE_MODE_SYNTHETIC_ONLY
         run_type = "grace_period_ccw" if kind == "grace_period_ccw" else "static_or_landmark"
         if project_mode == SOURCE_MODE_USER_COHORT:
@@ -1577,6 +1607,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         }
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
+        if status.get("kind") == "sequential_trials": _sequential_read_guard(run_id)
         err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
         if (
             not isinstance(artifact_name, str)
@@ -1646,6 +1677,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
+        _sequential_read_guard(run_id)
         path = _artifact_file(run_id, artifact_name)
         name = str(path.relative_to(runner._path(run_id)))
         return runner.read_artifact_snapshot(run_id, name, artifact_name=artifact_name, mode=mode, offset=offset, limit=limit)
@@ -1665,6 +1697,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-benchmark-v1", mime_type="application/schema+json")
     def tte_benchmark_schema() -> str:
         return _read_repo_text("schemas", "tte-benchmark-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-sequential-v1", mime_type="application/schema+json")
+    def tte_sequential_schema() -> str:
+        return _read_repo_text("schemas", "tte-sequential-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:

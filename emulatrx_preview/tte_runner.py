@@ -64,6 +64,7 @@ from emulatrx_tte.subgroup_hte import (
 )
 from emulatrx_tte._common import (
     ContractError,
+    GateBlockedError,
     MAX_USER_COHORT_BYTES,
     SOURCE_MODE_SIMULATED_COHORT,
     SOURCE_MODE_SYNTHETIC_ONLY,
@@ -3276,6 +3277,55 @@ class TTERunner:
             user_namespace=ns,
         )
 
+    def run_sequential_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
+        """Run a verified SYN-only longitudinal analysis, then publish aggregate artifacts atomically."""
+        from emulatrx_tte.sequential_trials import read_person_period, run_sequential, synth_sequential, validate_sequential_protocol
+
+        validate_sequential_protocol(protocol)
+        if type(seed) is not int or not 0 <= seed < 2**32 or type(cases) is not int or not 100 <= cases <= 20000:
+            raise ContractError("INVALID_SEQUENTIAL_PROTOCOL", "seed or cases outside supported range")
+        if cohort_csv is not None and (not isinstance(cohort_csv, str) or len(cohort_csv.encode("utf-8")) > 2_000_000):
+            raise ContractError("INVALID_SEQUENTIAL_COHORT", "cohort_csv must be a UTF-8 CSV under 2 MB")
+        with tempfile.TemporaryDirectory(prefix="emulatrx-sequential-") as tmp:
+            temp = Path(tmp)
+            protocol_path = temp / "protocol.json"
+            _atomic_write_bytes(protocol_path, _bytes(protocol))
+            cohort_path = temp / "cohort.csv"
+            if cohort_csv is None:
+                synth_sequential(protocol_path, seed, cases, cohort_path)
+            else:
+                cohort_path.write_text(cohort_csv, encoding="utf-8")
+            verified_data = read_person_period(cohort_path, protocol)
+            verified_case_count = len({row["subject_id"] for row in verified_data})
+            output = temp / "output"
+            blocked = None
+            try:
+                run_sequential(protocol_path, cohort_path, output)
+            except GateBlockedError as exc:
+                blocked = exc
+            ns = self._namespace()
+            now = self._now_utc_iso()
+            with self._tenant_lock(ns, shared=False):
+                self._enforce_protected_quota_before_create(ns)
+                run_id, dest = self._allocate_run_dir(ns)
+                try:
+                    status = {"run_id": run_id, "user_namespace": ns, "state": "adopting", "kind": "sequential_trials", "project_mode": "synthetic_only", "source_mode": "synthetic_only", "gate_status": "blocked" if blocked else "passed", "stage": "adopting", "seed": seed, "case_count": verified_case_count, "queued_utc": now, "started_utc": now}
+                    self._write_status(dest, status)
+                    for source in output.iterdir():
+                        target = self._assert_run_artifact_contained(dest, dest / source.name)
+                        _atomic_write_bytes(target, source.read_bytes())
+                    names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
+                    manifest = {"source_mode": "synthetic_only", "output_paths": names, "output_sha256": {name: _sha256(dest / name) for name in names}}
+                    _atomic_write_bytes(dest / "run_manifest.json", _bytes(manifest))
+                    status.update(state="blocked" if blocked else "completed", stage="blocked" if blocked else "completed", finished_utc=self._monotonic_terminal_utc_iso(status))
+                    self._write_status(dest, status)
+                    if is_synthetic_instance_only():
+                        verify_synthetic_run_dir(dest)
+                except Exception:
+                    shutil.rmtree(dest)
+                    raise
+            return {**status, "error_code": blocked.code if blocked else None, "available_artifacts": self.artifacts(run_id)}
+
     def adopt_ccw_directory(
         self,
         source: Path,
@@ -4672,6 +4722,15 @@ class TTERunner:
                 if ccw_est.get("tipping_point_sensitivity") is not None:
                     ccw_out["tipping_point_sensitivity"] = ccw_est["tipping_point_sensitivity"]
             return ccw_out
+        if kind == "sequential_trials":
+            from emulatrx_tte._common import is_sequential_trials_enabled
+            if not is_sequential_trials_enabled():
+                raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
+            result = {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
+            result["diagnostics"] = json.loads((path / "sequential_diagnostics.json").read_text(encoding="utf-8"))
+            if status.get("gate_status") == "passed":
+                result["estimates"] = json.loads((path / "sequential_estimates.json").read_text(encoding="utf-8"))
+            return result
         if kind == "synthetic_tte":
             diagnostic = json.loads((path / "diagnostics" / "diagnostics_summary.json").read_text(encoding="utf-8"))
             _, screening_attrition = _csv_rows(path / "screen" / "eligibility_attrition.csv", limit=30)
@@ -4784,6 +4843,14 @@ class TTERunner:
                 "curves/naive_cif_curves.csv",
             ]
             names.append("benchmark_result.json")
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
+        if kind == "sequential_trials":
+            from emulatrx_tte._common import is_sequential_trials_enabled
+            if not is_sequential_trials_enabled():
+                raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
+            names = ["status.json", "run_manifest.json", "sequential_diagnostics.json", "sequential_report.html"]
+            if status.get("gate_status") == "passed":
+                names += ["sequential_estimates.json", "sequential_cif_comparison.svg"]
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "synthetic_tte":
             names = [
@@ -5144,6 +5211,10 @@ class TTERunner:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
         ns = self._namespace()
         with self._tenant_lock(ns, shared=True):
+            from emulatrx_tte._common import is_sequential_trials_enabled
+            run_status = self._status(self._path(run_id))
+            if run_status.get("kind") == "sequential_trials" and not is_sequential_trials_enabled():
+                raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
             resolved = self.artifact_path(run_id, name)
             self._assert_contained(resolved)
             raw_bytes = resolved.read_bytes()
@@ -5154,6 +5225,12 @@ class TTERunner:
         """Atomically read or render ``clinician_executive_dossier.html`` under the per-tenant dual lock."""
         ns = self._namespace()
         with self._tenant_lock(ns, shared=True):
+            status = self._status(self._path(run_id))
+            if status.get("kind") == "sequential_trials":
+                from emulatrx_tte._common import is_sequential_trials_enabled
+                if not is_sequential_trials_enabled():
+                    raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
+                return self.artifact_path(run_id, "sequential_report.html").read_text(encoding="utf-8")
             assert_executive_dossier_enabled()
             result = self.get(run_id)
             if result["state"] not in ("completed", "blocked"):
