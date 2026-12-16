@@ -23,7 +23,7 @@ from emulatrx_tte import (
     search_candidate_rcts,
     verify_and_enrich_target_rct,
 )
-from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES, is_sequential_trials_enabled
+from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES, is_sequential_trials_enabled, is_gformula_enabled
 from emulatrx_tte.ccw import run_ccw_synthetic_pipeline, validate_ccw_protocol_dict
 from emulatrx_tte.cohort_ingest import detect_missing_clinical_semantics, ingest_user_cohort
 from emulatrx_tte.diagnostics import diagnose_cohort
@@ -79,6 +79,7 @@ CANONICAL_TOOLS = (
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
     "run_sequential_target_trials",
+    "run_gformula_synthetic",
     "get_tte_run_status",
     "get_tte_artifact_manifest",
     "acknowledge_tte_handback",
@@ -100,6 +101,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-ccw-v1",
     "emulatrx://schemas/tte-benchmark-v1",
     "emulatrx://schemas/tte-sequential-v1",
+    "emulatrx://schemas/tte-gformula-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -1452,6 +1454,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv)
 
+    @mcp.tool(description="Run synthetic-only longitudinal parametric g-formula and persist aggregate artifacts.")
+    def run_gformula_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
+        return runner.run_gformula_synthetic(protocol,seed=seed,cases=cases,cohort_csv=cohort_csv)
+
     def _status_payload(run_id: str) -> dict:
         status = runner.get(run_id)
         state = status.get("state")
@@ -1476,6 +1482,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def _sequential_read_guard(run_id: str) -> None:
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
+        if status.get("kind") == "gformula" and not is_gformula_enabled():
+            raise ContractError("GFORMULA_DISABLED", "GFORMULA_DISABLED: module disabled")
         if status.get("kind") == "sequential_trials" and not is_sequential_trials_enabled():
             raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled")
 
@@ -1522,6 +1530,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             return root / "ccw_estimates.json", "grace_period_ccw"
         if kind == "synthetic_tte":
             return root / "estimates" / "estimates.json", "static_or_landmark"
+        if kind == "gformula":
+            _sequential_read_guard(run_id)
+            return root / "gformula_estimates.json", "gformula"
         if kind == "sequential_trials":
             _sequential_read_guard(run_id)
             return root / "sequential_estimates.json", "sequential_trials"
@@ -1532,6 +1543,14 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
+        if kind == "gformula":
+            _sequential_read_guard(run_id)
+            diagnostics_path=runner._assert_run_artifact_contained(root,root/'gformula_natural_course.json')
+            diagnostics=json.loads(diagnostics_path.read_text(encoding='utf-8')) if diagnostics_path.is_file() else {}
+            estimates_path=runner._assert_run_artifact_contained(root,root/'gformula_estimates.json')
+            passed=status.get('gate_status')=='passed' and estimates_path.is_file()
+            estimates=json.loads(estimates_path.read_text(encoding='utf-8')) if passed else None
+            return {'run_id':run_id,'user_namespace':status.get('user_namespace') or 'default','run_type':'gformula','project_mode':SOURCE_MODE_SYNTHETIC_ONLY,'gate_status':'passed' if passed else 'blocked','diagnostics':diagnostics,'estimates':estimates,'comparison_tiers':estimates.get('comparison_tiers') if passed else None,'methodology_notes':'Synthetic-only parametric g-formula; not clinical evidence.'}
         if kind == "sequential_trials":
             _sequential_read_guard(run_id)
             diagnostics_path = runner._assert_run_artifact_contained(root, root / "sequential_diagnostics.json")
@@ -1701,6 +1720,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-sequential-v1", mime_type="application/schema+json")
     def tte_sequential_schema() -> str:
         return _read_repo_text("schemas", "tte-sequential-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-gformula-v1", mime_type="application/schema+json")
+    def tte_gformula_schema() -> str:
+        return _read_repo_text("schemas", "tte-gformula-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:

@@ -256,7 +256,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | --- | --- | --- |
 | CLI | `python -m emulatrx_tte validate-sequential-protocol --protocol <json>`；`synth-sequential --protocol <json> --seed <int> --cases <int> --out <csv>`；`run-sequential --protocol <json> --cohort <csv> --out <new-directory>` | 本地命令；协议与队列错误 `exit 2`，统计门禁 `exit 3`。只接收 `data_mode: synthetic_only`、12 种 ID 别名均为 `SYN-*` 的合成数据。 |
 | REST | `POST /api/v1/tte/sequential/run-synthetic`，JSON 包含 `protocol`、可选 `seed` / `cases` / `cohort_csv`；`GET /runs/{run_id}`、`GET /runs/{run_id}/report[?download=1]`、`GET /runs/{run_id}/artifacts/{name:path}` | 浏览器 Web 路由使用 HTTP Basic；REST API 接受绑定用户命名空间的 `Authorization: Bearer <token>` 与可选匹配的 `X-EmulatRx-User`，也接受受限于 `default` 命名空间的 Web Basic。用户令牌不能读取其他租户。报告和下载始终按租户锁读取并核验完整路径段不含软链。 |
-| MCP | stdio：`python -m emulatrx_tte mcp-serve`；HTTP：`POST /mcp` 的 `run_sequential_target_trials`、`get_tte_run_status`、`get_tte_result_summary`、`get_tte_artifact_manifest`、`export_tte_artifact`、`acknowledge_tte_handback` | HTTP MCP 只接受 Bearer；`X-EmulatRx-User` 必须匹配凭证绑定命名空间。stdio 为本地进程。只读协议资源 `emulatrx://schemas/tte-sequential-v1` 同时在两种传输注册。当前共 **20 个规范工具、6 个兼容别名、7 项只读资源**；L2 运行工具受 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS` 控制。 |
+| MCP | stdio：`python -m emulatrx_tte mcp-serve`；HTTP：`POST /mcp` 的 `run_sequential_target_trials`、`get_tte_run_status`、`get_tte_result_summary`、`get_tte_artifact_manifest`、`export_tte_artifact`、`acknowledge_tte_handback` | HTTP MCP 只接受 Bearer；`X-EmulatRx-User` 必须匹配凭证绑定命名空间。stdio 为本地进程。只读协议资源 `emulatrx://schemas/tte-sequential-v1` 同时在两种传输注册。当前共 **21 个规范工具、6 个兼容别名、8 项只读资源**；L2 运行工具受 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS` 控制。 |
 
 成功运行将 `sequential_diagnostics.json`、`sequential_estimates.json`、`sequential_cif_comparison.svg`、`sequential_report.html` 纳入 Scope-A `run_manifest.json` SHA-256 白名单；客户端核对每个字节数与摘要后执行 ACK。统计门禁阻断时只发布聚合诊断与红灯报告，`get_tte_result_summary` 的 `estimates` 为 `null`，且不写反事实曲线或效应估计。关闭 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0` 时，运行、摘要、导出、清单、ACK、Web 报告与下载均返回机器码 `SEQUENTIAL_TRIALS_DISABLED`。
 
@@ -272,3 +272,15 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | CLI `exit 3` / 运行状态 `blocked` | `SEQUENTIAL_POSITIVITY_VIOLATION`、`SEQUENTIAL_SPARSE_EFFECTIVE_SAMPLE`、`SEQUENTIAL_INSUFFICIENT_EVENTS`、`WEIGHT_EXPLOSION_BLOCKED`、`COVARIATE_IMBALANCE_BLOCKED`、`SURVEILLANCE_BIAS_UNIDENTIFIABLE_OR_EXCEEDED`、`SEQUENTIAL_INFERENCE_UNSTABLE` | 只发布已有聚合诊断和熔断报告。默认双臂主体级 ESS ≥30、主事件 ≥10、正值性 `1e-4`、原始稳定化权重 ≤20、超过软上限比例 ≤2%、`|SMD|` ≤0.10。无症状检测依赖终点按预指定整体检测率比硬阻断；硬临床终点检测强度比 >1.25 亮警示徽章。 |
 
 公开 `period_diagnostics` 同步遮蔽 `<5` 的计数与 ESS，并按确定性最小同伴计数进行互补遮蔽，使总数相减不能恢复单个稀疏单元。SVG 只使用十六进制色值，全部 JSON、SVG、HTML 产物均先执行递归主体令牌与逐行键扫描。
+
+## Synthetic longitudinal parametric g-formula (L3)
+
+L3 accepts only `data_mode: synthetic_only` and `SYN-*` subject identifiers in all 12 recognized case-insensitive ID aliases. The protocol requires a finite, prespecified `calibration_gate.max_abs_natural_course_cif_residual` in `(0, 0.15]`; there is no default. Analysis compares naive baseline-only and conventional time-varying regressions with marginal g-formula strategy CIF, risk difference and risk ratio. All periods undergo natural-course calibration and dynamic positivity checks before counterfactual estimates are released. Outputs are synthetic teaching artifacts, not clinical evidence or prescribing advice; parametric model misspecification and the g-null paradox remain limitations.
+
+| Surface | Entry and authorization | Contract |
+| --- | --- | --- |
+| CLI | `validate-gformula-protocol --protocol`; `synth-gformula --protocol --seed --cases --out`; `run-gformula --protocol --cohort --out` | Local process. Protocol/cohort errors exit 2; calibration or support gate exits 3. |
+| REST/Web | `POST /api/v1/tte/gformula/run-synthetic` with `protocol`, optional `seed`, `cases`, `cohort_csv`; `GET /runs/{run_id}`, `/runs/{run_id}/report`, `/runs/{run_id}/artifacts/{name:path}` | Same HTTP Basic and namespace-bound Bearer authentication as other TTE routes. Tenant lock and symlink containment apply. |
+| MCP | `run_gformula_synthetic`, `get_tte_result_summary`, artifact/status/handback tools; resource `emulatrx://schemas/tte-gformula-v1` | MCP Bearer authentication. Blocked summaries contain diagnostics and no strategy estimates. |
+
+`EMULATRX_ENABLE_GFORMULA=0` blocks run and artifact read entrances with `GFORMULA_DISABLED` (CLI exit 2, HTTP 503). `GFORMULA_SYNTHETIC_ONLY` maps to CLI exit 2 / HTTP 403. `ROW_LEVEL_DATA_PROHIBITED`, `FUTURE_COVARIATE_PROHIBITED`, `INVALID_GFORMULA_PROTOCOL`, `INVALID_GFORMULA_COHORT`, and `MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD` map to CLI exit 2 / HTTP 422. `NATURAL_COURSE_MISCALIBRATION_BLOCKED` and `DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED` map to CLI exit 3 and a blocked run with diagnostics only. The MCP registry now has 21 canonical tools, 6 aliases and 8 resources.

@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "baseline_covariates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "assessed_period_offset": {
+            "maximum": 0,
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "assessed_period_offset"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "bootstrap_iterations": {
+      "maximum": 500,
+      "minimum": 40,
+      "type": "integer"
+    },
+    "calibration_gate": {
+      "additionalProperties": false,
+      "properties": {
+        "max_abs_natural_course_cif_residual": {
+          "exclusiveMinimum": 0,
+          "maximum": 0.15,
+          "type": "number"
+        },
+        "max_standardized_cif_z": {
+          "maximum": 4,
+          "minimum": 2,
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_abs_natural_course_cif_residual"
+      ],
+      "type": "object"
+    },
+    "data_mode": {
+      "const": "synthetic_only"
+    },
+    "followup_periods": {
+      "maximum": 24,
+      "minimum": 2,
+      "type": "integer"
+    },
+    "interventions": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "covariate": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "operator": {
+            "enum": [
+              ">=",
+              "<="
+            ]
+          },
+          "sustain_once_initiated": {
+            "type": "boolean"
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "always_treat",
+              "never_treat",
+              "threshold_dynamic"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "type"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4,
+      "minItems": 2,
+      "type": "array"
+    },
+    "max_extrapolated_trajectory_fraction": {
+      "maximum": 0.1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "mc_size": {
+      "maximum": 50000,
+      "minimum": 2000,
+      "type": "integer"
+    },
+    "min_conditional_adherence_prob": {
+      "maximum": 0.1,
+      "minimum": 0.005,
+      "type": "number"
+    },
+    "min_regime_followers_per_period": {
+      "maximum": 50,
+      "minimum": 5,
+      "type": "integer"
+    },
+    "model_specification": {
+      "additionalProperties": false,
+      "properties": {
+        "omit_prior_treatment_from_transition": {
+          "type": "boolean"
+        },
+        "omit_time_varying_from_hazard": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "outcome": {
+      "additionalProperties": false,
+      "properties": {
+        "competing_event_codes": {
+          "items": {
+            "minimum": 2,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "reference_regime_id": {
+      "type": "string"
+    },
+    "seed": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "time_varying_covariates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "binary",
+              "continuous"
+            ]
+          },
+          "lag_order": {
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "data_mode",
+    "followup_periods",
+    "time_varying_covariates",
+    "interventions",
+    "reference_regime_id",
+    "calibration_gate"
+  ],
+  "title": "Synthetic longitudinal parametric g-formula protocol",
+  "type": "object"
+}

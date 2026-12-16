@@ -1,0 +1,42 @@
+{
+  "baseline_covariates": [
+    {
+      "assessed_period_offset": 0,
+      "name": "baseline_risk"
+    }
+  ],
+  "calibration_gate": {
+    "max_abs_natural_course_cif_residual": 0.1
+  },
+  "data_mode": "synthetic_only",
+  "followup_periods": 3,
+  "interventions": [
+    {
+      "id": "always",
+      "type": "always_treat"
+    },
+    {
+      "id": "never",
+      "type": "never_treat"
+    },
+    {
+      "covariate": "biomarker",
+      "id": "threshold",
+      "operator": ">=",
+      "threshold": 0.5,
+      "type": "threshold_dynamic"
+    }
+  ],
+  "max_extrapolated_trajectory_fraction": 0.1,
+  "outcome": {
+    "competing_event_codes": []
+  },
+  "reference_regime_id": "never",
+  "time_varying_covariates": [
+    {
+      "kind": "continuous",
+      "lag_order": 1,
+      "name": "biomarker"
+    }
+  ]
+}

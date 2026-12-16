@@ -392,3 +392,10 @@ def validate_synthetic_instance_env(
                 f"SYNTHETIC_ISOLATION_VIOLATION: forbidden host or port {host!r} in EMULATRX_ALLOWED_HOSTS"
             )
 
+
+
+def is_gformula_enabled(env: dict[str, str] | None = None) -> bool:
+    try:
+        return parse_strict_bool_env("EMULATRX_ENABLE_GFORMULA", default=True, env=env)
+    except RuntimeError as exc:
+        raise ContractError("GFORMULA_DISABLED", f"GFORMULA_DISABLED: {exc}") from exc

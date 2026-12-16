@@ -17,6 +17,8 @@ COPY scripts/preflight_synthetic_isolated_preview.py ./scripts/preflight_synthet
 COPY examples/tte_preview_v1.json ./examples/tte_preview_v1.json
 COPY examples/tte_grace_period_ccw_v1.json ./examples/tte_grace_period_ccw_v1.json
 COPY examples/tte_sequential_v1.json ./examples/tte_sequential_v1.json
+COPY examples/tte_gformula_v1.json ./examples/tte_gformula_v1.json
+COPY schemas/tte-gformula-v1.schema.json ./schemas/tte-gformula-v1.schema.json
 COPY schemas ./schemas
 USER 10001:10001
 EXPOSE 8000
