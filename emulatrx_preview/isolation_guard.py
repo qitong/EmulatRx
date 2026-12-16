@@ -530,6 +530,8 @@ def inspect_synthetic_run_dir(
             "clinician_executive_dossier.html",
             "tipping_point_contour.json",
             "tipping_point_contour.svg",
+            "subgroup_hte.json",
+            "subgroup_hte.svg",
             "audit_report.md",
             "estimates.json",
             "cif_curves.csv",

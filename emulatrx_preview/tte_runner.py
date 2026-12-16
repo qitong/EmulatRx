@@ -59,6 +59,9 @@ from emulatrx_tte import (
     write_protocol_documents_to_dir,
 )
 from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
+from emulatrx_tte.subgroup_hte import (
+    analyze_subgroup_hte, assert_subgroup_hte_enabled, is_subgroup_hte_enabled, render_subgroup_svg,
+)
 from emulatrx_tte._common import (
     ContractError,
     MAX_USER_COHORT_BYTES,
@@ -4218,6 +4221,16 @@ class TTERunner:
                     est_manifest = json.loads((path / "estimates" / "run_manifest.json").read_text(encoding="utf-8"))
                     if est_manifest["diagnostics_manifest_sha256"] != _sha256(path / "diagnostics" / "run_manifest.json"):
                         raise RuntimeError("estimate diagnostic lineage mismatch")
+                    if protocol.get("prespecified_subgroups") and is_subgroup_hte_enabled():
+                        advance("subgroup_hte")
+                        hte_result = analyze_subgroup_hte(
+                            protocol, eligible_file, data_mode=SOURCE_MODE_SYNTHETIC_ONLY,
+                            overall_gate_passed=True, seed=status["seed"],
+                            bootstrap_iterations=max(20, min(100, status["bootstrap_iterations"])),
+                        )
+                        hte_svg = render_subgroup_svg(hte_result)
+                        _atomic_write_bytes(path / "subgroup_hte.json", _bytes(hte_result))
+                        _atomic_write_bytes(path / "subgroup_hte.svg", hte_svg.encode("utf-8"))
             advance("artifact_audit")
             write_protocol_documents_to_dir(path, protocol)
             if status["gate_status"] == "passed":
@@ -4275,6 +4288,7 @@ class TTERunner:
                 **base_manifest,
                 "output_paths": sorted(out_sha),
                 "output_sha256": out_sha,
+                "output_bytes": {name: (path / name).stat().st_size for name in ("subgroup_hte.json", "subgroup_hte.svg") if (path / name).is_file()},
                 "run_at_utc": finished_utc,
             }
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(manifest))
@@ -4747,6 +4761,8 @@ class TTERunner:
         kind = status.get("kind", "synthetic_tte")
         dossier_on = is_executive_dossier_enabled()
         tipping_on = is_tipping_contour_enabled()
+        subgroup_on = (is_subgroup_hte_enabled() and status.get("state") == "completed"
+                       and status.get("gate_status") == "passed")
         if kind == "grace_period_ccw":
             names = [
                 "status.json",
@@ -4776,6 +4792,7 @@ class TTERunner:
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
                 *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
+                *(["subgroup_hte.json", "subgroup_hte.svg"] if subgroup_on else []),
                 "report.html",
                 "audit_report.md",
                 "estimates.json",
@@ -5058,6 +5075,8 @@ class TTERunner:
             name = EXECUTIVE_DOSSIER_FILENAME
         if name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
+        if name in ("subgroup_hte.json", "subgroup_hte.svg"):
+            assert_subgroup_hte_enabled()
         candidate = run_dir / name
         resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):

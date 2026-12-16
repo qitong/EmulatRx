@@ -627,7 +627,8 @@ def _build_structured_sections(
         disp_map = ingest_meta.get("covariate_display_labels") or {}
         for idx, cov in enumerate(normalized.get("covariates") or [], start=1):
             cname = cov["name"]
-            ctype_zh = "连续型 (continuous)" if cov["type"] == "continuous" else "二分类/独热指标 (binary)"
+            ctype_zh = {"continuous": "连续型 (continuous)", "binary": "二分类/独热指标 (binary)",
+                        "categorical": "多分类变量 (categorical)"}[cov["type"]]
             label = disp_map.get(cname) or cov.get("description") or cname
             if cov.get("description") and disp_map.get(cname) and cov["description"] != disp_map[cname]:
                 label = f"{disp_map[cname]} — {cov['description']}"

@@ -280,6 +280,10 @@ def generate_synthetic_cohort(
             noise = rng.standard_normal(cases)
             rho = 0.30 if j > 0 else 0.0
             X[:, j] = rho * latent + math.sqrt(1.0 - rho * rho) * noise
+        elif spec["type"] == "categorical":
+            # Three stable levels retain an ordinal numeric DGP score while
+            # exercising the string-category propensity/diagnostic path.
+            X[:, j] = np.digitize(latent + rng.standard_normal(cases), [-0.5, 0.5])
         else:
             p_bin = expit(-0.35 + 0.55 * latent + (0.25 * X[:, 0] if j > 0 else 0.0))
             X[:, j] = (rng.uniform(size=cases) < p_bin).astype(np.float64)
@@ -394,6 +398,8 @@ def generate_synthetic_cohort(
             label = protocol["simulation_or_data_label"]
             for i in range(cases):
                 cov_formatted = [
+                    ("level_a", "level_b", "level_c")[int(X[i, j])]
+                    if cov_specs[j]["type"] == "categorical" else
                     str(int(X[i, j])) if cov_specs[j]["type"] == "binary" else f"{X[i, j]:.8f}"
                     for j in range(num_covs)
                 ]

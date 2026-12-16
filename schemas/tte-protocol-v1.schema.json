@@ -219,7 +219,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["continuous", "binary"]
+            "enum": ["continuous", "binary", "categorical"]
           },
           "assessed_day_offset": {
             "type": "integer"
@@ -227,6 +227,26 @@
           "description": {
             "type": "string"
           }
+        }
+      }
+    },
+    "prespecified_subgroups": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["variable", "label", "kind"],
+        "properties": {
+          "variable": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+          "label": {"type": "string", "minLength": 1},
+          "kind": {"enum": ["binary", "categorical", "continuous_cutpoint"]},
+          "cutpoint": {"type": "number"},
+          "cutpoints": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"type": "number"}},
+          "assessed_day_offset": {"type": "number", "maximum": 0},
+          "measurement_offset": {"type": "number", "maximum": 0},
+          "time_offset": {"type": "number", "maximum": 0},
+          "role": {"const": "baseline_covariate"}
         }
       }
     },
