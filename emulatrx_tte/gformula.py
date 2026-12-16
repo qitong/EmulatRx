@@ -239,6 +239,15 @@ def _clinical_tiers(data,p):
     result['tier_2_conventional_time_varying']['bias_mechanism']='Adjusting post-treatment biomarkers can block mediated effects and induce collider stratification; this is an associational teaching contrast.'
     return result
 
+def _dynamic_zero_support(data,p,g):
+    if g['type']!='threshold_dynamic':return False
+    for k in range(p['followup_periods']):
+        at_risk=[r for r in data if r['period']==k]
+        for branch in (False,True):
+            stratum=[r for r in at_risk if ((r[g['covariate']]>=g['threshold']) if g['operator']=='>=' else (r[g['covariate']]<=g['threshold']))==branch]
+            if stratum and not any(r['treatment']==int(branch) for r in stratum):return True
+    return False
+
 def analyze_gformula(data,p,*,bootstrap=True):
     p=validate_gformula_protocol(p);models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
     diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/se[i]} for i in range(len(nc))]
@@ -249,7 +258,7 @@ def analyze_gformula(data,p,*,bootstrap=True):
     for g in p['interventions']:
         curve,minimum,extrap=_simulate(data,p,models,g,p.get('seed',42));followers=_followers(data,p,g)
         regimes[g['id']]={'cif_curve':curve,'risk':curve[-1],'followers_per_period':followers,'minimum_adherence_probability':minimum,'extrapolated_trajectory_fraction':extrap}
-        if min(followers)<p.get('min_regime_followers_per_period',10) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
+        if min(followers)<p.get('min_regime_followers_per_period',10) or _dynamic_zero_support(data,p,g) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
             out.update(status='blocked',gate_status='blocked',error_code='DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED',support_diagnostics={name:{k:((['suppressed_complementary']*len(v) if any(x<5 for x in v) else v) if k=='followers_per_period' else v) for k,v in item.items() if k not in ('cif_curve','risk')} for name,item in regimes.items()});return out
     ref=regimes[p['reference_regime_id']]['risk']
     for item in regimes.values():item['risk_difference']=item['risk']-ref;item['risk_ratio']=item['risk']/ref if ref else None

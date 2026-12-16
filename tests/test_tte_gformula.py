@@ -147,13 +147,22 @@ class GFormulaGateMatrixTests(unittest.TestCase):
     def test_syn_l3_03_adherence_and_extrapolation(self):
         from unittest.mock import patch
         from emulatrx_tte import gformula as gf
-        p=copy.deepcopy(P);p.update(mc_size=2000,bootstrap_iterations=40)
+        p=copy.deepcopy(P);p.update(mc_size=2000,bootstrap_iterations=40,max_extrapolated_trajectory_fraction=.05)
         data=[{'subject_id':f'SYN-{i}','period':k,'treatment':i%2,'event':0,'censored':0,'baseline_risk':0.,'biomarker':.5} for i in range(100) for k in range(3)]
         for adherence,extrap in [(0.001,0.),(1.,.06)]:
             with patch.object(gf,'_model',return_value=None),patch.object(gf,'_observed',return_value=([.1,.2,.3],[.1]*3)),patch.object(gf,'_simulate',side_effect=[([.1,.2,.3],1.,0.),([.1,.2,.3],adherence,extrap)]):
                 result=gf.analyze_gformula(data,p,bootstrap=False)
             self.assertEqual(result['error_code'],'DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED')
             self.assertIsNone(result['estimates'])
+
+    def test_syn_l3_03_dynamic_history_stratum_zero(self):
+        from emulatrx_tte.gformula import _dynamic_zero_support
+        g=P['interventions'][2]
+        rows=[]
+        for k in range(3):
+            rows += [{'period':k,'biomarker':1.,'treatment':0} for _ in range(12)]
+            rows += [{'period':k,'biomarker':0.,'treatment':0} for _ in range(12)]
+        self.assertTrue(_dynamic_zero_support(rows,P,g))
 
     def test_syn_l3_04_future_and_small_cell(self):
         from emulatrx_tte.gformula import _period_diagnostics
