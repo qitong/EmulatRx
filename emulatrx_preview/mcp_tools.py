@@ -1561,7 +1561,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             estimates_path=runner._assert_run_artifact_contained(root,root/'ltmle_estimates.json')
             passed=status.get('gate_status')=='passed' and estimates_path.is_file()
             estimates=json.loads(estimates_path.read_text(encoding='utf-8')) if passed else None
-            return {'run_id':run_id,'user_namespace':status.get('user_namespace') or 'default','run_type':'ltmle','project_mode':SOURCE_MODE_SYNTHETIC_ONLY,'gate_status':'passed' if passed else 'blocked','diagnostics':diagnostics,'estimates':estimates,'methodology_notes':'Synthetic-only parametric g-formula; not clinical evidence.'}
+            return {'run_id':run_id,'user_namespace':status.get('user_namespace') or 'default','run_type':'ltmle','project_mode':SOURCE_MODE_SYNTHETIC_ONLY,'gate_status':'passed' if passed else 'blocked','diagnostics':diagnostics,'estimates':estimates,'methodology_notes':diagnostics.get('limitations')}
         if kind == "gformula":
             _sequential_read_guard(run_id)
             diagnostics_path=runner._assert_run_artifact_contained(root,root/'gformula_natural_course.json')

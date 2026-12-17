@@ -14,9 +14,12 @@ class LTMLEPositivityBlocked(GateBlockedError):
     """Raised after aggregate-only support artifacts are published."""
 
 
-NOTICE = ('LTMLE 在序贯可交换性、纵向动态正值性及至少一组序贯 nuisance 模型（Q 或 g）正确时具有大样本渐近一致性；'
-          '有限样本 N 不保证精确零偏倚，两组同时失配时同样有偏。g-formula 与 LTMLE 估计分歧仅提示模型设定敏感性或经验正值性脆弱，'
-          '须核查逐期自然病程残差与累积权重分布，不能单凭差值唯一归因。纯合成方法学教学，不构成临床疗效或处方依据。')
+LIMITATIONS = [
+    'LTMLE 在序贯可交换性、纵向动态正值性及至少一组序贯 nuisance 模型（Q 或 g）正确时具有大样本渐近一致性；有限样本 N 不保证精确零偏倚，两组同时失配时同样有偏。',
+    'g-formula 与 LTMLE 估计分歧仅提示模型设定敏感性或经验正值性脆弱，须核查逐期自然病程残差与累积权重分布，不能单凭差值唯一归因。',
+    '纯合成方法学教学，不构成临床疗效或处方依据。',
+]
+NOTICE = ''.join(LIMITATIONS)
 
 def _err(code, detail):
     raise ContractError(code, f'{code}: {detail}')
@@ -122,8 +125,14 @@ def analyze_ltmle(data,p,*,bootstrap=False,_compare=True,_ignore_gate=False):
         support[regime['id']]={'followers_per_period':follow,'min_period_ess':min(ess),'minimum_conditional_adherence_probability':minimum,'max_observed_cumulative_ipw':maxweight if np.isfinite(maxweight) else 'infinite'}
         if min(follow)<gate.get('min_regime_followers_per_period',10) or minimum<gate.get('min_conditional_adherence_prob',.01) or not np.isfinite(maxweight) or maxweight>gate['max_cumulative_ipw'] or min(ess)<gate.get('min_effective_sample_size',30.):blocked=True
     suppressed=gf._needs_suppression(data,{**p,'min_regime_followers_per_period':10})
-    diagnostics={'gate_status':'blocked' if blocked else 'passed','support_diagnostics':support,'period_diagnostics':gf._period_diagnostics(data,p),'limitations':NOTICE}
-    if suppressed:diagnostics=gf._suppress_counts(diagnostics);diagnostics['period_diagnostics']['n_unique_subjects']=gf.SMALL_CELL;diagnostics['period_diagnostics']['n_period_rows']=gf.SMALL_CELL
+    diagnostics={'gate_status':'blocked' if blocked else 'passed','support_diagnostics':support,'period_diagnostics':gf._period_diagnostics(data,p),'limitations':LIMITATIONS}
+    if suppressed:
+        diagnostics=gf._suppress_counts(diagnostics)
+        diagnostics['period_diagnostics']['n_unique_subjects']=gf.SMALL_CELL
+        diagnostics['period_diagnostics']['n_period_rows']=gf.SMALL_CELL
+        for regime_support in diagnostics['support_diagnostics'].values():
+            for metric in ('min_period_ess','max_observed_cumulative_ipw','minimum_conditional_adherence_probability'):
+                regime_support[metric]=gf.SMALL_CELL
     if blocked and not _ignore_gate:
         diagnostics['error_code']='DYNAMIC_POSITIVITY_OR_CUMULATIVE_WEIGHT_BLOCKED'
         return {'diagnostics':diagnostics,'estimates':None}
@@ -212,7 +221,7 @@ def run_ltmle(protocol_path,cohort_path,out):
     data=read_ltmle_cohort(cohort_path,p);result=analyze_ltmle(data,p,bootstrap=True)
     out=Path(out);out.mkdir();(out/'ltmle_diagnostics.json').write_bytes(json_bytes(result['diagnostics']))
     if result['estimates'] is not None:
-        (out/'ltmle_estimates.json').write_bytes(json_bytes(result['estimates']))
+        (out/'ltmle_estimates.json').write_bytes(json_bytes({**result['estimates'],'limitations':LIMITATIONS}))
         colors=['#167d9d','#d66a39','#7265a7','#34835d'];curves=[]
         for idx,(name,item) in enumerate(result['estimates'].items()):
             for method,values,dash in [('LTMLE',item['cif_curve'],''),('g-formula',result['diagnostics'].get('gformula_cif_curves',{}).get(name), ' stroke-dasharray="5 3"')]:

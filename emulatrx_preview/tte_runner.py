@@ -4801,6 +4801,9 @@ class TTERunner:
             from emulatrx_tte._common import is_ltmle_enabled
             if not is_ltmle_enabled():
                 raise ContractError("LTMLE_DISABLED", "LTMLE_DISABLED: module disabled")
+            for name in ('ltmle_vs_gformula_cif.svg','ltmle_report.html','clinician_executive_dossier.html'):
+                candidate=path/name
+                if os.path.lexists(candidate):self._assert_run_artifact_contained(path,candidate)
             result={**status,"available_artifacts":self.artifacts(run_id,_status_override=status)}
             result['diagnostics']=json.loads(self._assert_run_artifact_contained(path,path/'ltmle_diagnostics.json').read_text(encoding='utf-8'))
             if status.get('gate_status')=='passed':result['estimates']=json.loads(self._assert_run_artifact_contained(path,path/'ltmle_estimates.json').read_text(encoding='utf-8'))
