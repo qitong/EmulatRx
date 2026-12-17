@@ -117,6 +117,7 @@ class LTMLEAcceptanceTests(unittest.TestCase):
         p=copy.deepcopy(self.p);p['baseline_covariates'][0]['name']='Period';cases.append((p,'INVALID_LTMLE_PROTOCOL'))
         p=copy.deepcopy(self.p);p['time_varying_covariates'][0]['name']='BASELINE_RISK';cases.append((p,'INVALID_LTMLE_PROTOCOL'))
         p=copy.deepcopy(self.p);p['baseline_covariates'][0]['assessed_period_offset']=1;cases.append((p,'FUTURE_COVARIATE_PROHIBITED'))
+        p=copy.deepcopy(self.p);p['interventions'][2]['covariate']='lead_biomarker';cases.append((p,'FUTURE_COVARIATE_PROHIBITED'))
         p=copy.deepcopy(self.p);p['title']='SYN-_ABC';cases.append((p,'ROW_LEVEL_DATA_PROHIBITED'))
         for p,code in cases:
             with self.subTest(code=code,p=p),self.assertRaises(ContractError) as cm:validate_ltmle_protocol(p)

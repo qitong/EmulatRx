@@ -39,6 +39,9 @@ def validate_ltmle_protocol(p):
     for c in p.get('baseline_covariates',[])+p.get('time_varying_covariates',[]):
         if isinstance(c,dict) and gf.FUTURE.search(str(c.get('name',''))): _err('FUTURE_COVARIATE_PROHIBITED','future covariate')
         if isinstance(c,dict) and 'assessed_period_offset' in c and (not is_strict_number(c['assessed_period_offset']) or c['assessed_period_offset']>0): _err('FUTURE_COVARIATE_PROHIBITED','future assessment')
+    for intervention in p.get('interventions',[]):
+        if isinstance(intervention,dict) and gf.FUTURE.search(str(intervention.get('covariate',''))):
+            _err('FUTURE_COVARIATE_PROHIBITED','future intervention covariate')
     schema=json.loads((Path(__file__).resolve().parents[1]/'schemas'/'tte-ltmle-v1.schema.json').read_text())
     errors=list(Draft202012Validator(schema).iter_errors(p))
     if errors: _err('INVALID_LTMLE_PROTOCOL',f'{list(errors[0].path)}: {errors[0].message}')
