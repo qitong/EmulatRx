@@ -351,6 +351,18 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--cohort", type=Path, required=True)
     rs.add_argument("--out", type=Path, required=True)
 
+    vg = subparsers.add_parser("validate-gformula-protocol")
+    vg.add_argument("--protocol", type=Path, required=True)
+    sg = subparsers.add_parser("synth-gformula")
+    sg.add_argument("--protocol", type=Path, required=True)
+    sg.add_argument("--seed", type=_parse_strict_cli_int, default=42)
+    sg.add_argument("--cases", type=_parse_strict_cli_int, default=500)
+    sg.add_argument("--out", type=Path, required=True)
+    rg = subparsers.add_parser("run-gformula")
+    rg.add_argument("--protocol", type=Path, required=True)
+    rg.add_argument("--cohort", type=Path, required=True)
+    rg.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.command == "mcp-serve":
         from emulatrx_preview.user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, coerce_user_namespace
@@ -378,7 +390,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-sequential-protocol":
+        if args.command == "validate-gformula-protocol":
+            from .gformula import validate_gformula_protocol
+            _, protocol = read_strict_json(args.protocol)
+            validate_gformula_protocol(protocol)
+            result, exit_code = {"status": "valid"}, 0
+        elif args.command == "synth-gformula":
+            from .gformula import generate_synthetic_gformula_cohort
+            result, exit_code = generate_synthetic_gformula_cohort(args.protocol,args.seed,args.cases,args.out), 0
+        elif args.command == "run-gformula":
+            from .gformula import run_gformula
+            result, exit_code = run_gformula(args.protocol, args.cohort, args.out)
+        elif args.command == "validate-sequential-protocol":
             from .sequential_trials import validate_sequential_protocol
             _, protocol = read_strict_json(args.protocol)
             validate_sequential_protocol(protocol)
