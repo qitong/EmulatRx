@@ -90,7 +90,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY"):
         status_http = 403
     elif exc.code in (
         "ARM_MISMATCH_CONFIRMATION_REQUIRED",
@@ -102,13 +102,13 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "MISSING_PRESPECIFIED_SURVEILLANCE_GATE",
         "FUTURE_COVARIATE_IN_ELIGIBILITY",
         "INVALID_SEQUENTIAL_PROTOCOL",
-        "INVALID_SEQUENTIAL_COHORT", "INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_COHORT", "FUTURE_COVARIATE_PROHIBITED", "MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD",
+        "INVALID_SEQUENTIAL_COHORT", "INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_COHORT", "INVALID_LTMLE_PROTOCOL", "INVALID_LTMLE_COHORT", "MISSING_PRESPECIFIED_CUMULATIVE_IPW_BOUND", "FUTURE_COVARIATE_PROHIBITED", "MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD",
         "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
         "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
         "INVALID_SUBGROUP_ROLE",
     ):
         status_http = 422
-    elif exc.code == "GFORMULA_DISABLED":
+    elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED"):
         status_http = 503
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
@@ -1145,6 +1145,13 @@ async def api_v1_tte_ccw_run_synthetic(request):
         return _contract_error_json(exc)
 
 
+async def api_v1_tte_ltmle_run_synthetic(request):
+    try:
+        payload=await _read_json_body(request,max_bytes=2_100_000)
+        if not isinstance(payload,dict):raise ContractError("INVALID_LTMLE_PROTOCOL","INVALID_LTMLE_PROTOCOL: object required")
+        return JSONResponse(runner.run_ltmle_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv')),headers={'Cache-Control':'no-store'})
+    except ContractError as exc:return _contract_error_json(exc)
+
 async def api_v1_tte_gformula_run_synthetic(request):
     try:
         payload=await _read_json_body(request,max_bytes=2_100_000)
@@ -1238,6 +1245,15 @@ async def show_run(request):
             run_parent = runner._path(run_id, user_namespace=ns).parent
             is_running = result["state"] in ("queued", "running")
             handback_banner = f"<p class='eyebrow'>回传收妥状态：<code>{html.escape(handback['handback_state'])}</code></p>"
+            if result.get("kind") == "ltmle":
+                from emulatrx_tte._common import is_ltmle_enabled
+                if not is_ltmle_enabled():return _contract_error_json(ContractError("LTMLE_DISABLED","LTMLE_DISABLED: module disabled"))
+                root=runner._path(run_id,user_namespace=ns)
+                report=runner._assert_run_artifact_contained(root,root/'ltmle_report.html')
+                if not report.is_file():return page("报告不存在或已过期。",status=404)
+                response=Response(report.read_bytes(),media_type='text/html',headers={'Cache-Control':'no-store'})
+                if request.query_params.get('download')=='1':response.headers['Content-Disposition']=f'attachment; filename="emulatrx-ltmle-report-{run_id}.html"'
+                return response
             if result.get("kind") == "gformula":
                 from emulatrx_tte._common import is_gformula_enabled
                 if not is_gformula_enabled():return _contract_error_json(ContractError("GFORMULA_DISABLED","GFORMULA_DISABLED: module disabled"))
@@ -1260,7 +1276,7 @@ async def show_run(request):
             else:
                 rendered_body = handback_banner + result_view(result, run_parent)
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED"):
             return _contract_error_json(exc)
         return page("运行不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):
@@ -1299,6 +1315,15 @@ async def show_report(request):
             result = runner.get(run_id)
             if result["state"] not in ("completed", "blocked"):
                 return page("报告尚未生成。", status=409)
+            if result.get("kind") == "ltmle":
+                from emulatrx_tte._common import is_ltmle_enabled
+                if not is_ltmle_enabled():return _contract_error_json(ContractError("LTMLE_DISABLED","LTMLE_DISABLED: module disabled"))
+                root=runner._path(run_id,user_namespace=ns)
+                report=runner._assert_run_artifact_contained(root,root/'ltmle_report.html')
+                if not report.is_file():return page("报告不存在或已过期。",status=404)
+                response=Response(report.read_bytes(),media_type='text/html',headers={'Cache-Control':'no-store'})
+                if request.query_params.get('download')=='1':response.headers['Content-Disposition']=f'attachment; filename="emulatrx-ltmle-report-{run_id}.html"'
+                return response
             if result.get("kind") == "gformula":
                 from emulatrx_tte._common import is_gformula_enabled
                 if not is_gformula_enabled():return _contract_error_json(ContractError("GFORMULA_DISABLED","GFORMULA_DISABLED: module disabled"))
@@ -1343,7 +1368,7 @@ async def show_report(request):
                 response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
             return response
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED"):
             return _contract_error_json(exc)
         return page("报告不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):
@@ -1363,7 +1388,7 @@ async def download_artifact(request):
             "EXECUTIVE_DOSSIER_FEATURE_DISABLED",
             "TIPPING_CONTOUR_FEATURE_DISABLED",
             "SEQUENTIAL_TRIALS_DISABLED",
-            "GFORMULA_DISABLED",
+            "GFORMULA_DISABLED", "LTMLE_DISABLED",
             "SUBGROUP_HTE_DISABLED",
         ):
             return _contract_error_json(exc)
@@ -1385,6 +1410,14 @@ async def show_executive_dossier(request):
         run_id=request.path_params['run_id'];ns=runner._namespace()
         with runner._tenant_lock(ns,shared=True):
             status=runner.get(run_id)
+            if status.get('kind')=='ltmle':
+                from emulatrx_tte._common import is_ltmle_enabled
+                if not is_ltmle_enabled():return _contract_error_json(ContractError('LTMLE_DISABLED','LTMLE_DISABLED: module disabled'))
+                root=runner._path(run_id,user_namespace=ns);report=runner._assert_run_artifact_contained(root,root/'ltmle_report.html')
+                if not report.is_file():return page('报告不存在。',status=404)
+                response=Response(report.read_bytes(),media_type='text/html',headers={'Cache-Control':'no-store'})
+                if request.query_params.get('download')=='1':response.headers['Content-Disposition']='attachment; filename="clinician_executive_dossier.html"'
+                return response
             if status.get('kind')=='gformula':
                 from emulatrx_tte._common import is_gformula_enabled
                 if not is_gformula_enabled():return _contract_error_json(ContractError('GFORMULA_DISABLED','GFORMULA_DISABLED: module disabled'))
@@ -1500,6 +1533,7 @@ inner = Starlette(
         Route("/api/v1/tte/runs/{run_id}/executive-dossier", show_executive_dossier, methods=["GET"]),
         Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/gformula/run-synthetic", api_v1_tte_gformula_run_synthetic, methods=["POST"]),
+        Route("/api/v1/tte/ltmle/run-synthetic", api_v1_tte_ltmle_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),

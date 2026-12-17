@@ -29,8 +29,8 @@ def _safe_public(value):
     return value
 
 def _err(code,detail): raise ContractError(code,f'{code}: {detail}')
-def validate_gformula_protocol(p):
-    if not is_gformula_enabled(): _err('GFORMULA_DISABLED','module disabled')
+def validate_gformula_protocol(p, *, _skip_enabled=False):
+    if not _skip_enabled and not is_gformula_enabled(): _err('GFORMULA_DISABLED','module disabled')
     if not isinstance(p,dict): _err('INVALID_GFORMULA_PROTOCOL','object required')
     _safe_public(p)
     if p.get('data_mode')!='synthetic_only': _err('GFORMULA_SYNTHETIC_ONLY','synthetic_only required')
@@ -86,8 +86,8 @@ def validate_gformula_protocol(p):
     if errors:_err('INVALID_GFORMULA_PROTOCOL',f'schema violation at {list(errors[0].path)}: {errors[0].message}')
     return p
 
-def read_gformula_cohort(path,p):
-    p=validate_gformula_protocol(p); data=[]
+def read_gformula_cohort(path,p, *, _skip_enabled=False):
+    p=validate_gformula_protocol(p,_skip_enabled=_skip_enabled); data=[]
     try:
         with Path(path).open(encoding='utf-8-sig',newline='') as f:
             reader=csv.DictReader(f); fields=reader.fieldnames or []; lower={x.lower():x for x in fields}; ids=[x for x in fields if x.lower() in IDS]
@@ -366,8 +366,8 @@ def _dynamic_zero_support(data,p,g):
             if stratum and not any(r['treatment']==int(branch) for r in stratum):return True
     return False
 
-def analyze_gformula(data,p,*,bootstrap=True):
-    p=validate_gformula_protocol(p);models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
+def analyze_gformula(data,p,*,bootstrap=True,_skip_enabled=False):
+    p=validate_gformula_protocol(p,_skip_enabled=_skip_enabled);models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
     diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/max(se[i],1e-12)} for i in range(len(nc))]
     suppressed=_needs_suppression(data,p)
     period_diag=_period_diagnostics(data,p)
@@ -453,9 +453,9 @@ def _dgp_hazards(marker,a,lag1,lag2,has_comp):
     probs=softmax(np.stack([np.zeros_like(eta1),eta1,-4+.2*marker],axis=0),axis=0)
     return probs[1],probs[2]
 
-def generate_synthetic_gformula_cohort(protocol_path:Path,seed:int,cases:int,out:Path):
+def generate_synthetic_gformula_cohort(protocol_path:Path,seed:int,cases:int,out:Path, *, _skip_enabled=False):
     """Generate deterministic longitudinal treatment-confounder feedback trajectories."""
-    _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p)
+    _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p,_skip_enabled=_skip_enabled)
     if type(seed) is not int or not 0<=seed<2**32 or type(cases) is not int or not 100<=cases<=20000:_err('INVALID_GFORMULA_PROTOCOL','invalid seed or cases')
     check_destination(Path(out));rng=np.random.default_rng(seed)
     base=p.get('baseline_covariates',[]);cov=p['time_varying_covariates'];names=['subject_id','period','treatment','event','censored']+[c['name'] for c in base+cov]

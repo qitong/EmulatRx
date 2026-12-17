@@ -363,6 +363,18 @@ def main(argv: list[str] | None = None) -> int:
     rg.add_argument("--cohort", type=Path, required=True)
     rg.add_argument("--out", type=Path, required=True)
 
+    vl = subparsers.add_parser("validate-ltmle-protocol")
+    vl.add_argument("--protocol", type=Path, required=True)
+    sl = subparsers.add_parser("synth-ltmle")
+    sl.add_argument("--protocol", type=Path, required=True)
+    sl.add_argument("--seed", type=_parse_strict_cli_int, default=42)
+    sl.add_argument("--cases", type=_parse_strict_cli_int, default=500)
+    sl.add_argument("--out", type=Path, required=True)
+    rl = subparsers.add_parser("run-ltmle")
+    rl.add_argument("--protocol", type=Path, required=True)
+    rl.add_argument("--cohort", type=Path, required=True)
+    rl.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.command == "mcp-serve":
         from emulatrx_preview.user_context import CURRENT_USER_NAMESPACE, InvalidUserNamespace, coerce_user_namespace
@@ -390,7 +402,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-gformula-protocol":
+        if args.command == "validate-ltmle-protocol":
+            from .ltmle import validate_ltmle_protocol
+            _, protocol = read_strict_json(args.protocol)
+            validate_ltmle_protocol(protocol)
+            result, exit_code = {"status": "valid"}, 0
+        elif args.command == "synth-ltmle":
+            from .ltmle import generate_synthetic_ltmle_cohort
+            result, exit_code = generate_synthetic_ltmle_cohort(args.protocol,args.seed,args.cases,args.out), 0
+        elif args.command == "run-ltmle":
+            from .ltmle import run_ltmle
+            result, exit_code = run_ltmle(args.protocol,args.cohort,args.out)
+        elif args.command == "validate-gformula-protocol":
             from .gformula import validate_gformula_protocol
             _, protocol = read_strict_json(args.protocol)
             validate_gformula_protocol(protocol)
