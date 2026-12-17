@@ -40,7 +40,7 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
 
 
 def make_stdio_server(runs_dir, *, allow_ingest_dirs=None):
-    """Create the shared stdio MCP registry, including subgroup, sequential, and g-formula tools."""
+    """Create the shared stdio MCP registry, including subgroup, sequential, g-formula, and LTMLE tools."""
     from mcp.server.fastmcp import FastMCP
     from emulatrx_preview.mcp_tools import register_tools
     from emulatrx_preview.tte_runner import TTERunner

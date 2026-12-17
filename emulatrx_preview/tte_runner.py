@@ -3277,6 +3277,44 @@ class TTERunner:
             user_namespace=ns,
         )
 
+    def run_ltmle_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
+        """Publish an aggregate synthetic LTMLE run under the tenant lock."""
+        from emulatrx_tte.ltmle import validate_ltmle_protocol, read_ltmle_cohort, generate_synthetic_ltmle_cohort, run_ltmle
+        from emulatrx_tte.gformula import _needs_suppression
+        validate_ltmle_protocol(protocol)
+        if type(seed) is not int or not 0 <= seed < 2**32 or type(cases) is not int or not 100 <= cases <= 20000:
+            raise ContractError("INVALID_LTMLE_PROTOCOL", "INVALID_LTMLE_PROTOCOL: invalid seed or cases")
+        if cohort_csv is not None and (not isinstance(cohort_csv,str) or len(cohort_csv.encode('utf-8'))>2_000_000):
+            raise ContractError("INVALID_LTMLE_COHORT", "INVALID_LTMLE_COHORT: cohort_csv must be UTF-8 under 2 MB")
+        with tempfile.TemporaryDirectory(prefix='emulatrx-ltmle-') as tmp:
+            temp=Path(tmp);protocol_path=temp/'protocol.json';_atomic_write_bytes(protocol_path,_bytes(protocol))
+            cohort_path=temp/'cohort.csv'
+            if cohort_csv is None:generate_synthetic_ltmle_cohort(protocol_path,seed,cases,cohort_path)
+            else:cohort_path.write_text(cohort_csv,encoding='utf-8')
+            data=read_ltmle_cohort(cohort_path,protocol)
+            case_count=None if _needs_suppression(data,protocol) else len({r['subject_id'] for r in data});output=temp/'output'
+            try:result,exit_code=run_ltmle(protocol_path,cohort_path,output)
+            except GateBlockedError as exc:result={'error_code':exc.code};exit_code=3
+            ns=self._namespace();now=self._now_utc_iso()
+            with self._tenant_lock(ns,shared=False):
+                self._enforce_protected_quota_before_create(ns)
+                run_id,dest=self._allocate_run_dir(ns)
+                try:
+                    status={'run_id':run_id,'user_namespace':ns,'state':'adopting','kind':'ltmle','project_mode':'synthetic_only','source_mode':'synthetic_only','gate_status':'blocked' if exit_code==3 else 'passed','stage':'adopting','seed':seed,'case_count':case_count,'queued_utc':now,'started_utc':now}
+                    self._write_status(dest,status)
+                    for source in output.iterdir():
+                        target=self._assert_run_artifact_contained(dest,dest/source.name)
+                        _atomic_write_bytes(target,source.read_bytes())
+                    names=sorted(p.name for p in dest.iterdir() if p.name!='status.json')
+                    manifest={'source_mode':'synthetic_only','output_paths':names,'output_sha256':{name:_sha256(dest/name) for name in names}}
+                    _atomic_write_bytes(dest/'run_manifest.json',_bytes(manifest))
+                    status.update(state='blocked' if exit_code==3 else 'completed',stage='blocked' if exit_code==3 else 'completed',finished_utc=self._monotonic_terminal_utc_iso(status))
+                    self._write_status(dest,status)
+                    if is_synthetic_instance_only():verify_synthetic_run_dir(dest)
+                except Exception:
+                    shutil.rmtree(dest);raise
+            return {**status,'error_code':result.get('error_code'),'available_artifacts':self.artifacts(run_id)}
+
     def run_gformula_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         """Publish an aggregate synthetic g-formula run under the tenant lock."""
         from emulatrx_tte.gformula import validate_gformula_protocol, read_gformula_cohort, generate_synthetic_gformula_cohort, run_gformula, _needs_suppression
@@ -4759,6 +4797,14 @@ class TTERunner:
                 if ccw_est.get("tipping_point_sensitivity") is not None:
                     ccw_out["tipping_point_sensitivity"] = ccw_est["tipping_point_sensitivity"]
             return ccw_out
+        if kind == "ltmle":
+            from emulatrx_tte._common import is_ltmle_enabled
+            if not is_ltmle_enabled():
+                raise ContractError("LTMLE_DISABLED", "LTMLE_DISABLED: module disabled")
+            result={**status,"available_artifacts":self.artifacts(run_id,_status_override=status)}
+            result['diagnostics']=json.loads(self._assert_run_artifact_contained(path,path/'ltmle_diagnostics.json').read_text(encoding='utf-8'))
+            if status.get('gate_status')=='passed':result['estimates']=json.loads(self._assert_run_artifact_contained(path,path/'ltmle_estimates.json').read_text(encoding='utf-8'))
+            return result
         if kind == "gformula":
             from emulatrx_tte._common import is_gformula_enabled
             if not is_gformula_enabled():
@@ -4867,6 +4913,17 @@ class TTERunner:
         tipping_on = is_tipping_contour_enabled()
         subgroup_on = (is_subgroup_hte_enabled() and status.get("state") == "completed"
                        and status.get("gate_status") == "passed")
+        if kind == "ltmle":
+            from emulatrx_tte._common import is_ltmle_enabled
+            if not is_ltmle_enabled():raise ContractError("LTMLE_DISABLED","LTMLE_DISABLED: module disabled")
+            names=['status.json','run_manifest.json','ltmle_diagnostics.json','ltmle_report.html']
+            if status.get('gate_status')=='passed':names+=['ltmle_estimates.json','ltmle_vs_gformula_cif.svg']
+            visible=[]
+            for name in names:
+                try:
+                    if self._is_contained_regular_artifact(path,name):visible.append(name)
+                except ContractError:pass
+            return visible
         if kind == "gformula":
             from emulatrx_tte._common import is_gformula_enabled
             if not is_gformula_enabled():raise ContractError("GFORMULA_DISABLED","GFORMULA_DISABLED: module disabled")

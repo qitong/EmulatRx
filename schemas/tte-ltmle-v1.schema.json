@@ -1,0 +1,276 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "baseline_covariates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "assessed_period_offset": {
+            "maximum": 0,
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "assessed_period_offset"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "bootstrap_iterations": {
+      "maximum": 500,
+      "minimum": 40,
+      "type": "integer"
+    },
+    "calibration_gate": {
+      "additionalProperties": false,
+      "properties": {
+        "max_abs_natural_course_cif_residual": {
+          "exclusiveMinimum": 0,
+          "maximum": 0.15,
+          "type": "number"
+        },
+        "max_standardized_cif_z": {
+          "maximum": 4,
+          "minimum": 2,
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_abs_natural_course_cif_residual"
+      ],
+      "type": "object"
+    },
+    "data_mode": {
+      "const": "synthetic_only"
+    },
+    "dgp_censoring_probability": {
+      "maximum": 0.5,
+      "minimum": 0,
+      "type": "number"
+    },
+    "followup_periods": {
+      "maximum": 24,
+      "minimum": 2,
+      "type": "integer"
+    },
+    "interventions": {
+      "items": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "threshold_dynamic"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "required": [
+                "covariate",
+                "operator",
+                "threshold"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "always_treat",
+                    "never_treat"
+                  ]
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "covariate"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "operator"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "threshold"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "sustain_once_initiated"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "covariate": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "operator": {
+            "enum": [
+              ">=",
+              "<="
+            ]
+          },
+          "sustain_once_initiated": {
+            "type": "boolean"
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "always_treat",
+              "never_treat",
+              "threshold_dynamic"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "type"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4,
+      "minItems": 2,
+      "type": "array"
+    },
+    "model_specification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "omit_nonlinear_or_time_varying_in_q": {
+          "type": "boolean"
+        },
+        "omit_lag_or_biomarker_in_g": {
+          "type": "boolean"
+        }
+      }
+    },
+    "outcome": {
+      "additionalProperties": false,
+      "properties": {
+        "competing_event_codes": {
+          "items": {
+            "minimum": 2,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "reference_regime_id": {
+      "type": "string"
+    },
+    "seed": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "time_varying_covariates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "binary",
+              "continuous"
+            ]
+          },
+          "lag_order": {
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "assessed_period_offset": {
+            "type": "number",
+            "maximum": 0
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "positivity_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_cumulative_ipw"
+      ],
+      "properties": {
+        "max_cumulative_ipw": {
+          "type": "number",
+          "exclusiveMinimum": 1,
+          "maximum": 500
+        },
+        "min_regime_followers_per_period": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 50
+        },
+        "min_conditional_adherence_prob": {
+          "type": "number",
+          "minimum": 0.005,
+          "maximum": 0.1
+        },
+        "min_effective_sample_size": {
+          "type": "number",
+          "minimum": 15,
+          "maximum": 500
+        }
+      }
+    },
+    "dgp_post_outcome_dropout_probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.5
+    }
+  },
+  "required": [
+    "data_mode",
+    "followup_periods",
+    "time_varying_covariates",
+    "interventions",
+    "reference_regime_id",
+    "calibration_gate",
+    "positivity_gate"
+  ],
+  "title": "Synthetic longitudinal LTMLE protocol",
+  "type": "object"
+}

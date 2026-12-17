@@ -2604,3 +2604,11 @@ def export_clinical_summary_command(
         "output_path": str(out_path),
         "dossier_html_path": str(target_html_path),
     }
+
+
+def validate_ltmle_executive_dossier_html(body: str) -> str:
+    """Keep the LTMLE report and downloadable dossier on the same disclosure text."""
+    required = ('LTMLE', 'g-formula', '有限样本', '不能单凭差值唯一归因', '不构成临床疗效或处方依据')
+    if not isinstance(body, str) or any(term not in body for term in required):
+        raise ContractError('INVALID_LTMLE_DOSSIER', 'INVALID_LTMLE_DOSSIER: mandatory methodology statement missing')
+    return body

@@ -65,6 +65,7 @@ _ALLOWED_RUN_KINDS = frozenset(
         "grace_period_ccw",
         "sequential_trials",
         "gformula",
+        "ltmle",
     }
 )
 _AGGREGATE_NON_COHORT_CSV_BASENAMES = frozenset(
@@ -593,6 +594,26 @@ def inspect_synthetic_run_dir(
             if not isinstance(subj_dict, dict) or any(not str(k).startswith("SYN-") for k in subj_dict):
                 return False, f"CCW run {rdir.name} ccw_subject_trajectories.json contains non-SYN-* subjects", None
         return True, "ok", status
+
+    if kind == "ltmle":
+        from emulatrx_tte.gformula import _safe_public
+        manifest,man_err=_read_json_dict(rdir/'run_manifest.json',f'run {rdir.name} run_manifest.json')
+        if man_err or manifest is None or manifest.get('source_mode')!='synthetic_only':return False,man_err or 'ltmle manifest invalid',None
+        common={'ltmle_diagnostics.json','ltmle_report.html'}
+        effects={'ltmle_estimates.json','ltmle_vs_gformula_cif.svg'}
+        permitted=common|effects|{'run_manifest.json','status.json'}|sidecars
+        if actual_rel_files-permitted or not common.issubset(actual_rel_files):return False,'ltmle artifacts invalid',None
+        if state=='completed' and not effects.issubset(actual_rel_files):return False,'ltmle effect artifacts missing',None
+        if state=='blocked' and actual_rel_files&effects:return False,'blocked ltmle exposes effect artifact',None
+        if not isinstance(manifest.get('output_sha256'),dict):return False,'ltmle manifest lacks hashes',None
+        ok_sha,sha_err=_verify_sha_map_against_files(rdir,manifest['output_sha256'],actual_rel_files,exempt_meta_files=frozenset({'status.json','run_manifest.json'})|sidecars)
+        if not ok_sha:return False,sha_err,None
+        try:
+            for name in common|effects:
+                if name in actual_rel_files:
+                    raw=(rdir/name).read_text(encoding='utf-8');_safe_public(json.loads(raw) if name.endswith('.json') else raw)
+        except (OSError,UnicodeError,ValueError,ContractError):return False,'ltmle artifact failed public scan',None
+        return True,'ok',status
 
     if kind == "gformula":
         from emulatrx_tte.gformula import _safe_public

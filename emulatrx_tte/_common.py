@@ -399,3 +399,10 @@ def is_gformula_enabled(env: dict[str, str] | None = None) -> bool:
         return parse_strict_bool_env("EMULATRX_ENABLE_GFORMULA", default=True, env=env)
     except RuntimeError as exc:
         raise ContractError("GFORMULA_DISABLED", f"GFORMULA_DISABLED: {exc}") from exc
+
+
+def is_ltmle_enabled(env: dict[str, str] | None = None) -> bool:
+    try:
+        return parse_strict_bool_env("EMULATRX_ENABLE_LTMLE", default=True, env=env)
+    except RuntimeError as exc:
+        raise ContractError("LTMLE_DISABLED", f"LTMLE_DISABLED: {exc}") from exc
