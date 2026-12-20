@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://emulatrx.local/schemas/tte-misclassification-v1.schema.json",
+  "title": "Synthetic-only primary-outcome misclassification QBA/PBA protocol",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["data_mode", "t_star", "observed_risks", "effective_sample_sizes", "qba_grid", "pba_priors", "arm_correlation_mode", "min_compatible_draw_fraction", "seed"],
+  "properties": {
+    "data_mode": {"const": "synthetic_only"},
+    "t_star": {"type": "number", "exclusiveMinimum": 0},
+    "observed_risks": {
+      "type": "object", "additionalProperties": false, "required": ["treated", "control"],
+      "properties": {
+        "treated": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "control": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+      }
+    },
+    "effective_sample_sizes": {
+      "type": "object", "additionalProperties": false, "required": ["treated", "control"],
+      "properties": {
+        "treated": {"type": "number", "exclusiveMinimum": 0},
+        "control": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "qba_grid": {
+      "type": "object", "additionalProperties": false,
+      "required": ["se_treated", "se_control", "sp_treated", "sp_control"],
+      "properties": {
+        "se_treated": {"$ref": "#/$defs/grid_axis"},
+        "se_control": {"$ref": "#/$defs/grid_axis"},
+        "sp_treated": {"$ref": "#/$defs/grid_axis"},
+        "sp_control": {"$ref": "#/$defs/grid_axis"}
+      }
+    },
+    "pba_priors": {
+      "type": "object", "additionalProperties": false,
+      "required": ["se_treated", "se_control", "sp_treated", "sp_control"],
+      "properties": {
+        "se_treated": {"$ref": "#/$defs/prior"},
+        "se_control": {"$ref": "#/$defs/prior"},
+        "sp_treated": {"$ref": "#/$defs/prior"},
+        "sp_control": {"$ref": "#/$defs/prior"}
+      }
+    },
+    "arm_correlation_mode": {"enum": ["non_differential", "correlated_differential", "independent_differential"]},
+    "rho_se": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+    "rho_sp": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+    "min_compatible_draw_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "mc_iterations": {"type": "integer", "minimum": 1000, "maximum": 50000}
+  },
+  "allOf": [
+    {"if": {"properties": {"arm_correlation_mode": {"const": "correlated_differential"}}, "required": ["arm_correlation_mode"]}, "then": {"required": ["rho_se", "rho_sp"]}},
+    {"if": {"properties": {"arm_correlation_mode": {"const": "independent_differential"}}, "required": ["arm_correlation_mode"]}, "then": {"not": {"anyOf": [{"required": ["rho_se"]}, {"required": ["rho_sp"]}]}}},
+    {"if": {"properties": {"arm_correlation_mode": {"const": "non_differential"}}, "required": ["arm_correlation_mode"]}, "then": {"not": {"anyOf": [{"required": ["rho_se"]}, {"required": ["rho_sp"]}]}}}
+  ],
+  "$defs": {
+    "grid_axis": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+    "prior": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["family", "min", "mode_low", "mode_high", "max"],
+          "properties": {"family": {"const": "trapezoidal"}, "min": {"type": "number", "minimum": 0, "maximum": 1}, "mode_low": {"type": "number", "minimum": 0, "maximum": 1}, "mode_high": {"type": "number", "minimum": 0, "maximum": 1}, "max": {"type": "number", "minimum": 0, "maximum": 1}}},
+        {"type": "object", "additionalProperties": false, "required": ["family", "alpha", "beta"],
+          "properties": {"family": {"const": "beta"}, "alpha": {"type": "number", "exclusiveMinimum": 0}, "beta": {"type": "number", "exclusiveMinimum": 0}}}
+      ]
+    }
+  }
+}

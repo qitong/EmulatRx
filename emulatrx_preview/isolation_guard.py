@@ -66,6 +66,7 @@ _ALLOWED_RUN_KINDS = frozenset(
         "sequential_trials",
         "gformula",
         "ltmle",
+        "outcome_misclassification_qba",
     }
 )
 _AGGREGATE_NON_COHORT_CSV_BASENAMES = frozenset(
@@ -557,6 +558,34 @@ def inspect_synthetic_run_dir(
         return False, sidecars_err, None
 
     # Terminal completed / blocked runs require complete manifest SHA-256 verification and canonical cohort presence.
+    if kind == "outcome_misclassification_qba":
+        from emulatrx_tte.misclassification_qba import _safe_public
+        manifest, man_err = _read_json_dict(rdir / "run_manifest.json", f"run {rdir.name} run_manifest.json")
+        if man_err or manifest is None or manifest.get("source_mode") != "synthetic_only":
+            return False, man_err or "misclassification run manifest is invalid", None
+        common = {"clinician_executive_dossier.html"}
+        effects = {"misclassification_qba.json", "misclassification_qba.svg"}
+        blocked_only = {"misclassification_diagnostics.json"}
+        expected = common | (effects if state == "completed" else blocked_only)
+        permitted = expected | {"run_manifest.json", "status.json"} | sidecars
+        if actual_rel_files - permitted or not expected.issubset(actual_rel_files):
+            return False, "misclassification run has unexpected or missing artifacts", None
+        if not isinstance(manifest.get("output_sha256"), dict):
+            return False, "misclassification manifest lacks hash map", None
+        ok_sha, sha_err = _verify_sha_map_against_files(
+            rdir, manifest["output_sha256"], actual_rel_files,
+            exempt_meta_files=frozenset({"status.json", "run_manifest.json"}) | sidecars,
+        )
+        if not ok_sha:
+            return False, sha_err, None
+        try:
+            for name in expected:
+                raw = (rdir / name).read_text(encoding="utf-8")
+                _safe_public(json.loads(raw) if name.endswith(".json") else raw)
+        except (OSError, UnicodeError, ValueError, ContractError):
+            return False, "misclassification artifact failed public-output scan", None
+        return True, "ok", status
+
     if kind == "grace_period_ccw":
         ccw_man, man_err = _read_json_dict(rdir / "run_manifest.json", f"run {rdir.name} run_manifest.json")
         if man_err or ccw_man is None:
@@ -723,6 +752,13 @@ def inspect_synthetic_run_dir(
     )
     if not ok_sha:
         return False, sha_err, None
+    if kind == "synthetic_tte" and "misclassification_qba.json" in actual_rel_files:
+        from emulatrx_tte.misclassification_qba import _safe_public
+        try:
+            _safe_public(json.loads((rdir / "misclassification_qba.json").read_text(encoding="utf-8")))
+            _safe_public((rdir / "misclassification_qba.svg").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError, ContractError):
+            return False, "misclassification sensitivity artifacts failed public scan", None
     return True, "ok", status
 
 

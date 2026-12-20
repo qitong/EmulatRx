@@ -240,6 +240,15 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--ci-level", type=float, default=0.95)
     rs.add_argument("--out", type=Path, required=True)
 
+    vm = subparsers.add_parser("validate-misclassification-protocol", help="Validate synthetic-only t* outcome misclassification QBA/PBA protocol")
+    vm.add_argument("--protocol", type=Path, required=True)
+    rm = subparsers.add_parser("run-misclassification-qba", help="Run synthetic-only t* outcome misclassification QBA/PBA")
+    rm.add_argument("--protocol", type=Path, required=True)
+    rm.add_argument("--out", type=Path, required=True)
+    rm.add_argument("--upstream-run-dir", type=Path)
+    rm.add_argument("--upstream-estimates-json", type=Path)
+    rm.add_argument("--upstream-diagnostics-json", type=Path)
+
     rsim = subparsers.add_parser(
         "run-simulated",
         help="Run no-data target-RCT simulated cohort TTE rehearsal pipeline (source_mode=simulated_cohort)",
@@ -402,7 +411,38 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-ltmle-protocol":
+        if args.command == "validate-misclassification-protocol":
+            from .misclassification_qba import validate_misclassification_protocol
+            _, protocol = read_strict_json(args.protocol)
+            validate_misclassification_protocol(protocol)
+            result, exit_code = {"status": "valid", "data_mode": "synthetic_only"}, 0
+        elif args.command == "run-misclassification-qba":
+            from .misclassification_qba import run_misclassification_qba
+            upstream_status = None
+            upstream_estimates = upstream_diagnostics = None
+            direct_aggregate = args.upstream_estimates_json is not None or args.upstream_diagnostics_json is not None
+            if direct_aggregate and (args.upstream_run_dir is not None or args.upstream_estimates_json is None or args.upstream_diagnostics_json is None):
+                raise ContractError("INVALID_MISCLASSIFICATION_PROTOCOL", "provide both aggregate JSON files or one upstream run directory")
+            if args.upstream_run_dir is not None:
+                _, upstream_status = read_strict_json(args.upstream_run_dir / "status.json")
+                if upstream_status.get("gate_status") == "passed":
+                    estimates_path = args.upstream_run_dir / "estimates" / "estimates.json"
+                    diagnostics_path = args.upstream_run_dir / "diagnostics" / "diagnostics_summary.json"
+                    if not estimates_path.is_file():
+                        estimates_path = args.upstream_run_dir / "estimates.json"
+                    if not diagnostics_path.is_file():
+                        diagnostics_path = args.upstream_run_dir / "diagnostics_summary.json"
+                    _, upstream_estimates = read_strict_json(estimates_path, max_bytes=2 * 1024 * 1024)
+                    _, upstream_diagnostics = read_strict_json(diagnostics_path, max_bytes=2 * 1024 * 1024)
+            elif direct_aggregate:
+                _, upstream_estimates = read_strict_json(args.upstream_estimates_json, max_bytes=2 * 1024 * 1024)
+                _, upstream_diagnostics = read_strict_json(args.upstream_diagnostics_json, max_bytes=2 * 1024 * 1024)
+                upstream_status = {"source_mode": upstream_estimates.get("source_mode"),
+                                   "gate_status": upstream_diagnostics.get("gate_status")}
+            result, exit_code = run_misclassification_qba(args.protocol, args.out, upstream_status=upstream_status,
+                                                           upstream_estimates=upstream_estimates,
+                                                           upstream_diagnostics=upstream_diagnostics), 0
+        elif args.command == "validate-ltmle-protocol":
             from .ltmle import validate_ltmle_protocol
             _, protocol = read_strict_json(args.protocol)
             validate_ltmle_protocol(protocol)
@@ -720,6 +760,8 @@ def main(argv: list[str] | None = None) -> int:
             "error_code": exc.code,
             "gate_failures": exc.gate_failures,
         }
+        if isinstance(getattr(exc, "diagnostics", None), dict):
+            blocked_payload["diagnostics"] = exc.diagnostics
         print(json.dumps(blocked_payload, ensure_ascii=False, sort_keys=True))
         return 3
 

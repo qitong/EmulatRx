@@ -36,7 +36,7 @@ from emulatrx_tte import (
     search_candidate_rcts,
     verify_and_enrich_target_rct,
 )
-from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES
+from emulatrx_tte._common import ContractError, GateBlockedError, MAX_USER_COHORT_BYTES
 from emulatrx_tte.benchmarking import benchmarking_disabled_payload, interpretive_guardrail, is_benchmarking_enabled
 from emulatrx_tte.executive_dossier import (
     EXECUTIVE_DOSSIER_FILENAME,
@@ -92,6 +92,8 @@ def _public_interpretation(interp: dict) -> dict:
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
     if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY"):
         status_http = 403
+    elif exc.code == "MISCLASSIFICATION_QBA_SYNTHETIC_ONLY":
+        status_http = 403
     elif exc.code in (
         "ARM_MISMATCH_CONFIRMATION_REQUIRED",
         "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED",
@@ -99,6 +101,9 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "UNSUPPORTED_TIPPING_MEASURE",
         "MISSING_RATIO_ESTIMATE",
         "ROW_LEVEL_DATA_PROHIBITED",
+        "INVALID_MISCLASSIFICATION_PROTOCOL",
+        "UPSTREAM_AGGREGATE_MISMATCH",
+        "UPSTREAM_AGGREGATE_UNAVAILABLE",
         "MISSING_PRESPECIFIED_SURVEILLANCE_GATE",
         "FUTURE_COVARIATE_IN_ELIGIBILITY",
         "INVALID_SEQUENTIAL_PROTOCOL",
@@ -108,7 +113,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "INVALID_SUBGROUP_ROLE",
     ):
         status_http = 422
-    elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED"):
+    elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED"):
         status_http = 503
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
@@ -1159,6 +1164,23 @@ async def api_v1_tte_gformula_run_synthetic(request):
         return JSONResponse(runner.run_gformula_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv')),headers={'Cache-Control':'no-store'})
     except ContractError as exc:return _contract_error_json(exc)
 
+async def api_v1_tte_misclassification_qba(request):
+    try:
+        from emulatrx_tte.misclassification_qba import _safe_public
+        payload = await _read_json_body(request, max_bytes=65536)
+        _safe_public(payload)
+        if set(payload) - {"protocol", "upstream_run_id"} or "protocol" not in payload:
+            raise ContractError("INVALID_MISCLASSIFICATION_PROTOCOL", "request requires protocol and optional upstream_run_id only")
+        result = runner.run_outcome_misclassification_qba(payload["protocol"], upstream_run_id=payload.get("upstream_run_id"))
+        return JSONResponse(result, status_code=409 if result.get("gate_status") == "blocked" else 200,
+                            headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except GateBlockedError as exc:
+        return JSONResponse({"error_code": exc.code, "gate_status": "blocked"}, status_code=409,
+                            headers={"Cache-Control": "no-store"})
+
+
 async def api_v1_tte_sequential_run_synthetic(request):
     try:
         payload = await _read_json_body(request, max_bytes=2_100_000)
@@ -1271,12 +1293,16 @@ async def show_run(request):
                 report = runner._assert_run_artifact_contained(root, root / "sequential_report.html")
                 if not report.is_file(): return page("运行报告不存在。", status=404)
                 return Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
+            if result.get("kind") == "outcome_misclassification_qba":
+                root = runner._path(run_id, user_namespace=ns)
+                report = runner._assert_run_artifact_contained(root, root / "clinician_executive_dossier.html")
+                return Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
             if result.get("kind", "synthetic_tte") != "synthetic_tte":
                 rendered_body = handback_banner + _render_dualmode_or_ccw(result)
             else:
                 rendered_body = handback_banner + result_view(result, run_parent)
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED"):
             return _contract_error_json(exc)
         return page("运行不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):
@@ -1344,6 +1370,13 @@ async def show_report(request):
                 if request.query_params.get("download") == "1":
                     response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-sequential-report-{run_id}.html"'
                 return response
+            if result.get("kind") == "outcome_misclassification_qba":
+                root = runner._path(run_id, user_namespace=ns)
+                report = runner._assert_run_artifact_contained(root, root / "clinician_executive_dossier.html")
+                response = Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
+                if request.query_params.get("download") == "1":
+                    response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-misclassification-qba-{run_id}.html"'
+                return response
             run_parent = runner._path(run_id, user_namespace=ns).parent
             if result.get("kind", "synthetic_tte") != "synthetic_tte":
                 pmode = result.get("project_mode", "dual")
@@ -1368,7 +1401,7 @@ async def show_report(request):
                 response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-synthetic-report-{result["run_id"]}.html"'
             return response
     except ContractError as exc:
-        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED"):
+        if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "PATH_TRAVERSAL_BLOCKED", "SEQUENTIAL_TRIALS_DISABLED", "GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED"):
             return _contract_error_json(exc)
         return page("报告不存在或已过期。", status=404)
     except (OSError, ValueError, KeyError):
@@ -1389,6 +1422,7 @@ async def download_artifact(request):
             "TIPPING_CONTOUR_FEATURE_DISABLED",
             "SEQUENTIAL_TRIALS_DISABLED",
             "GFORMULA_DISABLED", "LTMLE_DISABLED",
+            "OUTCOME_MISCLASSIFICATION_QBA_DISABLED",
             "SUBGROUP_HTE_DISABLED",
         ):
             return _contract_error_json(exc)
@@ -1534,6 +1568,7 @@ inner = Starlette(
         Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/gformula/run-synthetic", api_v1_tte_gformula_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/ltmle/run-synthetic", api_v1_tte_ltmle_run_synthetic, methods=["POST"]),
+        Route("/api/v1/tte/misclassification-qba", api_v1_tte_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
