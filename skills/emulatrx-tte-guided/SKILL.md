@@ -26,6 +26,15 @@ description: Guide clinical researchers and medical trainees step by step throug
 
 ## 1. 六站一体式交互引导状态机
 
+### 纵向研究设计分支（第 3 站方案锁定前）
+
+- 基线同日起始或固定地标：使用静态 / 地标 TTE；宽限期内双策略启动：使用双侧 CCW。
+- 多起点滚动洗脱与逐期重新入组：使用 `run_sequential_trials_synthetic`（L2）。必须询问研究者选择 `outcome.surveillance_dependency` 的精确值 `hard_clinical_event` 或 `visit_detected_asymptomatic`。后者的 `outcome.max_visit_rate_ratio` 必须由研究者本人明确指定；Agent 严禁代填默认临床阈值。硬临床终点无需该阈值。
+- 时变治疗与混杂反馈：选择 `run_gformula_synthetic`（L3）或 `run_ltmle_synthetic`（L4）。L3 的 `calibration_gate.max_abs_natural_course_cif_residual` 必须由研究者本人指定，Agent 严禁代填默认值；L4 另按其协议预设累计权重上限。L3 的自然病程须检查 `1..K` 全部期次。
+- L2/L3/L4 当前仅供 `SYN-*` 纯合成方法学推演，绝不上传真实或脱敏患者纵表。门禁 `exit 3` 时只解释诊断，不展示反事实点估计、策略曲线或点亮 RCT 一致性徽章。
+
+以上分支仍遵守第 3 站协议确认检查点和第 6 站范围 A 全量 SHA-256 归档及 ACK。
+
 ```
 [第 1 站: 起点分流与安全建档]
         │

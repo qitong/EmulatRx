@@ -449,6 +449,7 @@ def render_dualmode_run_view(result: dict, root: Path, *, standalone_report: boo
 def workbench_home_view(
     *,
     wizard_ccw_enabled: bool = True,
+    wizard_longitudinal_enabled: bool = True,
     benchmarking_enabled: bool = True,
     synthetic_instance_only: bool = False,
     startup_purge_disabled: bool = True,
@@ -464,6 +465,7 @@ def workbench_home_view(
             "samples": samples_list,
             "ideas": ideas_list,
             "wizard_ccw_enabled": bool(wizard_ccw_enabled),
+            "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
             "benchmarking_enabled": bool(benchmarking_enabled),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
@@ -473,6 +475,17 @@ def workbench_home_view(
 
     ccw_flag_attr = "1" if wizard_ccw_enabled else "0"
     ccw_script = (Path(__file__).with_name("wizard_ccw_ui.js")).read_text(encoding="utf-8")
+    longitudinal_script = (Path(__file__).with_name("wizard_longitudinal_ui.js")).read_text(encoding="utf-8") if wizard_longitudinal_enabled else ""
+    longitudinal_switch_html = '''
+    <button type="button" id="btn-sim-design-sequential" class="ccw-submode-btn" onclick="switchLongitudinalMode('sequential')">L2 逐期序贯目标试验</button>
+    <button type="button" id="btn-sim-design-gformula" class="ccw-submode-btn" onclick="switchLongitudinalMode('gformula')">L3 参数化 g-formula</button>''' if wizard_longitudinal_enabled else ""
+    longitudinal_step3_html = '''<div id="step3-longitudinal" class="hidden" data-synthetic-only="true">
+      <div class="ccw-synth-guard">SYN-* 纯合成方法学推演；不可上传真实患者纵表，不构成临床处方依据。</div>
+      <div id="l2-config"><h3>L2 · 多起点滚动入组</h3><label>合成场景 <select id="l2-scenario"><option value="standard">标准滚动入组</option><option value="visit_asymmetry">高复查频率不对称</option><option value="zero_support">零支撑阻断</option></select></label><label>入组期数 <input id="l2-enrollment" type="number" min="2" max="12" value="12"></label><label>随访期数 <input id="l2-followup" type="number" min="2" max="24" value="4"></label><label>估计目标 <select id="l2-estimand"><option value="ITT">ITT</option><option value="per_protocol">per_protocol</option></select></label><label>权重 <select id="l2-weighting"><option value="overlap">overlap</option><option value="siptw">siptw</option></select></label><label>结局监测依赖 <select id="l2-surveillance"><option value="hard_clinical_event">硬临床终点</option><option value="visit_detected_asymptomatic">无症状访视检出依赖型结局</option></select></label><label>最大访视率比（检出依赖型必填） <input id="l2-visit-ratio" type="number" min="1" max="3" step="any" value=""></label><label>随机种子 <input id="l2-seed" type="number" value="42"></label><label>合成例数 <input id="l2-cases" type="number" min="100" max="20000" value="2000"></label></div>
+      <div id="l3-config" class="hidden"><h3>L3 · 参数化 g-formula</h3><label>随访期数 <input id="l3-followup" type="number" min="2" max="24" value="3"></label><label>生物标志物 <select id="l3-kind"><option value="continuous">连续</option><option value="binary">二元</option></select></label><label>滞后阶数 <select id="l3-lag"><option value="1">1</option><option value="2">2</option></select></label><label>动态阈值方向 <select id="l3-operator"><option value=">=">≥</option><option value="<=">≤</option></select></label><label>动态阈值 <input id="l3-threshold" type="number" step="any" value=""></label><label><input id="l3-sustain" type="checkbox">启动后持续治疗</label><label>MC 样本量 <input id="l3-mc" type="number" value="2000"></label><label>Bootstrap 次数 <input id="l3-bootstrap" type="number" value="40"></label><label>自然病程 CIF 最大绝对校准残差（研究者必填） <input id="l3-calibration" type="number" min="0" max="0.15" step="any" value=""></label><label>随机种子 <input id="l3-seed" type="number" value="42"></label><label>合成例数 <input id="l3-cases" type="number" min="100" max="20000" value="2000"></label></div>
+    </div>''' if wizard_longitudinal_enabled else ""
+    longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><button type="button" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
+    longitudinal_step5_html = '''<div id="step5-longitudinal" class="hidden"><div id="longitudinal-result"></div></div>''' if wizard_longitudinal_enabled else ""
     benchmark_script = (
         (Path(__file__).with_name("wizard_benchmark_ui.js")).read_text(encoding="utf-8")
         if benchmarking_enabled
@@ -565,6 +578,7 @@ def workbench_home_view(
   <div id="sim-step3-design-switcher" class="ccw-submode-bar hidden" data-ccw-sim-only="1">
     <button type="button" id="btn-sim-design-static" class="ccw-submode-btn active" onclick="switchSimDesignMode('static')">经典基线静态 / 地标预演</button>
     <button type="button" id="btn-sim-design-ccw" class="ccw-submode-btn" onclick="switchSimDesignMode('grace_period_ccw')">🧪 合成宽限期 CCW 不朽时间偏倚实验台（synthetic_only）</button>
+    {longitudinal_switch_html}
   </div>
 
   <div id="step3-ccw-config" class="hidden" data-wizard-ccw-step="3">
@@ -647,6 +661,7 @@ def workbench_home_view(
     </div>
   </div>
 """
+        ccw_step3_panel_html = ccw_step3_panel_html.replace("{longitudinal_switch_html}", longitudinal_switch_html)
         ccw_step4_panel_html = """
   <div id="step4-ccw-panel" class="hidden" data-wizard-ccw-step="4">
     <div class="ccw-synth-guard">
@@ -680,6 +695,14 @@ def workbench_home_view(
       <strong>synthetic_only 纯合成教学演示：单主体克隆时间轴仅用于解释 CCW 的对称克隆与人工删失计算机制，绝不输出个体反事实效果（ITE）、个体生存预测或临床治疗建议</strong>
     </div>
     <div class="ccw-subject-explorer" data-ccw-subject-explorer="5"></div>
+  </div>
+"""
+
+    if wizard_longitudinal_enabled and not wizard_ccw_enabled:
+        ccw_step3_panel_html = f"""
+  <div id="sim-step3-design-switcher" class="ccw-submode-bar hidden" data-ccw-sim-only="1">
+    <button type="button" id="btn-sim-design-static" class="ccw-submode-btn active" onclick="switchSimDesignMode('static')">经典基线静态 / 地标预演</button>
+    {longitudinal_switch_html}
   </div>
 """
 
@@ -942,6 +965,7 @@ def workbench_home_view(
 
 <!-- ==================== STEP 3 ==================== -->
 <section id="panel-step-3" data-wizard-step="3" class="wizard-panel hidden">
+  {longitudinal_step3_html}
   {ccw_step3_panel_html}
   <div id="selected-rct-summary"></div>
   <div id="study-timeline" class="timeline-card" data-timeline-svg="1">
@@ -1078,6 +1102,7 @@ def workbench_home_view(
 
 <!-- ==================== STEP 4 ==================== -->
 <section id="panel-step-4" data-wizard-step="4" class="wizard-panel hidden">
+  {longitudinal_step4_html}
   <div id="step4-standard-panel">
     <div id="preflight-status" class="notice">完成时间轴配置后，这里在一秒内给出纳排漏斗与加权前后 |SMD|。</div>
     <div id="preflight-funnel" class="funnel" data-attrition-funnel="1"></div>
@@ -1093,6 +1118,7 @@ def workbench_home_view(
 
 <!-- ==================== STEP 5 ==================== -->
 <section id="panel-step-5" data-wizard-step="5" class="wizard-panel hidden">
+  {longitudinal_step5_html}
   <div id="step5-standard-panel">
     <div id="clinical-ladder" data-clinical-ladder="3tier" data-tier-dashboard="1"></div>
     {step5_benchmark_drawer_html}
@@ -2327,6 +2353,7 @@ async function pollDualRun(runId) {{
 }}
 
 {ccw_script}
+{longitudinal_script}
 {benchmark_script}
 initBootCards();
 </script>

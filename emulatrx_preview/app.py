@@ -74,6 +74,8 @@ from .wizard_ccw import (
     render_ccw_run_or_blocked_html,
     wizard_ccw_disabled_payload,
 )
+from .wizard_longitudinal import execute_wizard_longitudinal
+from emulatrx_tte._common import is_wizard_longitudinal_enabled
 
 
 UPLOAD_READ_CHUNK_BYTES = 65536
@@ -90,7 +92,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY"):
         status_http = 403
     elif exc.code == "MISCLASSIFICATION_QBA_SYNTHETIC_ONLY":
         status_http = 403
@@ -124,6 +126,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "PROTOCOL_DOC_FEATURE_DISABLED",
         "BENCHMARKING_FEATURE_DISABLED",
         "WIZARD_CCW_FEATURE_DISABLED",
+        "WIZARD_LONGITUDINAL_DISABLED",
         "TIPPING_CONTOUR_FEATURE_DISABLED",
         "SEQUENTIAL_TRIALS_DISABLED",
         "SUBGROUP_HTE_DISABLED",
@@ -1025,6 +1028,7 @@ async def home(request):
     return page(
         workbench_home_view(
             wizard_ccw_enabled=is_wizard_ccw_enabled(),
+            wizard_longitudinal_enabled=is_wizard_longitudinal_enabled(),
             benchmarking_enabled=is_benchmarking_enabled(),
             synthetic_instance_only=is_synthetic_instance_only(),
             startup_purge_disabled=is_startup_purge_disabled(),
@@ -1190,6 +1194,15 @@ async def api_v1_tte_sequential_run_synthetic(request):
         if not is_sequential_trials_enabled():
             raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
         result = runner.run_sequential_synthetic(payload.get("protocol"), seed=payload.get("seed", 42), cases=payload.get("cases", 500), cohort_csv=payload.get("cohort_csv"))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_v1_tte_wizard_longitudinal(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=2_100_000)
+        result = execute_wizard_longitudinal(payload, runner, request.path_params["method"])
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)
@@ -1570,6 +1583,7 @@ inner = Starlette(
         Route("/api/v1/tte/ltmle/run-synthetic", api_v1_tte_ltmle_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/misclassification-qba", api_v1_tte_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
+        Route("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", api_v1_tte_wizard_longitudinal, methods=["POST"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects", api_v1_tte_ccw_subjects, methods=["GET"]),

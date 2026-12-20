@@ -315,3 +315,7 @@ CI：`tests/test_outcome_misclassification_qba.py`；容器 CLI 冒烟使用 `ex
 ## EmulatRx-L4 · 合成纵向 LTMLE 与 g-formula 并排对照
 
 规范工具 22 个、兼容别名 6 个、总工具 28 个；只读资源 9 项。CLI：`validate-ltmle-protocol`、`synth-ltmle`、`run-ltmle`。REST：`POST /api/v1/tte/ltmle/run-synthetic`。MCP：`run_ltmle_synthetic`，只读 Schema：`emulatrx://schemas/tte-ltmle-v1`。输入必须为 `synthetic_only`，`positivity_gate.max_cumulative_ipw` 必填且无默认。动态支撑或截尾前权重越界时 `exit 3`，只写支撑诊断和报告。`EMULATRX_ENABLE_LTMLE=0` 返回 `LTMLE_DISABLED`。比较卡同时给出逐策略 LTMLE 与 g-formula 风险及自然病程校准状态；估计分歧不能唯一归因。CI 包含 `tests/test_tte_ltmle.py`。
+
+## EmulatRx-W3 · 五步向导双纵向纯合成实验台
+
+第 3–5 步支持 L2 序贯目标试验与 L3 参数化 g-formula。`POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 接受 Web Basic 或命名空间绑定 Bearer 鉴权；上传 `user_cohort` 会话、非合成来源及外部队列返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`。缺失研究者预设的检出阈值或校准阈值返回 HTTP 422；`exit 3` 只发布首屏门禁诊断，对标徽章置灰。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 `503 WIZARD_LONGITUDINAL_DISABLED`，底层 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0` / `EMULATRX_ENABLE_GFORMULA=0` 分别返回 `503 SEQUENTIAL_TRIALS_DISABLED` / `503 GFORMULA_DISABLED`。通过态下载沿用原引擎报告、租户锁和范围 A SHA-256 清单。CI：`tests/test_wizard_longitudinal.py`。
