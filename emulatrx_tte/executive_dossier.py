@@ -140,6 +140,8 @@ _AGGREGATE_AUDIT_ARTIFACTS = (
     "tipping_point_contour.svg",
     "subgroup_hte.json",
     "subgroup_hte.svg",
+    "misclassification_qba.json",
+    "misclassification_qba.svg",
     "bundle/tipping_point_contour.json",
     "bundle/tipping_point_contour.svg",
     "bundle/subgroup_hte.json",
@@ -1422,6 +1424,7 @@ def render_executive_dossier(
     curve_series: list[dict[str, Any]] | None = None,
     benchmark_result: dict[str, Any] | None = None,
     subgroup_hte: dict[str, Any] | None = None,
+    misclassification_qba: dict[str, Any] | None = None,
     artifact_sha256_map: dict[str, str] | None = None,
     code_commit: str | None = None,
     code_dirty: bool | None = None,
@@ -1447,6 +1450,7 @@ def render_executive_dossier(
         "curve_series": curve_series,
         "benchmark_result": benchmark_result,
         "subgroup_hte": subgroup_hte,
+        "misclassification_qba": misclassification_qba,
         "artifact_sha256_map": artifact_sha256_map,
         "code_commit": code_commit,
         "code_dirty": code_dirty,
@@ -1656,6 +1660,10 @@ def render_executive_dossier(
         curve_series=eff_curves,
         tipping_contour=eff_tipping,
     )
+    if gate_passed and source_mode == SOURCE_MODE_SYNTHETIC_ONLY and misclassification_qba is not None:
+        from .misclassification_qba import is_outcome_misclassification_qba_enabled, render_misclassification_section
+        if is_outcome_misclassification_qba_enabled():
+            chapter2_html += render_misclassification_section(misclassification_qba)
     subgroup_html = ""
     if gate_passed and source_mode == SOURCE_MODE_SYNTHETIC_ONLY and subgroup_hte is not None:
         from .subgroup_hte import DISCLAIMER, assert_no_row_level_data, is_subgroup_hte_enabled, render_subgroup_svg
@@ -2333,6 +2341,11 @@ def render_executive_dossier_from_run_dir(
         read_strict_json(subgroup_file, max_bytes=2 * 1024 * 1024)[1]
         if subgroup_file is not None else None
     )
+    misclassification_file = _first_existing_file(run_dir, ("misclassification_qba.json",))
+    misclassification_obj = (
+        read_strict_json(misclassification_file, max_bytes=20 * 1024 * 1024)[1]
+        if misclassification_file is not None else None
+    )
 
     eff_benchmark = benchmark_result
     if eff_benchmark is None:
@@ -2433,6 +2446,7 @@ def render_executive_dossier_from_run_dir(
         curve_series=curves,
         benchmark_result=eff_benchmark,
         subgroup_hte=subgroup_obj,
+        misclassification_qba=misclassification_obj,
         artifact_sha256_map=artifact_shas,
         code_commit=code_commit,
         code_dirty=code_dirty,

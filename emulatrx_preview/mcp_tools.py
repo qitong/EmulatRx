@@ -79,6 +79,7 @@ CANONICAL_TOOLS = (
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
     "run_sequential_target_trials",
+    "run_outcome_misclassification_qba",
     "run_gformula_synthetic",
     "run_ltmle_synthetic",
     "get_tte_run_status",
@@ -104,6 +105,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-sequential-v1",
     "emulatrx://schemas/tte-gformula-v1",
     "emulatrx://schemas/tte-ltmle-v1",
+    "emulatrx://schemas/tte-misclassification-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -1456,6 +1458,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv)
 
+    @mcp.tool(description="Run synthetic-only t* primary-outcome misclassification QBA/PBA from aggregate risks, explicit priors and arm correlation.")
+    def run_outcome_misclassification_qba(protocol: dict, upstream_run_id: str | None = None) -> dict:
+        return runner.run_outcome_misclassification_qba(protocol, upstream_run_id=upstream_run_id)
+
     @mcp.tool(description="Run synthetic-only longitudinal parametric g-formula and persist aggregate artifacts.")
     def run_gformula_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         return runner.run_gformula_synthetic(protocol,seed=seed,cases=cases,cohort_csv=cohort_csv)
@@ -1554,6 +1560,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
+        if kind == "outcome_misclassification_qba":
+            return runner.get(run_id)
         if kind == "ltmle":
             _sequential_read_guard(run_id)
             diagnostics_path=runner._assert_run_artifact_contained(root,root/'ltmle_diagnostics.json')
@@ -1748,6 +1756,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-ltmle-v1", mime_type="application/schema+json")
     def tte_ltmle_schema() -> str:
         return _read_repo_text("schemas", "tte-ltmle-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-misclassification-v1", mime_type="application/schema+json")
+    def tte_misclassification_schema() -> str:
+        return _read_repo_text("schemas", "tte-misclassification-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:
