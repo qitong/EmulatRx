@@ -64,7 +64,10 @@ def _prior_mean(prior: dict) -> float:
         scale = max(prior["alpha"], prior["beta"])
         return (prior["alpha"] / scale) / ((prior["alpha"] / scale) + (prior["beta"] / scale))
     a, b, c, d = (prior[k] for k in ("min", "mode_low", "mode_high", "max"))
-    return ((d*d + c*d + c*c) - (b*b + a*b + a*a)) / (3*(d+c-b-a))
+    # Shift to zero before squaring: the direct analytic form loses precision
+    # when a narrow prior lies far from zero.
+    b0, c0, d0 = b-a, c-a, d-a
+    return a + ((d0*d0 + c0*d0 + c0*c0) - b0*b0) / (3*(d0+c0-b0))
 
 
 def _prior_max(prior: dict) -> float:

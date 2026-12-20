@@ -22,7 +22,7 @@ from jsonschema import Draft202012Validator
 
 from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
 from emulatrx_tte.misclassification_qba import (
-    _draw_priors, analyze_misclassification, render_qba_svg,
+    _draw_priors, _prior_mean, analyze_misclassification, render_qba_svg,
     run_misclassification_qba, validate_misclassification_protocol,
 )
 
@@ -115,6 +115,13 @@ class OutcomeMisclassificationQBAAcceptance(unittest.TestCase):
         reject_static(lambda p: p.pop("rho_se"))
         reject_static(lambda p: p["qba_grid"]["se_treated"].append(0.01))
         reject_static(lambda p: p["pba_priors"].update(se_treated={"family": "beta", "alpha": 1, "beta": 99}))
+        narrow_high = float(np.nextafter(0.6, 1.0))
+        narrow = {"family": "trapezoidal", "min": 0.6, "mode_low": 0.6,
+                  "mode_high": narrow_high, "max": narrow_high}
+        self.assertAlmostEqual(_prior_mean(narrow), 0.6, places=12)
+        p = copy.deepcopy(EXAMPLE)
+        p["pba_priors"] = dict.fromkeys(("se_treated", "se_control", "sp_treated", "sp_control"), narrow)
+        validate_misclassification_protocol(p)
         p = copy.deepcopy(EXAMPLE)
         p["qba_grid"]["sp_control"] = [0.89, 0.96]
         cell = next(c for c in analyze_misclassification(p)["qba_grid"] if c["sp_control"] == 0.89)
