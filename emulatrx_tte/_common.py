@@ -285,6 +285,14 @@ def is_sequential_trials_enabled(env: dict[str, str] | None = None) -> bool:
         raise ContractError("SEQUENTIAL_TRIALS_DISABLED", str(exc)) from exc
 
 
+def is_wizard_longitudinal_enabled(env: dict[str, str] | None = None) -> bool:
+    """Strict, default-on switch for the synthetic longitudinal wizard."""
+    try:
+        return parse_strict_bool_env("EMULATRX_ENABLE_WIZARD_LONGITUDINAL", default=True, env=env)
+    except RuntimeError as exc:
+        raise ContractError("WIZARD_LONGITUDINAL_DISABLED", str(exc)) from exc
+
+
 def is_synthetic_instance_only(env: dict[str, str] | None = None) -> bool:
     """Return True when the server-side pure synthetic instance hard-lock is active."""
     return parse_strict_bool_env("EMULATRX_SYNTHETIC_INSTANCE_ONLY", default=False, env=env)
