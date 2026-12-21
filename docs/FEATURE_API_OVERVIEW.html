@@ -491,16 +491,16 @@
 </tbody></table>
 <p>通过时输出 <code>gformula_natural_course.json</code>、<code>gformula_estimates.json</code>、<code>gformula_cif_curves.svg</code>、<code>gformula_report.html</code>。任一 &lt;5 计数触发整期双单元、总数、主体数与遵循人数运行级一致遮蔽，并扫描全部公开产物的主体令牌。</p></section>
 <section id="misclassification-s3"><h2>EmulatRx-S3 · 主结局 t* 测量错分 QBA/PBA</h2>
-<p>仅纯合成双臂聚合风险和有效样本量。QBA 逐格反解 Se/Sp 校正风险并标记不可能观测风险；PBA 显式梯形或 Beta 先验、臂间非差异 / 高斯 Copula 正相关 / 独立差异结构，以及必填兼容抽样率下限。固定种子双设定各 200 次合成覆盖率校准；结果不构成临床疗效证据。</p>
+<p>仅纯合成双臂聚合风险和有效样本量。QBA 逐格反解 Se/Sp 校正风险并标记不可能观测风险；PBA 显式梯形或 Beta 先验、臂间非差异 / 高斯 Copula 正相关 / 独立差异结构，以及必填兼容抽样率下限。固定种子双设定各 200 次合成覆盖率校准；结果不构成临床疗效证据。<code>compatible_draw_fraction</code> 低于方案门槛与比例达标但 <code>compatible_draws &lt; min_compatible_draws_floor = 5</code> 是两个独立阻断原因；零兼容抽样另标 <code>all_draws_rejected=true</code>。兼容抽样数 &gt;=5 仅是防止退化分位数输出的最低样本数底线，不能单独证明 2.5%/97.5% 尾部分位数稳定或名义覆盖率达标。详见 <a href="EmulatRx-1221-S3-PBA-Limit-Diagnostics-PRD-2026-12-21.md">1221 分层诊断 PRD</a>。</p>
 <table><thead><tr><th>表面</th><th>入口</th><th>门禁与范围 A 产物</th></tr></thead><tbody>
-<tr><td>CLI</td><td><code>validate-misclassification-protocol --protocol</code>；<code>run-misclassification-qba --protocol --out [--upstream-run-dir | --upstream-estimates-json --upstream-diagnostics-json]</code></td><td>静态非法退出 2 零输出；已存在 --out 返回结构化 OUTPUT_EXISTS、退出 2 且既有字节不变；运行期兼容率不足或上游阻断退出 3，零校正区间。</td></tr>
+<tr><td>CLI</td><td><code>validate-misclassification-protocol --protocol</code>；<code>run-misclassification-qba --protocol --out [--upstream-run-dir | --upstream-estimates-json --upstream-diagnostics-json]</code></td><td>静态非法退出 2 零输出；已存在 --out 返回结构化 OUTPUT_EXISTS、退出 2 且既有字节不变；运行期兼容比例不足、比例达标但兼容数 &lt;5 或上游阻断退出 3，零校正区间。</td></tr>
 <tr><td>REST / Web</td><td><code>POST /api/v1/tte/misclassification-qba</code>；<code>GET /runs/{run_id}/report</code>、<code>/executive-dossier</code>、<code>/artifacts/{name}</code>；范围 A 清单与 ACK</td><td>绑定租户鉴权、租户锁及软链路径核验；通过后 QBA JSON、纯十六进制 SVG、离线总报告和 SHA-256 清单。绑定上游时同步刷新其总报告第二章敏感性节。</td></tr>
 <tr><td>MCP</td><td><code>run_outcome_misclassification_qba</code>、只读 <code>emulatrx://schemas/tte-misclassification-v1</code>、通用状态/摘要/导出/ACK</td><td>23 个规范工具、6 个别名、29 个总工具、10 项只读资源，HTTP 与 stdio 共用注册。</td></tr>
 </tbody></table>
 <table><thead><tr><th>层级</th><th>机器码</th><th>处理</th></tr></thead><tbody>
 <tr><td>exit 2 / HTTP 403</td><td><code>MISCLASSIFICATION_QBA_SYNTHETIC_ONLY</code>、<code>PATH_TRAVERSAL_BLOCKED</code></td><td>非合成来源或软链路径拒绝。</td></tr>
 <tr><td>exit 2 / HTTP 422</td><td><code>INVALID_MISCLASSIFICATION_PROTOCOL</code>、<code>UPSTREAM_AGGREGATE_MISMATCH</code>、<code>ROW_LEVEL_DATA_PROHIBITED</code></td><td>缺预指定先验/相关结构/兼容率下限、静态非信息性格点或先验、上游汇总不符及个体令牌拒绝。</td></tr>
-<tr><td>exit 3 / HTTP 409</td><td><code>INSUFFICIENT_COMPATIBLE_PBA_DRAWS</code>、<code>UPSTREAM_GATE_BLOCKED</code></td><td>只留兼容率与剔除诊断；上游阻断零新运行。</td></tr>
+<tr><td>exit 3 / HTTP 409</td><td><code>INSUFFICIENT_COMPATIBLE_PBA_DRAWS</code>、<code>INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT</code>、<code>UPSTREAM_GATE_BLOCKED</code></td><td>前者为比例低于门槛，后者为比例达标但兼容数 &lt;5；诊断含总数、兼容数、比例、两项门槛、原因码、全拒绝标识和局限性。两类 PBA 阻断均无区间 JSON/SVG；上游阻断零新运行。</td></tr>
 <tr><td>exit 2</td><td><code>OUTPUT_EXISTS</code></td><td>CLI --out 已存在目录、文件或软链时失败关闭，既有工件字节不变。</td></tr>
 <tr><td>exit 2 / HTTP 503</td><td><code>OUTCOME_MISCLASSIFICATION_QBA_DISABLED</code></td><td><code>EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0</code> 关闭新运行和 S3 工件读取。</td></tr>
 </tbody></table><p>CI：<code>tte-foundation</code> 与 <code>service</code> 均显式执行 <code>tests/test_outcome_misclassification_qba.py</code>；示例：<code>examples/tte_misclassification_v1.json</code>。剔除计数 &lt;5 遮蔽，全部 JSON/SVG/HTML 递归扫描个体令牌。</p></section>
