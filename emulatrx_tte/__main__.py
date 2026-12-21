@@ -749,7 +749,12 @@ def main(argv: list[str] | None = None) -> int:
             )
     except ContractError as exc:
         msg = str(exc)
-        print(msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}", file=sys.stderr)
+        err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
+        if args.command in ("run-misclassification-qba", "validate-misclassification-protocol"):
+            print(json.dumps({"code": exc.code, "error_code": exc.code, "error": err_text},
+                             ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        else:
+            print(err_text, file=sys.stderr)
         return 2
     except GateBlockedError as exc:
         codes = ", ".join(f["code"] for f in exc.gate_failures)

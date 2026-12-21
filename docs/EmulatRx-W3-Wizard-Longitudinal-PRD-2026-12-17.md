@@ -4,7 +4,7 @@
 
 第 3 步选择 L2 多起点序贯目标试验或 L3 参数化 g-formula。第 4 步配置门禁阈值并运行。第 5 步先展示全期诊断，通过后才展示三阶去偏比较、引擎原版 SVG 与离线报告。`exit 3` 首屏红灯，不发布反事实估计和策略曲线，对标徽章置灰。切换步骤或子模式时取消在途请求。
 
-`POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 继承 Web Basic 与命名空间 Bearer 鉴权。`session_id`、`user_cohort` 或外部队列返回 403。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 503；底层 L2/L3 开关分别返回 503。协议缺失预设门禁返回 422。运行和报告沿用租户锁、配额、软链保护与范围 A SHA-256 清单。
+`POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 继承 Web Basic 与命名空间 Bearer 鉴权。`session_id`、`user_cohort`、`data_mode != "synthetic_only"` 或外部队列返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`；任意层 `raw_records` 返回 `422 ROW_LEVEL_DATA_PROHIBITED`，拒绝后运行根目录零新增运行目录。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 503；底层 L2/L3 开关分别返回 503。协议缺失预设门禁返回 422。运行和报告沿用租户锁、配额、软链保护与范围 A SHA-256 清单。
 
 | 验收 | 正例 | 反例 / 阻断 |
 | --- | --- | --- |

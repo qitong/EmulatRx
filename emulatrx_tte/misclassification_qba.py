@@ -383,6 +383,16 @@ def render_misclassification_report(result: dict | None, diagnostics: dict | Non
 
 def run_misclassification_qba(protocol_path: Path, out_dir: Path, *, upstream_status: dict | None = None,
                               upstream_estimates: dict | None = None, upstream_diagnostics: dict | None = None) -> dict:
+    out_dir = Path(out_dir)
+    if out_dir.exists() or out_dir.is_symlink():
+        raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out_dir}")
+
+    def create_output_dir() -> None:
+        try:
+            out_dir.mkdir(parents=False, exist_ok=False)
+        except FileExistsError as exc:
+            raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out_dir}") from exc
+
     _, protocol = read_strict_json(Path(protocol_path))
     if not isinstance(protocol, dict) or protocol.get("data_mode") != "synthetic_only":
         raise ContractError("MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
@@ -399,13 +409,11 @@ def run_misclassification_qba(protocol_path: Path, out_dir: Path, *, upstream_st
         result = analyze_misclassification(protocol)
     except GateBlockedError as exc:
         if getattr(exc, "diagnostics", None) is not None:
-            out_dir = Path(out_dir)
-            out_dir.mkdir(parents=False, exist_ok=False)
+            create_output_dir()
             (out_dir / "misclassification_diagnostics.json").write_bytes(json_bytes(exc.diagnostics))
             (out_dir / "clinician_executive_dossier.html").write_text(render_misclassification_report(None, exc.diagnostics), encoding="utf-8")
         raise
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=False, exist_ok=False)
+    create_output_dir()
     (out_dir / "misclassification_qba.json").write_bytes(json_bytes(result))
     (out_dir / "misclassification_qba.svg").write_text(render_qba_svg(result), encoding="utf-8")
     (out_dir / "clinician_executive_dossier.html").write_text(render_misclassification_report(result), encoding="utf-8")

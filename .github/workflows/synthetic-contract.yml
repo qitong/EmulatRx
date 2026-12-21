@@ -42,3 +42,7 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_*.py' -v
       - name: Test prespecified synthetic subgroup HTE
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_subgroup_hte.py' -v
+      - name: Test synthetic outcome misclassification QBA and PBA
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_outcome_misclassification_qba.py' -v
+      - name: Test synthetic entry contract alignment
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_contract_alignment_1221.py' -v
