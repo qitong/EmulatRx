@@ -3461,6 +3461,8 @@ class TTERunner:
                 _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "run_manifest.json"), _bytes(manifest))
                 status.update(state="blocked" if blocked else "completed", stage="blocked" if blocked else "completed",
                               finished_utc=self._monotonic_terminal_utc_iso(status))
+                if blocked:
+                    status["error_code"] = blocked.code
                 self._write_status(dest, status)
                 if upstream_dir is not None and not blocked:
                     self._attach_misclassification_to_upstream(upstream_dir, result)

@@ -297,11 +297,11 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 
 ## EmulatRx-S3 · 主结局 t* 测量错分 QBA/PBA
 
-仅接受 `synthetic_only` 双臂聚合风险、有效样本量和显式指定的四参数 Se/Sp 网格及先验；不接触患者行数据。QBA 逐格反解风险并诚实标记 `INCOMPATIBLE_WITH_OBSERVED_RISK`；PBA 用梯形或 Beta 先验、非差异/高斯 Copula 正相关/独立差异三种臂间结构传播系统误差和有效样本量随机误差。`min_compatible_draw_fraction` 必填，无默认临床范围。200 次两设定合成覆盖率校准及误设相关结构区间宽度检验见 [`S3 PRD`](EmulatRx-S3-Outcome-Misclassification-QBA-PRD-2026-12-17.md)。
+仅接受 `synthetic_only` 双臂聚合风险、有效样本量和显式指定的四参数 Se/Sp 网格及先验；不接触患者行数据。QBA 逐格反解风险并诚实标记 `INCOMPATIBLE_WITH_OBSERVED_RISK`；PBA 用梯形或 Beta 先验、非差异/高斯 Copula 正相关/独立差异三种臂间结构传播系统误差和有效样本量随机误差。`min_compatible_draw_fraction` 必填，无默认临床范围。比例 `compatible_draw_fraction < min_compatible_draw_fraction` 与比例达标但 `compatible_draws < min_compatible_draws_floor = 5` 分别阻断；`compatible_draws = 0` 另有 `all_draws_rejected=true`。`>=5` 仅是防止退化分位数输出的最低样本数底线，不能单独证明 2.5%/97.5% 尾部分位数稳定或名义覆盖率达标。详见 [`S3 PRD`](EmulatRx-S3-Outcome-Misclassification-QBA-PRD-2026-12-17.md) 与 [`1221 分层诊断 PRD`](EmulatRx-1221-S3-PBA-Limit-Diagnostics-PRD-2026-12-21.md)。
 
 | 入口 | 命令、路由或资源 | 错误与产物 |
 | --- | --- | --- |
-| CLI | `validate-misclassification-protocol --protocol <json>`；`run-misclassification-qba --protocol <json> --out <dir> [--upstream-run-dir <dir> | --upstream-estimates-json <json> --upstream-diagnostics-json <json>]` | 静态协议错误 `exit 2` 零落盘；兼容率不足或上游门禁阻断 `exit 3`，只留聚合诊断与红灯报告。 |
+| CLI | `validate-misclassification-protocol --protocol <json>`；`run-misclassification-qba --protocol <json> --out <dir> [--upstream-run-dir <dir> | --upstream-estimates-json <json> --upstream-diagnostics-json <json>]` | 静态协议错误 `exit 2` 零落盘；兼容比例不足、比例达标但抽样数 `<5` 或上游门禁阻断 `exit 3`，只留聚合诊断与红灯报告。 |
 | REST / Web | `POST /api/v1/tte/misclassification-qba`；`GET /runs/{run_id}/report`、`/executive-dossier`、`/artifacts/{name}`；范围 A 清单与 ACK | 绑定租户的 Bearer 或 default Basic；上游 `run_id` 只解析同租户、已通过门禁的合成 TTE。QBA JSON/SVG、总报告与 SHA-256 清单；绑定上游时同步刷新上游总报告第二章敏感性节。 |
 | MCP | `run_outcome_misclassification_qba`、`emulatrx://schemas/tte-misclassification-v1`；通用状态、摘要、清单、导出、ACK | 当前共 **23 个规范工具、6 个兼容别名、29 个工具、10 项只读资源**，HTTP 与 stdio 同构。 |
 
@@ -309,7 +309,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | --- | --- | --- |
 | `exit 2` / HTTP `403` | `MISCLASSIFICATION_QBA_SYNTHETIC_ONLY`、`PATH_TRAVERSAL_BLOCKED` | 非合成上游或软链路径拒绝，零 QBA 文件。 |
 | `exit 2` / HTTP `422` | `INVALID_MISCLASSIFICATION_PROTOCOL`、`UPSTREAM_AGGREGATE_MISMATCH`、`ROW_LEVEL_DATA_PROHIBITED` | 缺先验/相关参数/兼容率下限、非信息性 QBA 格点或先验解析均值、输入与上游聚合不符、行级字段或个体令牌。 |
-| `exit 3` / HTTP `409` | `INSUFFICIENT_COMPATIBLE_PBA_DRAWS`、`UPSTREAM_GATE_BLOCKED` | 只给兼容率与剔除诊断；上游阻断时零新运行，兼容率不足时零效应/翻转 SVG。 |
+| `exit 3` / HTTP `409` | `INSUFFICIENT_COMPATIBLE_PBA_DRAWS`、`INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT`、`UPSTREAM_GATE_BLOCKED` | 前者为比例 `<` 方案门槛，后者为比例已达标但有效兼容抽样数 `<5`；诊断含总抽样数、实际兼容数、比例、门槛、原因码、全拒绝标识和统计局限说明。两类 PBA 阻断均无区间 JSON/SVG；上游阻断零新运行。 |
 | `exit 2` | `OUTPUT_EXISTS` | `--out` 目录、普通文件或软链已存在时拒绝覆盖，既有工件字节不变。 |
 | `exit 2` / HTTP `503` / MCP Error | `OUTCOME_MISCLASSIFICATION_QBA_DISABLED` | `EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0` 关闭运行与 S3 产物读取。 |
 
