@@ -24,6 +24,14 @@ def _contains_external_reference(value: Any) -> bool:
     return False
 
 
+def _contains_raw_records(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(str(key).lower() == "raw_records" or _contains_raw_records(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(_contains_raw_records(item) for item in value)
+    return False
+
+
 def execute_wizard_longitudinal(payload: dict[str, Any], runner: Any, method: str) -> dict[str, Any]:
     if method not in ("sequential", "gformula"):
         raise ContractError("INVALID_GFORMULA_PROTOCOL", "Unknown longitudinal method")
@@ -35,6 +43,8 @@ def execute_wizard_longitudinal(payload: dict[str, Any], runner: Any, method: st
         raise ContractError("GFORMULA_DISABLED", "G-formula is disabled")
     if not isinstance(payload, dict):
         raise ContractError("INVALID_SEQUENTIAL_PROTOCOL" if method == "sequential" else "INVALID_GFORMULA_PROTOCOL", "Request must be an object")
+    if _contains_raw_records(payload):
+        raise ContractError("ROW_LEVEL_DATA_PROHIBITED", "Inline raw_records are prohibited")
     # Reject bound uploads before the runner stages any input or output file.
     if (
         set(payload) - _REQUEST_KEYS
@@ -45,9 +55,9 @@ def execute_wizard_longitudinal(payload: dict[str, Any], runner: Any, method: st
     ):
         raise ContractError("WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "Uploaded cohort sessions cannot use the longitudinal wizard")
     protocol = payload.get("protocol")
-    if isinstance(protocol, dict) and protocol.get("data_mode") == "user_cohort":
+    if isinstance(protocol, dict) and protocol.get("data_mode") != "synthetic_only":
         raise ContractError("WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "Only synthetic_only protocols are accepted")
-    if "raw_records" in payload or re.search(r"SYN-[_-]", json.dumps(payload, ensure_ascii=False)):
+    if re.search(r"SYN-[_-]", json.dumps(payload, ensure_ascii=False)):
         raise ContractError("ROW_LEVEL_DATA_PROHIBITED", "Row-level data or malformed synthetic identifiers are prohibited")
     if method == "sequential":
         scenario = payload.get("scenario", "standard")

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-11-30）</title>
+  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-12-21）</title>
   <style>
     :root {
       --ink: #162e2a;
@@ -138,8 +138,8 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: 65f28165（已合入 L2 / L3 / L4）</span>
-      <span class="badge badge-pr">W3 Draft PR #53 冻结；S3 主结局错分独立待审 Draft PR</span>
+      <span class="badge badge-main">main 基线: 8bbeae3a（已合入 L2 / L3 / L4 / W3 / S3）</span>
+      <span class="badge badge-pr">EmulatRx-1221-CONTRACT · 纯合成入口契约对齐 Draft PR</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
     <h1>qitong/EmulatRx · 功能、核心 API 与自动化测试矩阵概览</h1>
@@ -242,13 +242,13 @@
         </tr>
         <tr>
           <td><strong>MCP 工具（<code>POST /mcp</code>）</strong></td>
-          <td>22 项常规工具（例如 <code>run_gformula_synthetic</code> 与 <code>run_ltmle_synthetic</code>）：<code>parse_research_idea</code> · <code>ingest_cohort_session</code> · <code>delete_cohort_session</code> · <code>search_target_rcts</code> · <code>audit_target_rct_alignment</code> · <code>draft_tte_protocol</code> · <code>render_tte_protocol_document</code> · <code>validate_tte_protocol</code> · <code>validate_ccw_protocol</code> · <code>diagnose_tte_feasibility</code> · <code>run_static_or_landmark_tte</code> · <code>run_grace_period_ccw</code> · <code>get_tte_run_status</code> · <code>get_tte_artifact_manifest</code> · <code>acknowledge_tte_handback</code> · <code>get_tte_result_summary</code> · <code>export_tte_artifact</code>；受 <code>EMULATRX_ENABLE_BENCHMARKING</code> 控制执行的第 23 个工具 <code>benchmark_rct_and_negative_control</code>；别名 <code>profile_cohort_session</code> · <code>start_user_cohort_tte</code> · <code>start_simulated_rct_tte</code> · <code>start_synthetic_tte</code> · <code>get_tte_run</code> · <code>read_tte_artifact</code>；stdio <code>python -m emulatrx_tte mcp-serve</code>；10 项只读资源 <code>emulatrx://schemas/tte-protocol-v1</code> · <code>emulatrx://schemas/tte-ccw-v1</code> · <code>emulatrx://schemas/tte-benchmark-v1</code> · <code>emulatrx://schemas/tte-sequential-v1</code> · <code>emulatrx://schemas/tte-gformula-v1</code> · <code>emulatrx://schemas/tte-ltmle-v1</code> · <code>emulatrx://schemas/tte-misclassification-v1</code> · <code>emulatrx://samples/catalog</code> · <code>emulatrx://guide/error-and-gate-codes</code> · <code>emulatrx://guides/multiuser-upload-and-stages</code>。通过门禁的 <code>get_tte_result_summary</code> 含 <code>clinical_comparison_ladder</code> 与 <code>what_tte_controlled_beyond_psm</code></td>
+          <td>23 项规范工具（例如 <code>run_gformula_synthetic</code> 与 <code>run_ltmle_synthetic</code>）：<code>parse_research_idea</code> · <code>ingest_cohort_session</code> · <code>delete_cohort_session</code> · <code>search_target_rcts</code> · <code>audit_target_rct_alignment</code> · <code>draft_tte_protocol</code> · <code>render_tte_protocol_document</code> · <code>validate_tte_protocol</code> · <code>validate_ccw_protocol</code> · <code>diagnose_tte_feasibility</code> · <code>run_static_or_landmark_tte</code> · <code>run_grace_period_ccw</code> · <code>get_tte_run_status</code> · <code>get_tte_artifact_manifest</code> · <code>acknowledge_tte_handback</code> · <code>get_tte_result_summary</code> · <code>export_tte_artifact</code>；受 <code>EMULATRX_ENABLE_BENCHMARKING</code> 控制执行的规范工具 <code>benchmark_rct_and_negative_control</code>；别名 <code>profile_cohort_session</code> · <code>start_user_cohort_tte</code> · <code>start_simulated_rct_tte</code> · <code>start_synthetic_tte</code> · <code>get_tte_run</code> · <code>read_tte_artifact</code>；stdio <code>python -m emulatrx_tte mcp-serve</code>；10 项只读资源 <code>emulatrx://schemas/tte-protocol-v1</code> · <code>emulatrx://schemas/tte-ccw-v1</code> · <code>emulatrx://schemas/tte-benchmark-v1</code> · <code>emulatrx://schemas/tte-sequential-v1</code> · <code>emulatrx://schemas/tte-gformula-v1</code> · <code>emulatrx://schemas/tte-ltmle-v1</code> · <code>emulatrx://schemas/tte-misclassification-v1</code> · <code>emulatrx://samples/catalog</code> · <code>emulatrx://guide/error-and-gate-codes</code> · <code>emulatrx://guides/multiuser-upload-and-stages</code>。通过门禁的 <code>get_tte_result_summary</code> 含 <code>clinical_comparison_ladder</code> 与 <code>what_tte_controlled_beyond_psm</code></td>
           <td>JSON-RPC <code>tools/list</code> 与 <code>tools/call</code> 参数（支持 <code>confirm_arm_mismatch</code>、<code>confirm_protocol_mismatch</code> 及 <code>EMULATRX_ENABLE_PROTOCOL_DOC</code> 回滚开关）</td>
           <td>确定性中文方案 <code>protocol_document.md/.html</code>、结构化 JSON 结果与单块上限 <code>16 KiB</code> 的 Base64 审计产物分片读取</td>
         </tr>
         <tr>
           <td><strong>CLI 与 Python SDK</strong></td>
-          <td><code>python -m emulatrx_tte validate-protocol | render-protocol | export-clinical-summary | export-executive-dossier | synth | diagnose | estimate | run-synthetic | run-simulated | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic | benchmark-rct | mcp-serve</code><br><code>from emulatrx_tte import render_protocol_documents, render_executive_dossier, audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
+          <td><code>python -m emulatrx_tte validate-protocol | render-protocol | export-clinical-summary | export-executive-dossier | synth | diagnose | estimate | run-synthetic | run-simulated | ingest-cohort | run-user-cohort | validate-ccw | synth-ccw | run-ccw-synthetic | benchmark-rct | mcp-serve</code><br><code>from emulatrx_tte import render_protocol_documents, render_executive_dossier, audit_study_pico4d_alignment, run_grace_period_ccw, run_user_cohort_pipeline, ...</code></td>
           <td>七要素协议 JSON / <code>tte-ccw-v1</code> 宽限期协议 JSON / 脱敏队列路径与映射 JSON / <code>--run-dir</code> / 显式 <code>--seed</code> / 新目录或文件 <code>--out</code></td>
           <td>原子目录发布规范化协议、<code>protocol_document.md</code>、<code>protocol_document.html</code>、一页式临床总报告 <code>clinician_executive_dossier.html</code>、诊断表、<code>estimates.json</code> / <code>ccw_estimates.json</code>、<code>audit_report.md</code>、<code>ccw_preview_report.html</code> 与全文件 SHA-256 <code>run_manifest.json</code></td>
         </tr>
@@ -340,18 +340,16 @@
         </tr>
         <tr>
           <td><strong><code>tte-foundation</code></strong><br><small><code>synthetic-contract.yml</code></small></td>
-          <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_*.py' -v</code></td>
-          <td><strong>白盒数学解析基准与对抗性因果探针层（项数以运行器为准：<code>test_tte_foundation.py</code> + <code>test_tte_competing_risks.py</code> + <code>test_tte_ccw.py</code> + <code>test_tte_dualmode.py</code> + <code>test_tte_clinical_ladder.py</code> 三阶梯队：基线混杂、宽限期不朽时间真零效应、竞争死亡 <code>1-KM</code> 高估、GB18030 语义缺口）</strong>：双指数竞争风险解析真值、协变量依赖删失 Fine–Gray 联合 IPCW 得分方程与稳健方差 oracle、P1 双侧宽限期 CCW 零效应消偏/保护效应恢复/<code>X_tv</code> 时变协变量/截尾前极值阻断、五维 PICO-T 对齐（<code>NCT03959501</code>、<code>NCT00842556</code>、<code>Exclusion Criteria</code> 陷阱、肿瘤 <code>EGFR</code> 突变与肾脏 <code>CKD</code> 消歧、<code>user_cohort</code> 对称终点核验、显式短缩写 <code>ORR</code>/<code>CRP</code>/<code>CEA</code>/<code>LDH</code>/<code>PSA</code> 对 FLAURA 失败关闭、<code>OS</code>/<code>PFS</code> 仍对齐、CAROLINA 双盲双模拟安慰剂与 FLAURA 研究者选择 Gefitinib or Erlotinib 正对照）及三层 LLM 隐私脱敏单测。</td>
-        </tr>
+          <td><code>test_tte_*.py</code><br><code>test_subgroup_hte.py</code><br><code>test_outcome_misclassification_qba.py</code><br><code>test_contract_alignment_1221.py</code>（均 <code>unittest discover -s tests -p ... -v</code>）</td>
+          <td>科学计算及纯合成入口契约；包括 L2、L3、L4、S3 与 W3 官方样例验收。</td></tr>
         <tr>
           <td><strong><code>service</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_preview_service.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_dualmode_workbench.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_ccw*.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_benchmark_drawer.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v</code><br><code>PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_executive_dossier.py' -v</code></td>
-          <td><strong>公开入口黑盒契约层</strong>：本地 <code>127.0.0.1</code> 回环和合成 <code>NCT*</code> 夹具验证双入口、鉴权、上传、物理清除、23 个规范 MCP 工具，以及范围 A 清单/分块/ACK、第 5 步对标与阴性对照抽屉、一页式合并离线临床总报告导出与对标后原子刷新、中文方案导出与纯合成硬锁的独立测试。测试项数以运行器输出为准；<code>service</code> 与 <code>tte-foundation</code> 均执行 <code>test_tte_gformula.py</code> 和 <code>test_tte_ltmle.py</code>。</td>
-        </tr>
+          <td><code>test_subgroup_hte.py</code>、<code>test_preview_service.py</code>、<code>test_dualmode_workbench.py</code>、<code>test_wizard_ccw*.py</code>、<code>test_wizard_longitudinal.py</code>、<code>test_mcp_agent_suite.py</code>、<code>test_tte_benchmarking.py</code>、<code>test_tte_gformula.py</code>、<code>test_tte_ltmle.py</code>、<code>test_tte_sequential_trials.py</code>、<code>test_outcome_misclassification_qba.py</code>、<code>test_contract_alignment_1221.py</code>、<code>test_wizard_benchmark_drawer.py</code>、<code>test_mcp_multiuser_concurrency.py</code>、<code>test_mcp_handback_scope_a.py</code>、<code>test_protocol_doc_and_guided_mcp.py</code>、<code>test_synthetic_instance_hardlock.py</code>、<code>test_executive_dossier.py</code>、<code>test_tipping_point_contour.py</code></td>
+          <td>Web/REST/MCP 入口、特性开关、L2/L3/L4/W3/S3 与专项契约回归。</td></tr>
         <tr>
           <td><strong><code>arm64-image</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>docker build --platform linux/arm64 -f Dockerfile.preview ...</code> + 容器内 <code>run-synthetic</code> / <code>run-ccw-synthetic</code> 冒烟 + 实启容器 <code>127.0.0.1:18602</code> HTTP/MCP 与独立纯合成 <code>127.0.0.1:18614</code> 黑盒检查</td>
-          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁，运行静态竞争风险与 P1 CCW CLI 冒烟，并在真实容器网络端口上验证 <code>/healthz</code>、Basic/Bearer 隔离、23 个已注册规范工具（包含对标工具）与 10 项只读资源、CAROLINA 离线四维匹配与会话删除 <code>404</code>，并验证纯合成硬锁拒绝外部摄入。</td>
+          <td><code>docker build --platform linux/arm64 -f Dockerfile.preview ...</code> + 容器内 <code>run-synthetic</code> / <code>run-ccw-synthetic</code> / <code>synth-sequential</code> / <code>run-sequential</code> / <code>validate-misclassification-protocol</code> / <code>run-misclassification-qba</code> 冒烟 + 实启容器 <code>127.0.0.1:18602</code> HTTP/MCP 与独立纯合成 <code>127.0.0.1:18614</code> 黑盒检查</td>
+          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁，运行静态竞争风险、P1 CCW、L2 与 S3 CLI 冒烟，并在真实容器网络端口上验证 <code>/healthz</code>、Basic/Bearer 隔离、23 个已注册规范工具（包含对标工具）与 10 项只读资源、CAROLINA 离线四维匹配与会话删除 <code>404</code>，并验证纯合成硬锁拒绝外部摄入。</td>
         </tr>
       </tbody>
     </table>
@@ -443,7 +441,7 @@
   </tbody></table>
 </section>
 <section id="emulatrx-s2-subgroup-hte" aria-labelledby="s2-title">
-  <h2 id="s2-title">EmulatRx-S2 · 预设亚组效应异质性森林图（Issue #33，本 Draft PR）</h2>
+  <h2 id="s2-title">EmulatRx-S2 · 预设亚组效应异质性森林图（Issue #33，已合入 main）</h2>
   <p>首版严格 <code>synthetic_only</code> 且全行主键须为 <code>SYN-*</code>。协议 <code>prespecified_subgroups</code> 最多声明 3 个基线亚组变量，连续变量需固定切点，每项 2–4 个互斥层；不得自动扫描列或按样本选切点。详见 <code>docs/EmulatRx-S2-Subgroup-HTE-PRD-2026-12-15.md</code>。</p>
   <table><thead><tr><th>入口 / 开关 / 工件</th><th>输入与计算</th><th>返回 / 治理边界</th></tr></thead><tbody>
     <tr><td>CLI <code>subgroup-hte</code></td><td><code>--protocol</code>、<code>--cohort</code>、<code>--out-dir</code>、可选 <code>--seed</code>；先核验整体门禁，各亚组层独立重拟合 OW，在预设 <code>t*</code> 计算加权 Aalen–Johansen <code>RR_CIF</code> 和 RD。</td><td>单臂 ESS ≥30、层内 max|SMD|&lt;0.10、正值性及两臂时点主结局风险均可估才显示效应；失败层红灯、全部效应值为 <code>null</code>、稀疏原始计数 &lt;5 掩码。</td></tr>
@@ -495,7 +493,7 @@
 <section id="misclassification-s3"><h2>EmulatRx-S3 · 主结局 t* 测量错分 QBA/PBA</h2>
 <p>仅纯合成双臂聚合风险和有效样本量。QBA 逐格反解 Se/Sp 校正风险并标记不可能观测风险；PBA 显式梯形或 Beta 先验、臂间非差异 / 高斯 Copula 正相关 / 独立差异结构，以及必填兼容抽样率下限。固定种子双设定各 200 次合成覆盖率校准；结果不构成临床疗效证据。</p>
 <table><thead><tr><th>表面</th><th>入口</th><th>门禁与范围 A 产物</th></tr></thead><tbody>
-<tr><td>CLI</td><td><code>validate-misclassification-protocol --protocol</code>；<code>run-misclassification-qba --protocol --out [--upstream-run-dir | --upstream-estimates-json --upstream-diagnostics-json]</code></td><td>静态非法退出 2 零输出；运行期兼容率不足或上游阻断退出 3，零校正区间。</td></tr>
+<tr><td>CLI</td><td><code>validate-misclassification-protocol --protocol</code>；<code>run-misclassification-qba --protocol --out [--upstream-run-dir | --upstream-estimates-json --upstream-diagnostics-json]</code></td><td>静态非法退出 2 零输出；已存在 --out 返回结构化 OUTPUT_EXISTS、退出 2 且既有字节不变；运行期兼容率不足或上游阻断退出 3，零校正区间。</td></tr>
 <tr><td>REST / Web</td><td><code>POST /api/v1/tte/misclassification-qba</code>；<code>GET /runs/{run_id}/report</code>、<code>/executive-dossier</code>、<code>/artifacts/{name}</code>；范围 A 清单与 ACK</td><td>绑定租户鉴权、租户锁及软链路径核验；通过后 QBA JSON、纯十六进制 SVG、离线总报告和 SHA-256 清单。绑定上游时同步刷新其总报告第二章敏感性节。</td></tr>
 <tr><td>MCP</td><td><code>run_outcome_misclassification_qba</code>、只读 <code>emulatrx://schemas/tte-misclassification-v1</code>、通用状态/摘要/导出/ACK</td><td>23 个规范工具、6 个别名、29 个总工具、10 项只读资源，HTTP 与 stdio 共用注册。</td></tr>
 </tbody></table>
@@ -503,8 +501,9 @@
 <tr><td>exit 2 / HTTP 403</td><td><code>MISCLASSIFICATION_QBA_SYNTHETIC_ONLY</code>、<code>PATH_TRAVERSAL_BLOCKED</code></td><td>非合成来源或软链路径拒绝。</td></tr>
 <tr><td>exit 2 / HTTP 422</td><td><code>INVALID_MISCLASSIFICATION_PROTOCOL</code>、<code>UPSTREAM_AGGREGATE_MISMATCH</code>、<code>ROW_LEVEL_DATA_PROHIBITED</code></td><td>缺预指定先验/相关结构/兼容率下限、静态非信息性格点或先验、上游汇总不符及个体令牌拒绝。</td></tr>
 <tr><td>exit 3 / HTTP 409</td><td><code>INSUFFICIENT_COMPATIBLE_PBA_DRAWS</code>、<code>UPSTREAM_GATE_BLOCKED</code></td><td>只留兼容率与剔除诊断；上游阻断零新运行。</td></tr>
+<tr><td>exit 2</td><td><code>OUTPUT_EXISTS</code></td><td>CLI --out 已存在目录、文件或软链时失败关闭，既有工件字节不变。</td></tr>
 <tr><td>exit 2 / HTTP 503</td><td><code>OUTCOME_MISCLASSIFICATION_QBA_DISABLED</code></td><td><code>EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0</code> 关闭新运行和 S3 工件读取。</td></tr>
-</tbody></table><p>CI：<code>tests/test_outcome_misclassification_qba.py</code>；示例：<code>examples/tte_misclassification_v1.json</code>。剔除计数 &lt;5 遮蔽，全部 JSON/SVG/HTML 递归扫描个体令牌。</p></section>
+</tbody></table><p>CI：<code>tte-foundation</code> 与 <code>service</code> 均显式执行 <code>tests/test_outcome_misclassification_qba.py</code>；示例：<code>examples/tte_misclassification_v1.json</code>。剔除计数 &lt;5 遮蔽，全部 JSON/SVG/HTML 递归扫描个体令牌。</p></section>
 <section id="ltmle-l4"><h2>EmulatRx-L4 · 合成纵向 LTMLE 与 g-formula 并排对照</h2>
 <p>规范工具 23 个、兼容别名 6 个、总工具 29 个；只读资源 10 项。仅用于完全合成方法学教学，不构成临床疗效或处方依据。LTMLE 的一致性依赖序贯可交换性、动态正值性及至少一组序贯 nuisance 模型正确；有限样本不保证零偏倚，两组同时失配亦可偏倚。两估计器分歧不能唯一归因于单一失配，应核查自然病程残差与累积权重。</p>
 <table><thead><tr><th>表面</th><th>入口</th><th>参数与行为</th></tr></thead><tbody>
@@ -514,7 +513,20 @@
 <tr><td>错误码</td><td><code>LTMLE_DISABLED</code>、<code>LTMLE_SYNTHETIC_ONLY</code>、<code>ROW_LEVEL_DATA_PROHIBITED</code>、<code>MISSING_PRESPECIFIED_CUMULATIVE_IPW_BOUND</code>、<code>MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD</code>、<code>FUTURE_COVARIATE_PROHIBITED</code>、<code>INVALID_LTMLE_PROTOCOL</code>、<code>INVALID_LTMLE_COHORT</code>、<code>DYNAMIC_POSITIVITY_OR_CUMULATIVE_WEIGHT_BLOCKED</code></td><td>协议错误 exit 2 / HTTP 422；非合成 HTTP 403；回滚 HTTP 503；统计门禁 exit 3，绝不发布点估计或曲线</td></tr>
 </tbody></table><p>CI 测试矩阵包含 <code>tests/test_tte_ltmle.py</code>。</p></section>
 <section><h2>EmulatRx-W3 · 五步向导双纵向纯合成实验台</h2>
-<p>第 3–5 步提供 L2 序贯目标试验与 L3 参数化 g-formula。<code>POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic</code> 使用 Web Basic 或命名空间绑定 Bearer 鉴权。上传 <code>user_cohort</code> 会话、非合成来源或外部队列返回 <code>403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY</code>；缺失预设门禁返回 HTTP 422。<code>exit 3</code> 只展示门禁诊断，对标徽章置灰。<code>EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0</code> 返回 <code>503 WIZARD_LONGITUDINAL_DISABLED</code>；底层 L2/L3 开关分别返回 <code>503 SEQUENTIAL_TRIALS_DISABLED</code> / <code>503 GFORMULA_DISABLED</code>。通过态报告沿用租户锁、软链核验和范围 A SHA-256 清单。CI 包含 <code>tests/test_wizard_longitudinal.py</code>。</p></section>
+<p>第 3–5 步提供 L2 序贯目标试验与 L3 参数化 g-formula。<code>POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic</code> 使用 Web Basic 或命名空间绑定 Bearer 鉴权。上传 <code>user_cohort</code> 会话、非合成来源或外部队列返回 <code>403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY</code>；任意层 <code>raw_records</code> 返回 <code>422 ROW_LEVEL_DATA_PROHIBITED</code>，拒绝时运行根目录零新增运行目录；缺失预设门禁返回 HTTP 422。<code>exit 3</code> 只展示门禁诊断，对标徽章置灰。<code>EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0</code> 返回 <code>503 WIZARD_LONGITUDINAL_DISABLED</code>；底层 L2/L3 开关分别返回 <code>503 SEQUENTIAL_TRIALS_DISABLED</code> / <code>503 GFORMULA_DISABLED</code>。通过态报告沿用租户锁、软链核验和范围 A SHA-256 清单。CI 包含 <code>tests/test_wizard_longitudinal.py</code>。</p></section>
+
+<section id="contract-1221"><h2>EmulatRx-1221-CONTRACT · 实际入口与必填字段</h2>
+<p>基于 <code>main@8bbeae3a</code> 实际 CLI / REST / MCP 注册表。23 个规范工具、6 个兼容别名、29 个工具、10 项只读资源。功能开关关闭时工具仍在 <code>tools/list</code>，调用失败关闭。</p>
+<table><thead><tr><th>模块</th><th>CLI（括号内为必填选项）</th><th>REST / MCP（括号内为必填字段）</th><th>开关与拒绝码</th></tr></thead><tbody>
+<tr><td>L2</td><td><code>validate-sequential-protocol</code>（<code>--protocol</code>）；<code>synth-sequential</code>（<code>--protocol</code>、<code>--out</code>）；<code>run-sequential</code>（<code>--protocol</code>、<code>--cohort</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/sequential/run-synthetic</code> / <code>run_sequential_target_trials</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0</code> → <code>SEQUENTIAL_TRIALS_DISABLED</code></td></tr>
+<tr><td>L3</td><td><code>validate-gformula-protocol</code>（<code>--protocol</code>）；<code>synth-gformula</code>（<code>--protocol</code>、<code>--out</code>）；<code>run-gformula</code>（<code>--protocol</code>、<code>--cohort</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/gformula/run-synthetic</code> / <code>run_gformula_synthetic</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_GFORMULA=0</code> → <code>GFORMULA_DISABLED</code></td></tr>
+<tr><td>L4</td><td><code>validate-ltmle-protocol</code>（<code>--protocol</code>）；<code>synth-ltmle</code>（<code>--protocol</code>、<code>--out</code>）；<code>run-ltmle</code>（<code>--protocol</code>、<code>--cohort</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/ltmle/run-synthetic</code> / <code>run_ltmle_synthetic</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_LTMLE=0</code> → <code>LTMLE_DISABLED</code></td></tr>
+<tr><td>S3</td><td><code>validate-misclassification-protocol</code>（<code>--protocol</code>）；<code>run-misclassification-qba</code>（<code>--protocol</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/misclassification-qba</code> / <code>run_outcome_misclassification_qba</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0</code> → <code>OUTCOME_MISCLASSIFICATION_QBA_DISABLED</code>；已存在 <code>--out</code> → <code>OUTPUT_EXISTS</code> / exit 2</td></tr>
+<tr><td>W3</td><td>无独立 CLI；调用 L2/L3 引擎</td><td><code>POST /api/v1/tte/wizard-longitudinal/{method}/run-synthetic</code>（method 为 sequential 或 gformula，<code>protocol</code>）；无独立 MCP 向导工具</td><td><code>EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0</code> → <code>WIZARD_LONGITUDINAL_DISABLED</code>；<code>raw_records</code> → HTTP 422 <code>ROW_LEVEL_DATA_PROHIBITED</code>；外部会话 → HTTP 403 <code>WIZARD_LONGITUDINAL_SYNTHETIC_ONLY</code></td></tr>
+</tbody></table>
+<p>规范 MCP 工具：<code>parse_research_idea</code>、<code>ingest_cohort_session</code>、<code>delete_cohort_session</code>、<code>search_target_rcts</code>、<code>audit_target_rct_alignment</code>、<code>draft_tte_protocol</code>、<code>render_tte_protocol_document</code>、<code>validate_tte_protocol</code>、<code>validate_ccw_protocol</code>、<code>diagnose_tte_feasibility</code>、<code>run_static_or_landmark_tte</code>、<code>run_grace_period_ccw</code>、<code>run_sequential_target_trials</code>、<code>run_gformula_synthetic</code>、<code>run_ltmle_synthetic</code>、<code>run_outcome_misclassification_qba</code>、<code>get_tte_run_status</code>、<code>get_tte_artifact_manifest</code>、<code>acknowledge_tte_handback</code>、<code>get_tte_result_summary</code>、<code>analyze_prespecified_subgroup_hte</code>、<code>export_tte_artifact</code>、<code>benchmark_rct_and_negative_control</code>。兼容别名：<code>profile_cohort_session</code>、<code>start_user_cohort_tte</code>、<code>start_simulated_rct_tte</code>、<code>start_synthetic_tte</code>、<code>get_tte_run</code>、<code>read_tte_artifact</code>。</p>
+<p>专项 <code>SYN-CONTRACT-01..03</code>：<code>tests/test_contract_alignment_1221.py</code>；四项 CI 为 <code>validate</code>、<code>tte-foundation</code>、<code>arm64-image</code>、<code>service</code>。</p>
+</section>
 </main>
 </body>
 </html>

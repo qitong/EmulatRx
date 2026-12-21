@@ -1,6 +1,6 @@
 # `qitong/EmulatRx` 功能与核心 API 概览（Feature & API Overview）
 
-- **当前基线（2026-12-20）**：`origin/main` 为 [`65f28165`](https://github.com/qitong/EmulatRx/commit/65f28165d449d7c7ba84068927abec2e31cd1499)，已合入 L2、L3、L4。W3 Draft PR #53 冻结 HEAD `92a4925`，S3 主结局错分在独立分支开发至待审 Draft PR；不合并、不部署，不触碰旧 `8602` 或共享主机。
+- **当前基线（2026-12-21）**：`origin/main` 为 [`8bbeae3a`](https://github.com/qitong/EmulatRx/commit/8bbeae3aabf8496c0c8575a402f72e0ed1d13565)，L2、L3、L4、W3、S3 均已合入；本卡只对齐纯合成入口契约、文档与 CI。
 - **离线自包含 HTML 版本**：同目录同步维护零外链中文离线概览页 [`docs/FEATURE_API_OVERVIEW.html`](FEATURE_API_OVERVIEW.html)。
 - **定位说明**：大模型（DeepSeek / 阿里云百炼 DashScope / 标准 OpenAI 兼容接口，未挂载密钥时 100% 自动降级为本地确定性规则引擎）仅用于解析临床想法 PICO、解读严格脱敏的表级汇总画像（**铁律：绝不向外部模型发送任何一行患者记录、个体 ID 或非白名单原始分类值**）与候选目标 RCT 排序说明；底层五维 PICO-T 对齐硬上限、倾向加权门禁、竞争风险生存估计与 P1 双侧宽限期分臂 IPCW-CCW（`emulatrx_tte.ccw`，已于 `a9f98790` 合入 `main`）100% 由确定性 `emulatrx_tte` 引擎计算。
 
@@ -17,7 +17,7 @@
 | **`main@004508de` 已合入** | 双入口五步单焦点工作台 + 五维 PICO-T 对齐门禁 + 双轨 TTE | 「自有脱敏队列 / 临床研究想法」双入口（含 4 套内置样表：心肾心衰、KEYNOTE-189 免疫肺癌、CAROLINA 糖尿病心血管、FLAURA EGFR 肺癌）、实时 `ClinicalTrials.gov` 检索 + 五维 PICO-T 对齐硬上限与 `422` 确认门禁、25 MB 流式上传保护、三层脱敏 LLM 辅助、会话一键物理擦除，以及 `user_cohort` 真项目 / `simulated_cohort` 无数据模拟预演全链路 Web + REST + CLI + MCP 支持 |
 | **`main` 已合入（PR #40；Issue #30 / Item #180）** | 确定性中文《研究设计方案》导出 + MCP `render_tte_protocol_document` + 6 步引导 Skill | 双协议（`tte-protocol-v1` / `tte-ccw-v1`）零幻觉纯 Python 渲染 `protocol_document.md/.html`（含 CLI `render-protocol`、全运行管道及 `exit 3` 阻断包自动内置、`EMULATRX_ENABLE_PROTOCOL_DOC` 回滚开关、`ROW_LEVEL_DATA_PROHIBITED` 逐行记录硬拦截）、`#30` 第 6 阶段只读资源（`emulatrx://schemas/tte-benchmark-v1`、`emulatrx://guides/multiuser-upload-and-stages`）及 `skills/emulatrx-tte-guided/SKILL.md` |
 | **`main` 已合入（PR #42；Item #192）** | 服务端纯合成硬锁（`EMULATRX_SYNTHETIC_INSTANCE_ONLY=1`）+ 启动零删盘 + `:8614` 旧卷隔离预检 | 外部队列上传/票据/MCP 文件与文本摄入/自由备注全入口 `403 SYNTHETIC_INSTANCE_ONLY`（CLI `exit 2`）零字节落盘、内置 4 套样表确定性全行 `SYN-*` 主键、启动 `cleanup(startup=True)` 零 `rmtree`/零 `unlink`、`/opt/emulatrx-preview` 路径/软链/污染卷启动硬拒入、`compose.synthetic-isolated.yaml` 与 `scripts/preflight_synthetic_isolated_preview.py` |
-| **本 Draft PR（Issue #33）** | EmulatRx-S2 预设亚组 HTE（首版 `synthetic_only`） | 最多 3 个协议预声明基线变量、每项 2–4 层、连续变量固定切点；各层独立重拟合 OW，单臂 ESS ≥30 且 max\|SMD\|<0.10 才显示 `RR_CIF(t*)`；乘积交互检验及 Holm 校正；确定性离线森林图 SVG 与总报告联动。 |
+| **`main` 已合入（PR #53/#54）** | W3 纯合成双纵向向导与 S3 主结局错分 QBA/PBA | W3 经 REST 接入 L2/L3 官方纯合成样例；S3 提供 CLI、REST、MCP 聚合风险分析与 `EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA` 回滚开关。 |
 
 ---
 
@@ -87,9 +87,11 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | CI 作业（工作流文件） | 精确执行命令 | 测试性质与核心验证内容 |
 | --- | --- | --- |
 | **`validate`**<br>(`.github/workflows/synthetic-contract.yml`) | `python -m unittest discover -s tests -p 'test_demo_contract.py' -v`<br>`python -m unittest discover -s tests -p 'test_synthetic_demo.py' -v`<br>`python -m unittest discover -s tests -p 'test_public_metadata.py' -v` | **标准库契约与公开来源收据套件（26 项：`test_demo_contract.py` 11 + `test_synthetic_demo.py` 7 + `test_public_metadata.py` 8）**：零第三方依赖验证固定五字段模板契约、原子防覆写、逐字节确定性及 `ClinicalTrials.gov` 模拟 HTTP 12 键收据边界 |
-| **`tte-foundation`**<br>(`.github/workflows/synthetic-contract.yml`) | `PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_*.py' -v` | **白盒数学解析基准与对抗性因果探针套件（项数以运行器为准，涵盖 `test_tte_foundation.py`、`test_tte_competing_risks.py`、`test_tte_ccw.py`、`test_tte_dualmode.py`、`test_tte_clinical_ladder.py`、`test_tte_gformula.py`、`test_tte_ltmle.py`）**：双指数竞争风险解析真值对比、协变量依赖删失联合 IPCW Fine–Gray 得分方程与 Lin–Wei 稳健方差 oracle、P1 双侧宽限期 CCW 零效应消偏/保护效应恢复/`X_tv` 时变协变量/截尾前极值阻断、三阶证据梯队（基线混杂下粗分析有害而 PSM/IPTW/Overlap TTE 恢复保护效应、宽限期真零效应下粗分析与 1:1 PSM 仍 `RD ≤ -0.10` 而双侧 CCW 回到约 0、竞争死亡下 `1-KM` 高估 CIF）、五维 PICO-T 对齐（`NCT03959501` / `NCT00842556` / `Exclusion Criteria` 陷阱 / 肿瘤 `EGFR` 突变与肾脏 `CKD` 消歧 / `user_cohort` 对称终点匹配 / 显式短缩写 `ORR`/`CRP`/`CEA`/`LDH`/`PSA` 对 FLAURA 失败关闭 / `OS`/`PFS` 仍对齐 / CAROLINA 双盲双模拟安慰剂与 FLAURA 研究者选择 `Gefitinib or Erlotinib` 正对照）、三层 LLM 脱敏拦截器及 `user_cohort`/`simulated_cohort` CLI 闭环 |
-| **`service`**<br>(`.github/workflows/preview-service.yml`) | `PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_gformula.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_ltmle.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_preview_service.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_dualmode_workbench.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_ccw*.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_benchmark_drawer.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_multiuser_concurrency.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_handback_scope_a.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v`<br>`PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_executive_dossier.py' -v` | **公开入口端到端黑盒服务套件**：通过本地回环（`127.0.0.1`）模拟 OpenAI 兼容网关与公开 `NCT*` 固定夹具（含官方 CAROLINA 双模拟臂与 FLAURA 研究者选择臂），全链路核验双入口运行与 HTML/JSON/CSV/manifest 下载 `200`、Web Basic 与 `/mcp` Bearer 鉴权隔离 `401`、`25 MB` 流式超限 `413`、Step 2 `condition`/`outcome` 覆写持久化及双臂/四维偏离 `422`（`ARM_MISMATCH_CONFIRMATION_REQUIRED` & `PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED`，含未确认的 `ORR`/`CRP`/`CEA`/`LDH`/`PSA`）、`DELETE /api/cohorts/{id}` 损坏元数据强扫物理清除后 `404`、17 个常规工具六阶段 HTTP 闭环与完整回传 ACK、第 5 步对标与阴性对照抽屉、一页式合并离线临床总报告导出与对标后原子刷新、stdio `mcp-serve` 工具/资源列表、上传票据单次使用与路径穿越阻断 |
-| **`arm64-image`**<br>(`.github/workflows/preview-service.yml`) | `docker build --platform linux/arm64 -f Dockerfile.preview ...` + 容器内 `run-synthetic` / `run-ccw-synthetic` CLI 冒烟 + 容器实启 `127.0.0.1:18602` HTTP/MCP 黑盒冒烟 | **生产同构 ARM64 容器黑盒冒烟与镜像归档**：校验 OCI 架构与提交溯源锁，执行静态竞争风险与 P1 CCW 容器命令冒烟，并真实拉起 `uvicorn` 容器通过宿主机 `127.0.0.1:18602` 验证 `/healthz`、Basic vs Bearer 凭证隔离、`tools/list` 含 23 个规范工具（包含受开关控制的对标工具）、`resources/list` 含 10 个只读资源、CAROLINA 离线四维匹配与会话擦除 `404`，并在独立 `127.0.0.1:18614` 容器验证 PR #42 纯合成硬锁拒绝外部摄入 |
+| **`tte-foundation`**<br>(`.github/workflows/synthetic-contract.yml`) | `test_tte_*.py`、`test_subgroup_hte.py`、`test_outcome_misclassification_qba.py`、`test_contract_alignment_1221.py`（均 `unittest discover -s tests -p ... -v`） | **科学计算及纯合成入口契约**：包含 L2 序贯、L3 g-formula、L4 LTMLE、S3 QBA/PBA 的单测；新增专项验证注册表、CLI、W3 官方样例及拒绝。 |
+| **`service`**<br>(`.github/workflows/preview-service.yml`) | `test_subgroup_hte.py`、`test_preview_service.py`、`test_dualmode_workbench.py`、`test_wizard_ccw*.py`、`test_wizard_longitudinal.py`、`test_mcp_agent_suite.py`、`test_tte_benchmarking.py`、`test_tte_gformula.py`、`test_tte_ltmle.py`、`test_tte_sequential_trials.py`、`test_outcome_misclassification_qba.py`、`test_contract_alignment_1221.py`、`test_wizard_benchmark_drawer.py`、`test_mcp_multiuser_concurrency.py`、`test_mcp_handback_scope_a.py`、`test_protocol_doc_and_guided_mcp.py`、`test_synthetic_instance_hardlock.py`、`test_executive_dossier.py`、`test_tipping_point_contour.py`（均 `unittest discover -s tests -p ... -v`） | Web/REST/MCP 入口、开关与 L2/L3/L4/W3/S3 合成契约回归。 |
+| **`arm64-image`**<br>(`.github/workflows/preview-service.yml`) | ARM64 构建；容器内 `run-synthetic`、`run-ccw-synthetic`、`synth-sequential` / `run-sequential`、`validate-misclassification-protocol` / `run-misclassification-qba`；真实容器 HTTP/MCP 黑盒 | 验证镜像架构与精确提交、23 个规范 MCP 工具与 10 项资源、鉴权隔离、合成样例及纯合成硬锁。 |
+
+`service` 作业还逐项执行 `test_subgroup_hte.py`、`test_wizard_longitudinal.py`（W3）、`test_tte_sequential_trials.py`（L2）、`test_tte_gformula.py`（L3）、`test_tte_ltmle.py`（L4）、`test_outcome_misclassification_qba.py`（S3）、`test_contract_alignment_1221.py`，并保留 `test_tipping_point_contour.py`、`test_wizard_benchmark_drawer.py` 等现行入口测试；其精确矩阵以 `.github/workflows/preview-service.yml` 为准。`validate` 只运行三个标准库合成模板与公开元数据套件。
 
 - **CI 隔离原则与线上最小实机边界**：
   - CI 100% 使用确定性合成队列（`SYN-*` 或固定种子医院/肿瘤表头合成样表）、公开注册试验 `NCT*` 静态 JSON 夹具与本地 `127.0.0.1` 回环模拟大模型网关，**绝不依赖外网稳定性、绝不在 CI 存放真实大模型 API Key、绝不触碰任何真实患者个体数据（IPD）**。
@@ -97,11 +99,11 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 
 ---
 
-## 6. 主要 Branch 与关键 PR 状态（`2026-12-09`）
+## 6. 主要 Branch 与关键 PR 状态（`2026-12-21`）
 
 | Git 分支 | 基线 / 范围 | 状态 |
 | --- | --- | --- |
-| `main` | `80e69ba14f37a02d340ededa47f9139052ce1ed6`；已合入 PR #40 中文方案导出、PR #42 纯合成隔离硬锁与 PR #43 一页式临床总报告 | 已合入基线 |
+| `main` | `8bbeae3aabf8496c0c8575a402f72e0ed1d13565`；已含 L2/L3/L4/W3/S3、中文方案导出与合成硬锁 | 已合入基线 |
 | `qitong/emulatrx-e1-wizard-ccw` | Issue #27 合成 CCW 总体实验台 | 已合入 `main`（PR #38） |
 | `qitong/emulatrx-e2-single-subject-ccw` | Issue #27 单主体双克隆路径 | 已合入历史基线 |
 | `qitong/emulatrx-m3-protocol-guided-skill` | Issue #30 / Item #180：中文方案书、`render_tte_protocol_document`、六步引导 Skill | 已合入 `main`（PR #40） |
@@ -227,7 +229,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | 运行产物包、离线 HTML 报告与 MCP 范围 A 联动 | 门禁通过且含有效正比率估计（静态/地标 `rr_cif_primary` 或合成宽限期 CCW `ccw_rr_cif_event1`）时自动落盘含条件标尺与 `collinearity_warning` 的 `tipping_point_contour.json` 与 `tipping_point_contour.svg`，登记入 `run_manifest.json` / `preview_manifest.json`、范围 A `get_tte_artifact_manifest` / `export_tte_artifact` 白名单及 `isolation_guard.py` 纯合成核验；`estimates.json` 与 MCP `get_tte_result_summary` 附带紧凑摘要 `tipping_point_sensitivity`。 | `report.html`、`dualmode_report.html`、`ccw_preview_report.html` 与 `clinician_executive_dossier.html` 第二章 `2.4` 节同步展示二维翻转等高线 SVG、基线协变量条件偏关联标尺对照表（协变量名、对比跨度、$RR_{CD}$、$RR_{CY}$、隐含偏倚因子 $BF$）及强制 **Cinelli & Hazlett 共线性防误读警示**；门禁未过（`exit 3`）时 **渲染翻转等高线 SVG 与协变量标尺数量严格为 `0`**；公开 RCT 对标刷新总报告与 NCO 红灯警示下完整保留第 `2.4` 节且清单 SHA-256 与 `acknowledge_tte_handback` 100% 自洽。 |
 | `EMULATRX_ENABLE_TIPPING_CONTOUR`（默认 `"1"`） | 独立回滚开关（严格布尔解析）；设为 `0` / `false` / `off` / `no` 时运行管道、HTML 报告、一页式总报告与 MCP 摘要自动跳过二维翻转等高线与基线协变量标尺生成。 | 按需 CLI `tipping-contour`、直接标尺估算 API 与工件导出显式返回 `ContractError("TIPPING_CONTOUR_FEATURE_DISABLED")`（CLI `exit 2` / `HTTP 503`）。回归：`tests/test_tipping_point_contour.py`、`tests/test_tipping_point_benchmarks.py`。 |
 
-## EmulatRx-S2：预设亚组效应异质性森林图（Issue #33，本 Draft PR）
+## EmulatRx-S2：预设亚组效应异质性森林图（Issue #33，已合入 main）
 
 详见 [EmulatRx-S2 专题 PRD](EmulatRx-S2-Subgroup-HTE-PRD-2026-12-15.md)。首版严格 `synthetic_only`，每行主体 ID 必须满足 `SYN-*`。`prespecified_subgroups` 最多 3 项；每项变量必须在协议 `covariates` 中显式声明且 `assessed_day_offset <= 0`，连续亚组切点必须事前固定，每项 2–4 个互斥层。无自动列扫描和事后最优切点接口。
 
@@ -254,7 +256,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 
 | 入口 | 调用方式 | 鉴权与边界 |
 | --- | --- | --- |
-| CLI | `python -m emulatrx_tte validate-sequential-protocol --protocol <json>`；`synth-sequential --protocol <json> --seed <int> --cases <int> --out <csv>`；`run-sequential --protocol <json> --cohort <csv> --out <new-directory>` | 本地命令；协议与队列错误 `exit 2`，统计门禁 `exit 3`。只接收 `data_mode: synthetic_only`、12 种 ID 别名均为 `SYN-*` 的合成数据。 |
+| CLI | `python -m emulatrx_tte validate-sequential-protocol --protocol <json>`；`synth-sequential --protocol <json> [--seed <int>] [--cases <int>] --out <csv>`；`run-sequential --protocol <json> --cohort <csv> --out <new-directory>` | 本地命令；协议与队列错误 `exit 2`，统计门禁 `exit 3`。只接收 `data_mode: synthetic_only`、12 种 ID 别名均为 `SYN-*` 的合成数据。 |
 | REST | `POST /api/v1/tte/sequential/run-synthetic`，JSON 包含 `protocol`、可选 `seed` / `cases` / `cohort_csv`；`GET /runs/{run_id}`、`GET /runs/{run_id}/report[?download=1]`、`GET /runs/{run_id}/artifacts/{name:path}` | 浏览器 Web 路由使用 HTTP Basic；REST API 接受绑定用户命名空间的 `Authorization: Bearer <token>` 与可选匹配的 `X-EmulatRx-User`，也接受受限于 `default` 命名空间的 Web Basic。用户令牌不能读取其他租户。报告和下载始终按租户锁读取并核验完整路径段不含软链。 |
 | MCP | stdio：`python -m emulatrx_tte mcp-serve`；HTTP：`POST /mcp` 的 `run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`get_tte_run_status`、`get_tte_result_summary`、`get_tte_artifact_manifest`、`export_tte_artifact`、`acknowledge_tte_handback` | HTTP MCP 只接受 Bearer；`X-EmulatRx-User` 必须匹配凭证绑定命名空间。stdio 为本地进程。只读协议资源 `emulatrx://schemas/tte-sequential-v1` 同时在两种传输注册。当前共 **23 个规范工具、6 个兼容别名、10 项只读资源**；L2 运行工具受 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS` 控制。 |
 
@@ -279,7 +281,7 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 
 | 入口 | 命令或路由 | 鉴权、回滚与产物 |
 | --- | --- | --- |
-| CLI | `python -m emulatrx_tte validate-gformula-protocol --protocol <json>`；`synth-gformula --protocol <json> --seed <int> --cases <int> --out <csv>`；`run-gformula --protocol <json> --cohort <csv> --out <directory>` | 本地进程；协议或队列错误 `exit 2`，统计门禁 `exit 3`。`EMULATRX_ENABLE_GFORMULA=1` 默认开启，设为 `0` 返回 `GFORMULA_DISABLED`。 |
+| CLI | `python -m emulatrx_tte validate-gformula-protocol --protocol <json>`；`synth-gformula --protocol <json> [--seed <int>] [--cases <int>] --out <csv>`；`run-gformula --protocol <json> --cohort <csv> --out <directory>` | 本地进程；协议或队列错误 `exit 2`，统计门禁 `exit 3`。`EMULATRX_ENABLE_GFORMULA=1` 默认开启，设为 `0` 返回 `GFORMULA_DISABLED`。 |
 | REST / Web | `POST /api/v1/tte/gformula/run-synthetic`（`protocol`，可选 `seed`、`cases`、`cohort_csv`）；`GET /runs/{run_id}`、`GET /runs/{run_id}/report[?download=1]`、`GET /api/v1/tte/runs/{run_id}/executive-dossier[?download=1]`、`GET /runs/{run_id}/artifacts/{name:path}`、Scope-A `GET /api/runs/{run_id}/manifest` | Web 使用 HTTP Basic；REST 接受绑定用户命名空间的 Bearer 与匹配的 `X-EmulatRx-User`，或限 default 的 Basic。租户锁和软链包含性检查覆盖读取。开关为 `0` 时运行、摘要、报告、清单、下载返回 HTTP `503`。 |
 | stdio / HTTP MCP | 本地 `python -m emulatrx_tte mcp-serve` / Bearer `POST /mcp`：`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`get_tte_run_status`、`get_tte_result_summary`、`get_tte_artifact_manifest`、`export_tte_artifact`、`acknowledge_tte_handback`；只读资源 `emulatrx://schemas/tte-gformula-v1` | 两种传输共用 23 个规范工具 + 6 个兼容别名 = 29 个工具、10 项只读资源。阻断摘要的 `estimates=null`。 |
 
@@ -308,14 +310,31 @@ Agent 在上传前自行保留原输入。`get_tte_artifact_manifest(run_id)` / 
 | `exit 2` / HTTP `403` | `MISCLASSIFICATION_QBA_SYNTHETIC_ONLY`、`PATH_TRAVERSAL_BLOCKED` | 非合成上游或软链路径拒绝，零 QBA 文件。 |
 | `exit 2` / HTTP `422` | `INVALID_MISCLASSIFICATION_PROTOCOL`、`UPSTREAM_AGGREGATE_MISMATCH`、`ROW_LEVEL_DATA_PROHIBITED` | 缺先验/相关参数/兼容率下限、非信息性 QBA 格点或先验解析均值、输入与上游聚合不符、行级字段或个体令牌。 |
 | `exit 3` / HTTP `409` | `INSUFFICIENT_COMPATIBLE_PBA_DRAWS`、`UPSTREAM_GATE_BLOCKED` | 只给兼容率与剔除诊断；上游阻断时零新运行，兼容率不足时零效应/翻转 SVG。 |
+| `exit 2` | `OUTPUT_EXISTS` | `--out` 目录、普通文件或软链已存在时拒绝覆盖，既有工件字节不变。 |
 | `exit 2` / HTTP `503` / MCP Error | `OUTCOME_MISCLASSIFICATION_QBA_DISABLED` | `EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0` 关闭运行与 S3 产物读取。 |
 
-CI：`tests/test_outcome_misclassification_qba.py`；容器 CLI 冒烟使用 `examples/tte_misclassification_v1.json`。所有 QBA JSON、纯十六进制 SVG 和离线 HTML 均递归扫描 `SYN-*/SIM-*` 令牌；公开剔除计数 `<5` 遮蔽。
+CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclassification_qba.py`；容器 CLI 冒烟使用 `examples/tte_misclassification_v1.json`。所有 QBA JSON、纯十六进制 SVG 和离线 HTML 均递归扫描 `SYN-*/SIM-*` 令牌；公开剔除计数 `<5` 遮蔽。
 
 ## EmulatRx-L4 · 合成纵向 LTMLE 与 g-formula 并排对照
 
-规范工具 22 个、兼容别名 6 个、总工具 28 个；只读资源 9 项。CLI：`validate-ltmle-protocol`、`synth-ltmle`、`run-ltmle`。REST：`POST /api/v1/tte/ltmle/run-synthetic`。MCP：`run_ltmle_synthetic`，只读 Schema：`emulatrx://schemas/tte-ltmle-v1`。输入必须为 `synthetic_only`，`positivity_gate.max_cumulative_ipw` 必填且无默认。动态支撑或截尾前权重越界时 `exit 3`，只写支撑诊断和报告。`EMULATRX_ENABLE_LTMLE=0` 返回 `LTMLE_DISABLED`。比较卡同时给出逐策略 LTMLE 与 g-formula 风险及自然病程校准状态；估计分歧不能唯一归因。CI 包含 `tests/test_tte_ltmle.py`。
+规范工具 23 个、兼容别名 6 个、总工具 29 个；只读资源 10 项。CLI：`validate-ltmle-protocol`、`synth-ltmle`、`run-ltmle`。REST：`POST /api/v1/tte/ltmle/run-synthetic`。MCP：`run_ltmle_synthetic`，只读 Schema：`emulatrx://schemas/tte-ltmle-v1`。输入必须为 `synthetic_only`，`positivity_gate.max_cumulative_ipw` 必填且无默认。动态支撑或截尾前权重越界时 `exit 3`，只写支撑诊断和报告。`EMULATRX_ENABLE_LTMLE=0` 返回 `LTMLE_DISABLED`。比较卡同时给出逐策略 LTMLE 与 g-formula 风险及自然病程校准状态；估计分歧不能唯一归因。CI 包含 `tests/test_tte_ltmle.py`。
 
 ## EmulatRx-W3 · 五步向导双纵向纯合成实验台
 
-第 3–5 步支持 L2 序贯目标试验与 L3 参数化 g-formula。`POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 接受 Web Basic 或命名空间绑定 Bearer 鉴权；上传 `user_cohort` 会话、非合成来源及外部队列返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`。缺失研究者预设的检出阈值或校准阈值返回 HTTP 422；`exit 3` 只发布首屏门禁诊断，对标徽章置灰。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 `503 WIZARD_LONGITUDINAL_DISABLED`，底层 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0` / `EMULATRX_ENABLE_GFORMULA=0` 分别返回 `503 SEQUENTIAL_TRIALS_DISABLED` / `503 GFORMULA_DISABLED`。通过态下载沿用原引擎报告、租户锁和范围 A SHA-256 清单。CI：`tests/test_wizard_longitudinal.py`。
+第 3–5 步支持 L2 序贯目标试验与 L3 参数化 g-formula。`POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 接受 Web Basic 或命名空间绑定 Bearer 鉴权；上传 `user_cohort` 会话、非合成来源及外部队列返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`；任意层 `raw_records` 返回 `422 ROW_LEVEL_DATA_PROHIBITED`；拒绝时运行根目录零新增运行目录。缺失研究者预设的检出阈值或校准阈值返回 HTTP 422；`exit 3` 只发布首屏门禁诊断，对标徽章置灰。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 `503 WIZARD_LONGITUDINAL_DISABLED`，底层 `EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0` / `EMULATRX_ENABLE_GFORMULA=0` 分别返回 `503 SEQUENTIAL_TRIALS_DISABLED` / `503 GFORMULA_DISABLED`。通过态下载沿用原引擎报告、租户锁和范围 A SHA-256 清单。CI：`tests/test_wizard_longitudinal.py`。
+
+## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（2026-12-21）
+
+下表以 `main@8bbeae3a` 的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **23 个规范工具、6 个兼容别名、29 个工具、10 项只读资源**。
+
+| 模块 | CLI 子命令（必填选项） | REST / MCP（必填字段） | 环境开关与拒绝码 |
+| --- | --- | --- | --- |
+| L2 | `validate-sequential-protocol` (`--protocol`); `synth-sequential` (`--protocol`, `--out`); `run-sequential` (`--protocol`, `--cohort`, `--out`) | `POST /api/v1/tte/sequential/run-synthetic` / `run_sequential_target_trials` (`protocol`) | `EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0` → `SEQUENTIAL_TRIALS_DISABLED` |
+| L3 | `validate-gformula-protocol` (`--protocol`); `synth-gformula` (`--protocol`, `--out`); `run-gformula` (`--protocol`, `--cohort`, `--out`) | `POST /api/v1/tte/gformula/run-synthetic` / `run_gformula_synthetic` (`protocol`) | `EMULATRX_ENABLE_GFORMULA=0` → `GFORMULA_DISABLED` |
+| L4 | `validate-ltmle-protocol` (`--protocol`); `synth-ltmle` (`--protocol`, `--out`); `run-ltmle` (`--protocol`, `--cohort`, `--out`) | `POST /api/v1/tte/ltmle/run-synthetic` / `run_ltmle_synthetic` (`protocol`) | `EMULATRX_ENABLE_LTMLE=0` → `LTMLE_DISABLED` |
+| S3 | `validate-misclassification-protocol` (`--protocol`); `run-misclassification-qba` (`--protocol`, `--out`) | `POST /api/v1/tte/misclassification-qba` / `run_outcome_misclassification_qba` (`protocol`) | `EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0` → `OUTCOME_MISCLASSIFICATION_QBA_DISABLED`; 已存在 `--out` → `OUTPUT_EXISTS` / `exit 2` |
+| W3 | 无独立 CLI；调用 L2/L3 引擎子命令 | `POST /api/v1/tte/wizard-longitudinal/{method}/run-synthetic` (`protocol`)；无独立 MCP 向导工具 | `EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` → `WIZARD_LONGITUDINAL_DISABLED`；`raw_records` → `422 ROW_LEVEL_DATA_PROHIBITED`；外部会话 → `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY` |
+
+23 个规范 MCP 工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`get_tte_run_status`、`get_tte_artifact_manifest`、`acknowledge_tte_handback`、`get_tte_result_summary`、`analyze_prespecified_subgroup_hte`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。六个兼容别名为 `profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。
+
+`SYN-CONTRACT-01..03` 使用 `tests/test_contract_alignment_1221.py` 核对该清单、两份概览、官方 L2/L3 纵向样例及四作业 CI。
