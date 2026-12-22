@@ -49,11 +49,11 @@ syncCcwPanelsVisibility = function() {
   show('step3-longitudinal', active);
   show('step4-longitudinal', active);
   show('step5-longitudinal', active);
+  show('l4-config', active && STATE.simDesignMode === 'ltmle');
   if (active) {
     ['step3-sim-config','selected-rct-summary','study-timeline','step4-standard-panel','step5-standard-panel'].forEach(id => show(id, false));
     show('l2-config', STATE.simDesignMode === 'sequential');
     show('l3-config', STATE.simDesignMode === 'gformula');
-    show('l4-config', STATE.simDesignMode === 'ltmle');
   }
   for (const method of ['sequential','gformula','ltmle']) document.getElementById('btn-sim-design-'+method)?.classList.toggle('active', active && STATE.simDesignMode === method);
 };

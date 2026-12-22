@@ -8,6 +8,8 @@ import importlib
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -138,6 +140,33 @@ class WizardW4(unittest.TestCase):
         self.assertIn('id="w4-pba-priors"', page)
         self.assertIn("分歧不能唯一归因", page)
         self.assertNotIn("{w4_s3_drawer_html}", page)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed for the wizard visibility check")
+    def test_syn_w4_03_l4_form_hides_on_every_mode_exit(self):
+        script = r'''
+const fs=require('fs'),vm=require('vm');
+const visible={};
+const context={
+  STATE:{mode:'simulated_cohort',simDesignMode:'ltmle',currentStep:3,longitudinalResult:null},
+  BOOT:{wizard_ccw_enabled:true,wizard_longitudinal_enabled:true},
+  document:{getElementById:id=>({classList:{toggle:(name,hidden)=>{if(name==='hidden')visible[id]=!hidden;}}})},
+  goStep:()=>{},invalidateDownstream:()=>{},syncCcwPanelsVisibility:()=>{},switchSimDesignMode:()=>{},
+  isCcwActive:()=>false,setStep4Locked:()=>{},setStep5Enabled:()=>{},
+  renderStudyTimeline:()=>{},renderSummaryChips:()=>{},preflightFreshPassed:()=>false
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
+vm.runInContext('syncCcwPanelsVisibility()',context);
+if(!visible['l4-config'])throw Error('L4 form hidden in L4 mode');
+for(const [mode,design] of [['simulated_cohort','static'],['simulated_cohort','grace_period_ccw'],['user_cohort','ltmle']]){
+  context.STATE.mode=mode;context.STATE.simDesignMode=design;
+  vm.runInContext('syncCcwPanelsVisibility()',context);
+  if(visible['l4-config'])throw Error('L4 form leaked into '+mode+'/'+design);
+}
+'''
+        result = subprocess.run(["node", "-e", script, str(ROOT / "emulatrx_preview/wizard_longitudinal_ui.js")],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
