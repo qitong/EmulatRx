@@ -25,6 +25,15 @@ SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "tte-misclass
 PRIOR_NAMES = ("se_treated", "se_control", "sp_treated", "sp_control")
 LEAK = re.compile(r"(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+")
 ROW_KEYS = re.compile(r"(?i)(?:^|_)(?:rows?|records?|patients?|subjects?|persons?|individuals?|case_ids?|subject_ids?|patient_ids?|mrn|usubjid|ipd|cohort|cohort_csv|csv_text|csv_base64|raw_data)(?:$|_)")
+MIN_COMPATIBLE_DRAWS_FLOOR = 5
+PBA_INTERVAL_LIMITATION = (
+    "compatible_draws >= 5 is only the minimum sample count for nondegenerate quantile output; "
+    "it does not by itself establish stability of the 2.5%/97.5% tail quantiles or nominal coverage."
+)
+PBA_INTERVAL_LIMITATION_ZH = (
+    "兼容抽样数 >= 5 仅是防止退化分位数输出的最低样本数底线；"
+    "不能单独证明 2.5%/97.5% 尾部分位数稳定或名义覆盖率达标。"
+)
 
 
 def is_outcome_misclassification_qba_enabled() -> bool:
@@ -273,14 +282,32 @@ def analyze_misclassification(protocol: dict) -> dict:
     n = int(np.count_nonzero(keep))
     diagnostics = {
         "mc_iterations": m,
+        "total_draws": m,
+        "compatible_draws": n,
         "compatible_draw_fraction": n/m,
         "n_compatible": _count(n),
         "discarded_noninformative_draws": _count(int(np.count_nonzero(noninfo))),
         "discarded_risk_incompatible_draws": _count(int(np.count_nonzero(risk_bad))),
         "min_compatible_draw_fraction": protocol["min_compatible_draw_fraction"],
+        "min_compatible_draws_floor": MIN_COMPATIBLE_DRAWS_FLOOR,
+        "fraction_gate_passed": n/m >= protocol["min_compatible_draw_fraction"],
+        "draw_count_floor_passed": n >= MIN_COMPATIBLE_DRAWS_FLOOR,
+        "all_draws_rejected": n == 0,
+        "interval_limitation": PBA_INTERVAL_LIMITATION,
     }
-    if n/m < protocol["min_compatible_draw_fraction"] or n < 5:
-        exc = GateBlockedError("INSUFFICIENT_COMPATIBLE_PBA_DRAWS", "compatible PBA draw fraction below prespecified minimum")
+    if n/m < protocol["min_compatible_draw_fraction"]:
+        code = "INSUFFICIENT_COMPATIBLE_PBA_DRAWS"
+        reason = "兼容抽样比例低于方案预设门槛；全部抽样均被拒绝。" if n == 0 else "兼容抽样比例低于方案预设门槛。"
+    elif n < MIN_COMPATIBLE_DRAWS_FLOOR:
+        code = "INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT"
+        reason = "方案兼容比例已达标，但有效兼容抽样数 < 5，不足非退化分位数输出底线。"
+    else:
+        code = None
+        reason = None
+    diagnostics.update(compatibility_gate_status="blocked" if code else "passed",
+                       gate_reason_code=code, gate_reason=reason)
+    if code:
+        exc = GateBlockedError(code, reason)
         exc.diagnostics = _safe_public(diagnostics)
         raise exc
     c1, c0 = c1[keep], c0[keep]
@@ -306,6 +333,7 @@ def analyze_misclassification(protocol: dict) -> dict:
             "rho_sp": protocol.get("rho_sp", 1.0 if protocol["arm_correlation_mode"] == "non_differential" else 0.0),
             "priors": protocol["pba_priors"],
             "diagnostics": diagnostics,
+            "interval_limitation": PBA_INTERVAL_LIMITATION,
             "systematic_bias_interval_95": {"rr": _interval(rr), "rd": _interval(rd)},
             "total_error_simulation_interval_95": {"rr": _interval(total_rr), "rd": _interval(total_rd)},
             "RR_total_95_si": _interval(total_rr),
@@ -346,8 +374,10 @@ def render_misclassification_section(result: dict | None, diagnostics: dict | No
     if result is None and diagnostics is None:
         raise ValueError("result or diagnostics required")
     if result is None:
-        body = ("<h2>主结局错分 PBA 兼容率门禁阻断</h2>"
-                "<p>兼容抽样率低于预设下限，未输出校正效应或模拟区间。</p>"
+        reason = html.escape(diagnostics.get("gate_reason") or "PBA 兼容抽样门禁阻断。")
+        body = ("<h2>主结局错分 PBA 兼容抽样门禁阻断</h2>"
+                f"<p>{reason} 未输出校正效应或模拟区间。</p>"
+                f"<p>{PBA_INTERVAL_LIMITATION_ZH}</p>"
                 f"<pre>{html.escape(json.dumps(_safe_public(diagnostics), ensure_ascii=False, sort_keys=True))}</pre>")
     else:
         pba = result["pba"]
@@ -361,8 +391,10 @@ def render_misclassification_section(result: dict | None, diagnostics: dict | No
                 f"<tr><th>兼容 / 不兼容 QBA 格点</th><td>{compatible} / {incompatible}</td></tr>"
                 f"<tr><th>臂间相关结构</th><td>{html.escape(pba['arm_correlation_mode'])}</td></tr>"
                 f"<tr><th>PBA 兼容抽样率 / 下限</th><td>{pba['diagnostics']['compatible_draw_fraction']:.4f} / {pba['diagnostics']['min_compatible_draw_fraction']:.4f}</td></tr>"
+                f"<tr><th>PBA 兼容抽样数 / 输出底线</th><td>{pba['diagnostics']['compatible_draws']} / {pba['diagnostics']['min_compatible_draws_floor']}</td></tr>"
                 f"<tr><th>RR 总误差 95% 模拟区间</th><td>{rr_lo:.4f}–{rr_hi:.4f}</td></tr>"
                 f"<tr><th>RD 总误差 95% 模拟区间</th><td>{rd_lo:.4f}–{rd_hi:.4f}</td></tr></table>"
+                f"<p>{PBA_INTERVAL_LIMITATION_ZH}</p>"
                 f"<figure>{render_qba_svg(result)}<figcaption>绿色：效应方向保持；红色：跨越无效线；灰色：与观测风险不兼容。</figcaption></figure>")
     return _safe_public(f'<section id="outcome-misclassification-qba">{body}</section>')
 
