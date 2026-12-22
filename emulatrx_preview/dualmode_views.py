@@ -458,6 +458,7 @@ def workbench_home_view(
     llm_info = get_llm_status()
     samples_list = list(SAMPLE_COHORT_SPECS.values())
     ideas_list = list(CLINICAL_IDEA_PRESETS)
+    from emulatrx_tte.misclassification_qba import is_outcome_misclassification_qba_enabled
 
     boot_json = json.dumps(
         {
@@ -466,6 +467,7 @@ def workbench_home_view(
             "ideas": ideas_list,
             "wizard_ccw_enabled": bool(wizard_ccw_enabled),
             "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
+            "wizard_misclassification_enabled": bool(wizard_longitudinal_enabled and is_outcome_misclassification_qba_enabled()),
             "benchmarking_enabled": bool(benchmarking_enabled),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
@@ -475,17 +477,41 @@ def workbench_home_view(
 
     ccw_flag_attr = "1" if wizard_ccw_enabled else "0"
     ccw_script = (Path(__file__).with_name("wizard_ccw_ui.js")).read_text(encoding="utf-8")
-    longitudinal_script = (Path(__file__).with_name("wizard_longitudinal_ui.js")).read_text(encoding="utf-8") if wizard_longitudinal_enabled else ""
+    longitudinal_script = ((Path(__file__).with_name("wizard_longitudinal_ui.js")).read_text(encoding="utf-8")
+                           + "\n" + (Path(__file__).with_name("wizard_misclassification_ui.js")).read_text(encoding="utf-8")) if wizard_longitudinal_enabled else ""
     longitudinal_switch_html = '''
     <button type="button" id="btn-sim-design-sequential" class="ccw-submode-btn" onclick="switchLongitudinalMode('sequential')">L2 逐期序贯目标试验</button>
-    <button type="button" id="btn-sim-design-gformula" class="ccw-submode-btn" onclick="switchLongitudinalMode('gformula')">L3 参数化 g-formula</button>''' if wizard_longitudinal_enabled else ""
+    <button type="button" id="btn-sim-design-gformula" class="ccw-submode-btn" onclick="switchLongitudinalMode('gformula')">L3 参数化 g-formula</button>
+    <button type="button" id="btn-sim-design-ltmle" class="ccw-submode-btn" onclick="switchLongitudinalMode('ltmle')">L4 LTMLE ↔ g-formula</button>''' if wizard_longitudinal_enabled else ""
     longitudinal_step3_html = '''<div id="step3-longitudinal" class="hidden" data-synthetic-only="true">
       <div class="ccw-synth-guard">SYN-* 纯合成方法学推演；不可上传真实患者纵表，不构成临床处方依据。</div>
       <div id="l2-config"><h3>L2 · 多起点滚动入组</h3><label>合成场景 <select id="l2-scenario"><option value="standard">标准滚动入组</option><option value="visit_asymmetry">高复查频率不对称</option><option value="zero_support">零支撑阻断</option></select></label><label>入组期数 <input id="l2-enrollment" type="number" min="2" max="12" value="12"></label><label>随访期数 <input id="l2-followup" type="number" min="2" max="24" value="4"></label><label>估计目标 <select id="l2-estimand"><option value="ITT">ITT</option><option value="per_protocol">per_protocol</option></select></label><label>权重 <select id="l2-weighting"><option value="overlap">overlap</option><option value="siptw">siptw</option></select></label><label>结局监测依赖 <select id="l2-surveillance"><option value="hard_clinical_event">硬临床终点</option><option value="visit_detected_asymptomatic">无症状访视检出依赖型结局</option></select></label><label>最大访视率比（检出依赖型必填） <input id="l2-visit-ratio" type="number" min="1" max="3" step="any" value=""></label><label>随机种子 <input id="l2-seed" type="number" value="42"></label><label>合成例数 <input id="l2-cases" type="number" min="100" max="20000" value="2000"></label></div>
       <div id="l3-config" class="hidden"><h3>L3 · 参数化 g-formula</h3><label>随访期数 <input id="l3-followup" type="number" min="2" max="24" value="3"></label><label>生物标志物 <select id="l3-kind"><option value="continuous">连续</option><option value="binary">二元</option></select></label><label>滞后阶数 <select id="l3-lag"><option value="1">1</option><option value="2">2</option></select></label><label>动态阈值方向 <select id="l3-operator"><option value=">=">≥</option><option value="<=">≤</option></select></label><label>动态阈值 <input id="l3-threshold" type="number" step="any" value=""></label><label><input id="l3-sustain" type="checkbox">启动后持续治疗</label><label>MC 样本量 <input id="l3-mc" type="number" value="2000"></label><label>Bootstrap 次数 <input id="l3-bootstrap" type="number" value="40"></label><label>自然病程 CIF 最大绝对校准残差（研究者必填） <input id="l3-calibration" type="number" min="0" max="0.15" step="any" value=""></label><label>随机种子 <input id="l3-seed" type="number" value="42"></label><label>合成例数 <input id="l3-cases" type="number" min="100" max="20000" value="2000"></label></div>
     </div>''' if wizard_longitudinal_enabled else ""
+    l4_config_html = '''<div id="l4-config" class="hidden" data-synthetic-only="true"><h3>L4 · 纵向双稳健 LTMLE 与 g-formula 并排对照</h3>
+      <p>两估计器的分歧不能唯一归因于某项模型失配；须核对自然病程残差与累积权重。</p>
+      <label>随访期数 <input id="l4-followup" type="number" min="2" max="24" value="3"></label>
+      <label>生物标志物 <select id="l4-kind"><option value="continuous">连续</option><option value="binary">二元</option></select></label>
+      <label>滞后阶数 <select id="l4-lag"><option value="1">1</option><option value="2">2</option></select></label>
+      <label>动态阈值方向 <select id="l4-operator"><option value=">=">≥</option><option value="<=">≤</option></select></label>
+      <label>动态阈值 <input id="l4-threshold" type="number" step="any" value=""></label>
+      <label>自然病程 CIF 最大绝对校准残差（研究者必填） <input id="l4-calibration" type="number" min="0" max="0.15" step="any" value=""></label>
+      <label>累积权重上限 max_cumulative_ipw（研究者必填） <input id="l4-max-ipw" type="number" min="0" step="any" value=""></label>
+      <label>随机种子 <input id="l4-seed" type="number" value="42"></label><label>合成例数 <input id="l4-cases" type="number" min="100" max="20000" value="2000"></label>
+      </div>''' if wizard_longitudinal_enabled else ""
     longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><button type="button" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
     longitudinal_step5_html = '''<div id="step5-longitudinal" class="hidden"><div id="longitudinal-result"></div></div>''' if wizard_longitudinal_enabled else ""
+    w4_s3_drawer_html = '''<section id="w4-s3-drawer" class="hidden" data-synthetic-only="true"><h3>S3 · 主结局错分 QBA/PBA 体检</h3>
+      <p>默认使用内置静态 SYN-* 聚合教学样表（t*=365；观察风险治疗/对照 0.15/0.10；有效样本量各 2000）。独立于纵向 L4 估计，不构成临床疗效证据。先验与兼容率门槛必须显式填写。</p>
+      <label>可选：已通过的纯合成静态 synthetic_tte 运行号（绑定后原子刷新其总报告与范围 A 清单；五步模拟预演 run_id 不适用）<input id="w4-upstream-run-id" type="text" value=""></label>
+      <label>QBA Se/Sp 四轴网格 JSON（必填）<textarea id="w4-qba-grid" placeholder='{"se_treated":[...],"se_control":[...],"sp_treated":[...],"sp_control":[...]}'></textarea></label>
+      <label>PBA Se/Sp 四个先验 JSON（必填；trapezoidal 或 beta）<textarea id="w4-pba-priors" placeholder='{"se_treated":{"family":"trapezoidal",...},"se_control":{...},"sp_treated":{"family":"beta",...},"sp_control":{...}}'></textarea></label>
+      <label>臂间相关结构（必选）<select id="w4-correlation"><option value="">请选择</option><option value="non_differential">非差异性</option><option value="independent_differential">独立差异性</option><option value="correlated_differential">相关差异性</option></select></label>
+      <label>rho_se（相关差异性必填）<input id="w4-rho-se" type="number" step="any" value=""></label>
+      <label>rho_sp（相关差异性必填）<input id="w4-rho-sp" type="number" step="any" value=""></label>
+      <label>min_compatible_draw_fraction（研究者必填）<input id="w4-min-compatible" type="number" min="0" max="1" step="any" value=""></label>
+      <label>MC 次数 <input id="w4-mc" type="number" min="1000" value="10000"></label><label>随机种子 <input id="w4-seed" type="number" value="20261217"></label>
+      <button type="button" onclick="runWizardMisclassification()">运行纯合成 S3 体检</button><p id="w4-s3-error" role="alert"></p><div id="w4-s3-result"></div></section>''' if wizard_longitudinal_enabled else ""
     benchmark_script = (
         (Path(__file__).with_name("wizard_benchmark_ui.js")).read_text(encoding="utf-8")
         if benchmarking_enabled
@@ -966,6 +992,7 @@ def workbench_home_view(
 <!-- ==================== STEP 3 ==================== -->
 <section id="panel-step-3" data-wizard-step="3" class="wizard-panel hidden">
   {longitudinal_step3_html}
+  {l4_config_html}
   {ccw_step3_panel_html}
   <div id="selected-rct-summary"></div>
   <div id="study-timeline" class="timeline-card" data-timeline-svg="1">
@@ -1128,6 +1155,7 @@ def workbench_home_view(
     <div id="step4-result-container" class="hidden"></div>
   </div>
   {ccw_step5_panel_html}
+  {w4_s3_drawer_html}
 </section>
 
 <details class="compat-drawer print-hide" style="margin-top:38px">

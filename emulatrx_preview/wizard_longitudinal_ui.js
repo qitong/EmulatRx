@@ -1,4 +1,4 @@
-// W3: isolated synthetic longitudinal panels. No user-cohort data enters these requests.
+// W3/W4: isolated synthetic longitudinal panels. No user-cohort data enters these requests.
 let longitudinalController = null;
 let longitudinalEpoch = 0;
 function cancelLongitudinalRequest() {
@@ -6,7 +6,7 @@ function cancelLongitudinalRequest() {
   if (longitudinalController) longitudinalController.abort();
   longitudinalController = null;
 }
-function longitudinalActive() { return STATE.mode === 'simulated_cohort' && ['sequential','gformula'].includes(STATE.simDesignMode); }
+function longitudinalActive() { return STATE.mode === 'simulated_cohort' && ['sequential','gformula','ltmle'].includes(STATE.simDesignMode); }
 const previousInvalidateDownstream = invalidateDownstream;
 invalidateDownstream = function(fromStep) {
   if (longitudinalActive()) {
@@ -53,11 +53,12 @@ syncCcwPanelsVisibility = function() {
     ['step3-sim-config','selected-rct-summary','study-timeline','step4-standard-panel','step5-standard-panel'].forEach(id => show(id, false));
     show('l2-config', STATE.simDesignMode === 'sequential');
     show('l3-config', STATE.simDesignMode === 'gformula');
+    show('l4-config', STATE.simDesignMode === 'ltmle');
   }
-  for (const method of ['sequential','gformula']) document.getElementById('btn-sim-design-'+method)?.classList.toggle('active', active && STATE.simDesignMode === method);
+  for (const method of ['sequential','gformula','ltmle']) document.getElementById('btn-sim-design-'+method)?.classList.toggle('active', active && STATE.simDesignMode === method);
 };
 function switchLongitudinalMode(method) {
-  if (!BOOT.wizard_longitudinal_enabled || STATE.mode !== 'simulated_cohort' || !['sequential','gformula'].includes(method)) return;
+  if (!BOOT.wizard_longitudinal_enabled || STATE.mode !== 'simulated_cohort' || !['sequential','gformula','ltmle'].includes(method)) return;
   cancelLongitudinalRequest();
   invalidateDownstream(4);
   STATE.simDesignMode = method;
@@ -78,10 +79,22 @@ function longitudinalRequest(method) {
     }
     return {seed:longitudinalNumber('l2-seed'),cases:longitudinalNumber('l2-cases'),scenario:document.getElementById('l2-scenario').value,protocol:{data_mode:'synthetic_only',enrollment_periods:longitudinalNumber('l2-enrollment'),trial_followup_periods:longitudinalNumber('l2-followup'),estimand:document.getElementById('l2-estimand').value,weighting:document.getElementById('l2-weighting').value,covariates:{baseline_risk:{assessed_period_offset:0}},period_eligibility:{},outcome}};
   }
-  const threshold = longitudinalNumber('l3-threshold'), calibration = longitudinalNumber('l3-calibration');
+  const prefix = method === 'ltmle' ? 'l4' : 'l3';
+  const threshold = longitudinalNumber(prefix+'-threshold'), calibration = longitudinalNumber(prefix+'-calibration');
   if (!Number.isFinite(threshold)) throw Error('请显式指定有限的动态治疗阈值。');
   if (!(calibration > 0 && calibration <= .15 && Number.isFinite(calibration))) throw Error('请由研究者显式指定 (0, 0.15] 内的自然病程校准残差阈值。');
-  return {seed:longitudinalNumber('l3-seed'),cases:longitudinalNumber('l3-cases'),protocol:{data_mode:'synthetic_only',followup_periods:longitudinalNumber('l3-followup'),baseline_covariates:[{name:'baseline_risk',assessed_period_offset:0}],time_varying_covariates:[{name:'biomarker',kind:document.getElementById('l3-kind').value,lag_order:longitudinalNumber('l3-lag')}],interventions:[{id:'always',type:'always_treat'},{id:'never',type:'never_treat'},{id:'threshold',type:'threshold_dynamic',covariate:'biomarker',operator:document.getElementById('l3-operator').value,threshold,sustain_once_initiated:document.getElementById('l3-sustain').checked}],reference_regime_id:'never',outcome:{competing_event_codes:[]},max_extrapolated_trajectory_fraction:.05,mc_size:longitudinalNumber('l3-mc'),bootstrap_iterations:longitudinalNumber('l3-bootstrap'),calibration_gate:{max_abs_natural_course_cif_residual:calibration}}};
+  const protocol = {data_mode:'synthetic_only',followup_periods:longitudinalNumber(prefix+'-followup'),baseline_covariates:[{name:'baseline_risk',assessed_period_offset:0}],time_varying_covariates:[{name:'biomarker',kind:document.getElementById(prefix+'-kind').value,lag_order:longitudinalNumber(prefix+'-lag')}],interventions:[{id:'always',type:'always_treat'},{id:'never',type:'never_treat'},{id:'threshold',type:'threshold_dynamic',covariate:'biomarker',operator:document.getElementById(prefix+'-operator').value,threshold}],reference_regime_id:'never',outcome:{competing_event_codes:[]},calibration_gate:{max_abs_natural_course_cif_residual:calibration}};
+  if (method === 'ltmle') {
+    const maxIpw = longitudinalNumber('l4-max-ipw');
+    if (!(maxIpw > 0 && Number.isFinite(maxIpw))) throw Error('请由研究者显式指定正数累积权重上限 max_cumulative_ipw。');
+    protocol.positivity_gate = {max_cumulative_ipw:maxIpw};
+  } else {
+    protocol.interventions[2].sustain_once_initiated = document.getElementById('l3-sustain').checked;
+    protocol.max_extrapolated_trajectory_fraction = .05;
+    protocol.mc_size = longitudinalNumber('l3-mc');
+    protocol.bootstrap_iterations = longitudinalNumber('l3-bootstrap');
+  }
+  return {seed:longitudinalNumber(prefix+'-seed'),cases:longitudinalNumber(prefix+'-cases'),protocol};
 }
 async function runWizardLongitudinal() {
   const method = STATE.simDesignMode, box = document.getElementById('longitudinal-error');
@@ -115,8 +128,9 @@ function renderLongitudinalResult(r) {
   html += '<h3>1..K 全期自然病程校准 / 动态支撑诊断</h3><pre>'+safe(JSON.stringify(diagnostic,null,2))+'</pre>';
   html += '<h3>门禁诊断</h3><pre>'+safe(JSON.stringify(r.diagnostics,null,2))+'</pre>';
   if (r.gate_passed) {
-    html += r.method === 'sequential' ? '<h3>第一阶：朴素曾经 vs 从未及单起点对照 → 第二阶：未聚类池化参考 → 第三阶：多起点序贯堆叠与个体聚类 95% CI</h3>' : '<h3>第一阶：朴素粗对照 → 第二阶：传统调中间生物标志物回归（阻断间接路径与碰撞分层偏倚）→ 第三阶：参数化 g-formula 边际 CIF 与整群 Bootstrap 95% CI</h3>';
+    html += r.method === 'sequential' ? '<h3>第一阶：朴素曾经 vs 从未及单起点对照 → 第二阶：未聚类池化参考 → 第三阶：多起点序贯堆叠与个体聚类 95% CI</h3>' : r.method === 'ltmle' ? '<h3>L4：LTMLE 与同协议 g-formula 并排边际风险曲线 · 受试者聚类 EIC 95% CI</h3>' : '<h3>第一阶：朴素粗对照 → 第二阶：传统调中间生物标志物回归（阻断间接路径与碰撞分层偏倚）→ 第三阶：参数化 g-formula 边际 CIF 与整群 Bootstrap 95% CI</h3>';
     html += '<pre>'+safe(JSON.stringify(r.estimates,null,2))+'</pre>';
+    if (r.method === 'ltmle') html += '<h3>两估计器差异与自然病程诊断</h3><pre>'+safe(JSON.stringify(r.diagnostics.gformula_vs_ltmle_contrast || {},null,2))+'</pre><p>两估计器分歧不能唯一归因于单一模型失配；须同时核查自然病程残差、动态正值性与累积权重。EIC 聚类区间也不保证所有设定下名义覆盖。</p>';
     if (r.curve_svg && /^<svg[\s>]/i.test(r.curve_svg)) html += r.curve_svg;
     html += '<p><a href="'+safe(r.report_download_url)+'">下载一页式离线总报告</a></p>';
   } else {
@@ -124,5 +138,6 @@ function renderLongitudinalResult(r) {
     if (typeof invalidateWizardBenchmarkState === 'function') invalidateWizardBenchmarkState('longitudinal_exit3');
   }
   if (r.method === 'gformula') html += '<p>参数模型可能出现 g-null 悖论；本合成推演不是临床处方依据。</p>';
+  if (r.method === 'ltmle') html += '<p>纵向 LTMLE 与 g-formula 仅供合成方法学推演；需满足序贯可交换性、动态正值性与 nuisance 模型条件。</p>';
   box.innerHTML = html;
 }
