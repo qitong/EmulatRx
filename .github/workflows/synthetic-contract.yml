@@ -46,3 +46,5 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_outcome_misclassification_qba.py' -v
       - name: Test synthetic entry contract alignment
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_contract_alignment_1221.py' -v
+      - name: Test W4 LTMLE and S3 wizard integration
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_w4.py' -v

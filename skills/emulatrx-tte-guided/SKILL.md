@@ -33,7 +33,9 @@ description: Guide clinical researchers and medical trainees step by step throug
 - 时变治疗与混杂反馈：选择 `run_gformula_synthetic`（L3）或 `run_ltmle_synthetic`（L4）。L3 的 `calibration_gate.max_abs_natural_course_cif_residual` 必须由研究者本人指定，Agent 严禁代填默认值；L4 另按其协议预设累计权重上限。L3 的自然病程须检查 `1..K` 全部期次。
 - L2/L3/L4 当前仅供 `SYN-*` 纯合成方法学推演，绝不上传真实或脱敏患者纵表。门禁 `exit 3` 时只解释诊断，不展示反事实点估计、策略曲线或点亮 RCT 一致性徽章。
 
-W3 REST `POST /api/v1/tte/wizard-longitudinal/{sequential|gformula}/run-synthetic` 的 `raw_records`（任意嵌套层级）固定拒绝为 HTTP `422 ROW_LEVEL_DATA_PROHIBITED`；外部会话或非 `synthetic_only` 返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`，两者均不得创建运行目录。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 `503 WIZARD_LONGITUDINAL_DISABLED`。
+W3/W4 REST `POST /api/v1/tte/wizard-longitudinal/{sequential|gformula|ltmle}/run-synthetic` 的 `raw_records`（任意嵌套层级）固定拒绝为 HTTP `422 ROW_LEVEL_DATA_PROHIBITED`；外部会话或非 `synthetic_only` 返回 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`，两者均不得创建运行目录。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` 返回 `503 WIZARD_LONGITUDINAL_DISABLED`。L4 须由研究者显式填写 `positivity_gate.max_cumulative_ipw` 和自然病程校准阈值；通过后并列展示 LTMLE 与同协议 g-formula 边际风险曲线及受试者聚类 EIC 95% CI。两估计器分歧不能唯一归因于单一模型失配，须核查自然病程、动态正值性与累积权重；`exit 3` 时只展示阻断诊断。
+
+W4 第 5 站可在纯合成向导中独立运行 `POST /api/v1/tte/wizard-misclassification/run-synthetic` 的 S3 错分体检。使用内置静态 SYN 聚合样表，不把 L4 纵向估计解释成 S3 的上游。研究者须显式选择四轴 QBA Se/Sp 网格、四个梯形/Beta PBA 先验、臂间相关结构、相关参数及 `min_compatible_draw_fraction`；不得代填默认临床阈值。通过后展示 QBA 热力 SVG 与 PBA 总误差区间，并归档 S3 一页式总报告及范围 A SHA-256 清单；若另有已通过、同租户纯合成静态 `synthetic_tte` 运行，可显式提供 `upstream_run_id`，既有 S3 事务会原子刷新上游总报告与清单。五步 `simulated_cohort` 运行号不适用。兼容比例不足 `INSUFFICIENT_COMPATIBLE_PBA_DRAWS`、比例达标但兼容数 `<5` `INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT` 均为 HTTP 409 / `exit 3`，只讲分层诊断，隐藏区间、灰化对标徽章；`>=5` 仅避免退化分位数，不保证尾部稳定或名义覆盖。W3/L4/S3 开关各自可独立回滚。
 
 以上分支仍遵守第 3 站协议确认检查点和第 6 站范围 A 全量 SHA-256 归档及 ACK。
 

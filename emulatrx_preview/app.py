@@ -74,7 +74,7 @@ from .wizard_ccw import (
     render_ccw_run_or_blocked_html,
     wizard_ccw_disabled_payload,
 )
-from .wizard_longitudinal import execute_wizard_longitudinal
+from .wizard_longitudinal import execute_wizard_longitudinal, execute_wizard_misclassification
 from emulatrx_tte._common import is_wizard_longitudinal_enabled
 
 
@@ -1208,6 +1208,20 @@ async def api_v1_tte_wizard_longitudinal(request):
         return _contract_error_json(exc)
 
 
+async def api_v1_tte_wizard_misclassification(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=65536)
+        result = execute_wizard_misclassification(payload, runner)
+        return JSONResponse(result, status_code=409 if not result["gate_passed"] else 200,
+                            headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except GateBlockedError as exc:
+        return JSONResponse({"error_code": exc.code, "gate_status": "blocked", "gate_passed": False,
+                             "exit_code": 3, "benchmark_badges_enabled": False}, status_code=409,
+                            headers={"Cache-Control": "no-store"})
+
+
 async def api_v1_tte_benchmark(request):
     if not is_benchmarking_enabled():
         return JSONResponse(
@@ -1584,6 +1598,7 @@ inner = Starlette(
         Route("/api/v1/tte/misclassification-qba", api_v1_tte_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", api_v1_tte_wizard_longitudinal, methods=["POST"]),
+        Route("/api/v1/tte/wizard-misclassification/run-synthetic", api_v1_tte_wizard_misclassification, methods=["POST"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects", api_v1_tte_ccw_subjects, methods=["GET"]),
