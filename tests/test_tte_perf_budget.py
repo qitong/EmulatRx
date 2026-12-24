@@ -24,6 +24,114 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SyntheticPerfBudget(unittest.TestCase):
+    def _assert_wrapup_timeout(self, delayed_stage):
+        protocol = json.loads((ROOT / "examples/tte_preview_v1.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "web").write_text("w" * 40)
+            (root / "mcp").write_text("m" * 40)
+            env = {"EMULATRX_RUNS_DIR": str(root / "runs"),
+                   "EMULATRX_WEB_PASSWORD_FILE": str(root / "web"),
+                   "EMULATRX_MCP_TOKEN_FILE": str(root / "mcp"),
+                   "EMULATRX_ALLOWED_HOSTS": "testserver",
+                   "EMULATRX_MAX_CONCURRENT_RUNS": "1",
+                   "EMULATRX_SLOT_WAIT_SECONDS": "0"}
+            auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
+            with mock.patch.dict(os.environ, env):
+                from emulatrx_preview import app
+                service = importlib.reload(app)
+                runner = service.runner
+                real_command = runner._command
+                real_publish = runner._publish_synthetic_report
+                real_write_status = runner._write_status
+                deadlines = []
+                stage_entered = threading.Event()
+                finish_stage = threading.Event()
+
+                def capture_command(command, deadline, subprocess_env, permitted=(0,), cancel_event=None):
+                    if not deadlines:
+                        deadlines.append(deadline)
+                    return real_command(command, deadline, subprocess_env, permitted, cancel_event)
+
+                def delayed_publish(path, status):
+                    real_publish(path, status)
+                    if delayed_stage == "report":
+                        stage_entered.set()
+                        if not finish_stage.wait(30):
+                            raise AssertionError("report release was not signaled")
+
+                def delayed_status(path, status):
+                    if delayed_stage == "terminal_status" and status.get("kind") == "synthetic_tte" and status.get("state") == "completed":
+                        stage_entered.set()
+                        if not finish_stage.wait(30):
+                            raise AssertionError("terminal status release was not signaled")
+                    return real_write_status(path, status)
+
+                with TestClient(service.app) as client:
+                    with mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 12.0), \
+                         mock.patch.object(runner, "_command", side_effect=capture_command), \
+                         mock.patch.object(runner, "_publish_synthetic_report", side_effect=delayed_publish), \
+                         mock.patch.object(runner, "_write_status", side_effect=delayed_status):
+                        started = runner.start(protocol, cases=100, seed=42, bootstrap_iterations=20)
+                        run_id = started["run_id"]
+                        run_dir = runner._path(run_id)
+                        try:
+                            self.assertTrue(stage_entered.wait(20), "run did not reach the delayed publish stage")
+                            self.assertTrue(deadlines)
+                            self.assertTrue((run_dir / "report.html").is_file())
+                            if delayed_stage == "report":
+                                self.assertEqual(client.get(f"/runs/{run_id}/report", headers=auth).status_code, 409)
+                            time.sleep(max(0, deadlines[0] + .25 - time.monotonic()))
+                            if delayed_stage == "report":
+                                with self.assertRaises(ContractError) as occupied:
+                                    runner.start(protocol, cases=100, seed=43, bootstrap_iterations=20)
+                                self.assertEqual(occupied.exception.code, "BUSY")
+                            else:
+                                self.assertFalse(runner._slot.acquire(blocking=False), "slot released during terminal write")
+                        finally:
+                            finish_stage.set()
+                        end = time.monotonic() + 10
+                        while time.monotonic() < end:
+                            terminal = runner.get(run_id)
+                            if terminal["state"] in ("completed", "blocked", "failed"):
+                                break
+                            time.sleep(.05)
+                        else:
+                            self.fail("delayed synthetic run did not reach a terminal state")
+                    self.assertEqual((terminal["state"], terminal.get("error_code"), terminal["stage"]),
+                                     ("failed", "RUN_TIMEOUT", "timed_out"))
+                    self.assertTrue(terminal["finished_utc"])
+                    self.assertEqual([path.name for path in run_dir.iterdir()], ["status.json"])
+                    self.assertEqual(client.get(f"/runs/{run_id}/report", headers=auth).status_code, 409)
+                    self.assertEqual(client.get("/healthz").status_code, 200)
+                    end = time.monotonic() + 5
+                    slot_released = False
+                    while time.monotonic() < end:
+                        if runner._slot.acquire(blocking=False):
+                            slot_released = True
+                            break
+                        time.sleep(.01)
+                    self.assertTrue(slot_released, "slot remained occupied after timeout")
+                    runner._slot.release()
+                    next_run = runner.start(protocol, cases=100, seed=42, bootstrap_iterations=20)
+                    end = time.monotonic() + 90
+                    while time.monotonic() < end:
+                        normal = runner.get(next_run["run_id"])
+                        if normal["state"] in ("completed", "blocked", "failed"):
+                            break
+                        time.sleep(.05)
+                    self.assertEqual(normal["state"], "completed")
+                    normal_dir = runner._path(next_run["run_id"])
+                    self.assertTrue((normal_dir / "run_manifest.json").is_file())
+                    self.assertEqual(client.get(f"/runs/{next_run['run_id']}/report", headers=auth).status_code, 200)
+                    self.assertEqual(client.get("/healthz").status_code, 200)
+
+    def test_deadline_during_report_publish_cleans_terminal_artifacts(self):
+        self._assert_wrapup_timeout("report")
+
+    def test_deadline_during_terminal_status_write_cleans_terminal_artifacts(self):
+        self._assert_wrapup_timeout("terminal_status")
+
     def test_cancel_timeout_release_slot_and_next_healthy_run(self):
         protocol = json.loads((ROOT / "examples/tte_preview_v1.json").read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:

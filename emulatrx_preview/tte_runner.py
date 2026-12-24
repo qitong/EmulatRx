@@ -4423,11 +4423,11 @@ class TTERunner:
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _SyntheticRunCancelled()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("TTE run exceeded 90 seconds")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _SyntheticRunCancelled()
                 try:
                     _stdout, stderr = process.communicate(timeout=min(0.25, remaining))
                     break
@@ -4464,15 +4464,29 @@ class TTERunner:
     def _execute(self, path, status, protocol, cancel_event=None):
         try:
             status = dict(status, state="running")
+            deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
 
-            def advance(stage):
+            def ensure_active():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("TTE run exceeded 90 seconds")
                 if cancel_event is not None and cancel_event.is_set():
                     raise _SyntheticRunCancelled()
+
+            def mark_timeout():
+                self._discard_partial_synthetic_artifacts(path)
+                self._write_status(
+                    path,
+                    dict(status, state="failed", stage="timed_out", error_code="RUN_TIMEOUT",
+                         gate_status=None, error="运行超过 90 秒，请减少队列行数或 Bootstrap 次数。",
+                         finished_utc=self._monotonic_terminal_utc_iso(status)),
+                )
+
+            def advance(stage):
+                ensure_active()
                 status["stage"] = stage
                 self._write_status(path, status)
 
             advance("protocol_validation")
-            deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
             env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
             protocol_path = str(path / "protocol.json")
             prefix = [sys.executable, "-m", "emulatrx_tte"]
@@ -4525,12 +4539,14 @@ class TTERunner:
                         _atomic_write_bytes(path / "subgroup_hte.svg", hte_svg.encode("utf-8"))
             advance("artifact_audit")
             write_protocol_documents_to_dir(path, protocol)
+            ensure_active()
             if status["gate_status"] == "passed":
                 if (path / "estimates" / "audit_report.md").is_file():
                     shutil.copyfile(path / "estimates" / "audit_report.md", path / "audit_report.md")
                 if (path / "estimates" / "estimates.json").is_file():
                     shutil.copyfile(path / "estimates" / "estimates.json", path / "estimates.json")
                 self._write_combined_cif_curves_csv(path / "estimates" / "curves", path / "cif_curves.csv")
+            ensure_active()
 
             protocol_manifest = json.loads((path / "protocol_check" / "run_manifest.json").read_text(encoding="utf-8"))
             finished_utc = self._monotonic_terminal_utc_iso(status)
@@ -4552,8 +4568,11 @@ class TTERunner:
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
             if status["gate_status"] == "passed":
                 attach_tipping_contour_to_bundle_dir(path, status_override=status)
+                ensure_active()
                 self._publish_synthetic_report(path, status)
+                ensure_active()
             attach_executive_dossier_to_bundle_dir(path, status_override=status)
+            ensure_active()
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -4587,10 +4606,12 @@ class TTERunner:
             _atomic_write_bytes(path / "run_manifest.json", _bytes(run_manifest))
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
                 with self._synthetic_cancel_lock:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise _SyntheticRunCancelled()
-                    self._synthetic_cancel_events.pop(status["run_id"], None)
+                    ensure_active()
                     self._write_status(path, status)
+                    if time.monotonic() >= deadline:
+                        mark_timeout()
+                        return
+                    self._synthetic_cancel_events.pop(status["run_id"], None)
         except _SyntheticRunCancelled:
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
                 self._discard_partial_synthetic_artifacts(path)
@@ -4599,19 +4620,7 @@ class TTERunner:
                                               finished_utc=self._monotonic_terminal_utc_iso(status)))
         except (subprocess.TimeoutExpired, TimeoutError):
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
-                self._discard_partial_synthetic_artifacts(path)
-                self._write_status(
-                    path,
-                    dict(
-                        status,
-                        state="failed",
-                        stage="timed_out",
-                        error_code="RUN_TIMEOUT",
-                        gate_status=None,
-                        error="运行超过 90 秒，请减少队列行数或 Bootstrap 次数。",
-                        finished_utc=self._monotonic_terminal_utc_iso(status),
-                    ),
-                )
+                mark_timeout()
         except ContractError as exc:
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
                 self._write_status(
