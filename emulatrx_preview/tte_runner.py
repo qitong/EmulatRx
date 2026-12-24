@@ -2445,6 +2445,10 @@ def retention_cleanup_cli_main(
     return 0
 
 
+class _SyntheticRunCancelled(Exception):
+    """Cooperative stop for an in-flight synthetic preview subprocess."""
+
+
 class TTERunner:
     def __init__(self, root, *, clock_fn: Callable[[], datetime] | None = None):
         validate_synthetic_instance_env()
@@ -2461,6 +2465,8 @@ class TTERunner:
         _mkdir_0700(self.sessions_root)
         slots = _bounded_int_env("EMULATRX_MAX_CONCURRENT_RUNS", 8, low=1, high=32)
         self._slot = threading.BoundedSemaphore(slots)
+        self._synthetic_cancel_lock = threading.Lock()
+        self._synthetic_cancel_events: dict[str, threading.Event] = {}
         self._maintenance = threading.Lock()
         self._clock_fn = clock_fn
         if is_startup_purge_disabled():
@@ -3830,7 +3836,15 @@ class TTERunner:
 
             run_id, path, status = self._allocate_published_run(ns, _queued)
             (path / "protocol.json").write_bytes(_bytes(protocol))
-            threading.Thread(target=self._execute, args=(path, status, normalized), daemon=True).start()
+            cancel_event = threading.Event()
+            with self._synthetic_cancel_lock:
+                self._synthetic_cancel_events[run_id] = cancel_event
+            try:
+                threading.Thread(target=self._execute, args=(path, status, normalized, cancel_event), daemon=True).start()
+            except Exception:
+                with self._synthetic_cancel_lock:
+                    self._synthetic_cancel_events.pop(run_id, None)
+                raise
             return status
         except Exception:
             self._slot.release()
@@ -4373,14 +4387,59 @@ class TTERunner:
             self._slot.release()
             raise
 
-    def _command(self, command, deadline, env, permitted=(0,)):
+    def cancel_synthetic(self, run_id: str) -> dict:
+        """Request cancellation of an in-flight synthetic preview, scoped to its tenant."""
+        ns = self._namespace()
+        with self._tenant_lock(ns, shared=True):
+            path = self._path(run_id, user_namespace=ns)
+            status = self._status(path)
+        if status.get("kind") != "synthetic_tte" or status.get("source_mode") != "synthetic_only":
+            raise ContractError("RUN_CANCEL_UNSUPPORTED", "only synthetic preview runs can be cancelled")
+        with self._synthetic_cancel_lock:
+            event = self._synthetic_cancel_events.get(run_id)
+            if event is not None:
+                event.set()
+        if event is None and status.get("state") in ("queued", "running"):
+            raise ContractError("RUN_CANCEL_UNAVAILABLE", "run is not active in this process")
+        return {"run_id": run_id, "cancel_requested": event is not None,
+                "state": status["state"], "user_namespace": ns}
+
+    @staticmethod
+    def _discard_partial_synthetic_artifacts(path: Path) -> None:
+        for child in path.iterdir():
+            if child.name == "status.json":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+
+    def _command(self, command, deadline, env, permitted=(0,), cancel_event=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("TTE run exceeded 90 seconds")
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=remaining, check=False)
-        if result.returncode not in permitted:
-            raise RuntimeError(result.stderr.strip() or "TTE command failed")
-        return result.returncode
+        if cancel_event is not None and cancel_event.is_set():
+            raise _SyntheticRunCancelled()
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _SyntheticRunCancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("TTE run exceeded 90 seconds")
+                try:
+                    _stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+        if process.returncode not in permitted:
+            raise RuntimeError(stderr.strip() or "TTE command failed")
+        return process.returncode
 
     def _empty_eligibility_gate(self, path, screen):
         diagnostics = path / "diagnostics"
@@ -4402,11 +4461,13 @@ class TTERunner:
         with (diagnostics / "attrition_table.csv").open("w", encoding="utf-8", newline="") as stream:
             stream.write("step_id,remaining_n,excluded_n,excluded_primary_events,excluded_competing_events,arm_counts_json\n")
 
-    def _execute(self, path, status, protocol):
+    def _execute(self, path, status, protocol, cancel_event=None):
         try:
             status = dict(status, state="running")
 
             def advance(stage):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _SyntheticRunCancelled()
                 status["stage"] = stage
                 self._write_status(path, status)
 
@@ -4416,10 +4477,10 @@ class TTERunner:
             protocol_path = str(path / "protocol.json")
             prefix = [sys.executable, "-m", "emulatrx_tte"]
             self._command([*prefix, "validate-protocol", "--protocol", protocol_path,
-                           "--out", str(path / "protocol_check")], deadline, env)
+                           "--out", str(path / "protocol_check")], deadline, env, cancel_event=cancel_event)
             advance("synthetic_generation")
             self._command([*prefix, "synth", "--protocol", protocol_path, "--seed", str(status["seed"]),
-                           "--cases", str(status["case_count"]), "--out", str(path / "cohort")], deadline, env)
+                           "--cases", str(status["case_count"]), "--out", str(path / "cohort")], deadline, env, cancel_event=cancel_event)
             cohort_file = path / "cohort" / "cohort.csv"
             cohort_manifest = json.loads((path / "cohort" / "run_manifest.json").read_text(encoding="utf-8"))
             if cohort_manifest["output_sha256"]["cohort.csv"] != _sha256(cohort_file):
@@ -4438,7 +4499,7 @@ class TTERunner:
                 advance("diagnostics")
                 diag_code = self._command([*prefix, "diagnose", "--protocol", protocol_path,
                                            "--cohort", str(eligible_file), "--weight-method", "overlap",
-                                           "--out", str(path / "diagnostics")], deadline, env, permitted=(0, 3))
+                                           "--out", str(path / "diagnostics")], deadline, env, permitted=(0, 3), cancel_event=cancel_event)
                 status["gate_status"] = "blocked" if diag_code == 3 else "passed"
                 diag_manifest = json.loads((path / "diagnostics" / "run_manifest.json").read_text(encoding="utf-8"))
                 if diag_manifest["cohort_sha256"] != _sha256(eligible_file) or diag_manifest["gate_status"] != status["gate_status"]:
@@ -4448,7 +4509,7 @@ class TTERunner:
                     self._command([*prefix, "estimate", "--protocol", protocol_path,
                                    "--diagnostics-dir", str(path / "diagnostics"), "--seed", str(status["seed"]),
                                    "--bootstrap-iterations", str(status["bootstrap_iterations"]),
-                                   "--out", str(path / "estimates")], deadline, env)
+                                   "--out", str(path / "estimates")], deadline, env, cancel_event=cancel_event)
                     est_manifest = json.loads((path / "estimates" / "run_manifest.json").read_text(encoding="utf-8"))
                     if est_manifest["diagnostics_manifest_sha256"] != _sha256(path / "diagnostics" / "run_manifest.json"):
                         raise RuntimeError("estimate diagnostic lineage mismatch")
@@ -4525,14 +4586,28 @@ class TTERunner:
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(manifest))
             _atomic_write_bytes(path / "run_manifest.json", _bytes(run_manifest))
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
-                self._write_status(path, status)
+                with self._synthetic_cancel_lock:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _SyntheticRunCancelled()
+                    self._synthetic_cancel_events.pop(status["run_id"], None)
+                    self._write_status(path, status)
+        except _SyntheticRunCancelled:
+            with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
+                self._discard_partial_synthetic_artifacts(path)
+                self._write_status(path, dict(status, state="failed", stage="cancelled",
+                                              error_code="RUN_CANCELLED", gate_status=None,
+                                              finished_utc=self._monotonic_terminal_utc_iso(status)))
         except (subprocess.TimeoutExpired, TimeoutError):
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
+                self._discard_partial_synthetic_artifacts(path)
                 self._write_status(
                     path,
                     dict(
                         status,
                         state="failed",
+                        stage="timed_out",
+                        error_code="RUN_TIMEOUT",
+                        gate_status=None,
                         error="运行超过 90 秒，请减少队列行数或 Bootstrap 次数。",
                         finished_utc=self._monotonic_terminal_utc_iso(status),
                     ),
@@ -4560,6 +4635,8 @@ class TTERunner:
                     ),
                 )
         finally:
+            with self._synthetic_cancel_lock:
+                self._synthetic_cancel_events.pop(status["run_id"], None)
             self._slot.release()
 
     def _execute_simulated(self, path: Path, status: dict) -> None:
