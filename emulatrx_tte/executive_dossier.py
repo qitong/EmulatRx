@@ -1270,6 +1270,40 @@ def _render_chapter3_benchmark_html(
 
     # 4. Negative Control Outcome (NCO) probe card
     nco = benchmark_result.get("negative_control") if isinstance(benchmark_result.get("negative_control"), dict) else None
+    time_receipt = benchmark_result.get("negative_control_time_receipt")
+    window_results = benchmark_result.get("negative_control_windows")
+    nco_time_html = ""
+    if isinstance(time_receipt, dict) and isinstance(window_results, list):
+        main_span = time_receipt.get("main_outcome_window_days")
+        if not isinstance(main_span, list) or len(main_span) != 2:
+            main_span = ["—", "—"]
+        window_lines = []
+        for entry in window_results:
+            if not isinstance(entry, dict):
+                continue
+            window = entry.get("window") if isinstance(entry.get("window"), dict) else {}
+            diagnostic = entry.get("diagnostic") if isinstance(entry.get("diagnostic"), dict) else {}
+            window_lines.append(
+                f"<li><strong>{_esc(window.get('label', '—'))} "
+                f"[{_esc(window.get('start_day', '—'))}, {_esc(window.get('end_day', '—'))}] 日</strong>："
+                f"{_esc(diagnostic.get('status', '—'))}；事件数（试验/对照）"
+                f"{_esc(diagnostic.get('events_treated', '—'))}/{_esc(diagnostic.get('events_control', '—'))}；"
+                f"{_esc(diagnostic.get('primary_estimand', '—'))} = {_esc(_fmt_f(diagnostic.get('estimate')))}；"
+                f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；"
+                f"{_esc(diagnostic.get('message_zh', ''))}</li>"
+            )
+        nco_time_html = f"""
+        <div class="subcard" data-nco-time-receipt="1">
+          <h3>3.5 预设 NCO 风险时间窗与主结局窗口可比性收据</h3>
+          <p>本收据记录研究者本次显式声明的窗口，不构成结果前独立冻结证明。</p>
+          <p>治疗列 <code>{_esc(time_receipt.get('treatment_col', ''))}</code> · NCO 列 <code>{_esc(time_receipt.get('negative_control_outcome_col', ''))}</code> · 时间列 <code>{_esc(time_receipt.get('negative_control_time_col', ''))}</code></p>
+          <p>t0 = {_esc(time_receipt.get('t0_day', '—'))} 日 · 主结局窗口 [{_esc(main_span[0])}, {_esc(main_span[1])}] 日 · 运行 SHA-256 <code>{_esc(time_receipt.get('run_sha256', ''))}</code></p>
+          <p><strong>{_esc(benchmark_result.get('negative_control_window_message_zh', ''))}</strong></p>
+          {'<p><strong>本运行先前的 NCO 红灯已保留；切换窗口不能撤销该告警。</strong></p>' if benchmark_result.get('prior_negative_control_alert_preserved') else ''}
+          <ul>{''.join(window_lines)}</ul>
+          <p>阴性对照未告警不证明无未测残余偏倚。</p>
+        </div>
+        """
     if nco:
         nco_cls = "blocked-panel" if nco_alert else "subcard"
         nco_html = f"""
@@ -1291,7 +1325,7 @@ def _render_chapter3_benchmark_html(
         </div>
         """
 
-    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}"
+    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}{nco_time_html}"
 
 
 def _validate_ingest_and_rct_display_scalars(

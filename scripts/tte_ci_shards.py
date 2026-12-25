@@ -27,6 +27,7 @@ PATTERNS = (
     "test_outcome_misclassification_qba.py",
     "test_contract_alignment_1221.py",
     "test_wizard_w4.py",
+    "test_nco_time_windows.py",
 )
 SHARD_COUNT = 4
 

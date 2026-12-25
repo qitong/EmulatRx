@@ -329,6 +329,10 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 
 两入口均沿用 W3 `synthetic_only` 边界：`user_cohort`/外部会话 `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY`，任意层 `raw_records` 为 `422 ROW_LEVEL_DATA_PROHIBITED`，拒绝零新增运行目录。缺失 L4 权重上限或 S3 先验/兼容率门槛为 HTTP 422。L4 动态支撑或权重阻断返回 `gate_status=blocked`、`exit_code=3`，不输出估计与曲线；S3 兼容比例不足 `INSUFFICIENT_COMPATIBLE_PBA_DRAWS` 与比例达标但抽样数 `<5` `INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT` 分别为 HTTP 409、`exit_code=3`，无 PBA 区间。两者均首屏红灯、对标徽章置灰。`EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0`、`EMULATRX_ENABLE_LTMLE=0`、`EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0` 可独立回滚；不新增 MCP 工具或统计阈值。详见 [W4 PRD / Feature List](EmulatRx-W4-LTMLE-S3-Wizard-PRD-2026-12-22.md)。
 
+## EmulatRx-NCO-TIME · 预设阴性对照短长窗与可比性收据
+
+第 5 步 `POST /api/v1/tte/benchmark` 的已锁定 `run_id` 若指定 NCO，须显式提交 NCO 时间列、`negative_control_t0_day: 0` 及 1–4 个 `{label,start_day,end_day}` 闭区间；无默认窗口。服务端用运行的标准化方案锁定主结局 `[地标+1, 最长随访终点]`，拒绝缺窗、非正时间、窗口重叠/越期、t0 冲突与角色覆盖，HTTP 400 结构化原因且失败请求零新产物。页面卡片 C 和离线 `clinician_executive_dossier.html` 独立显示 `[1,14]`、`[15,90]` 等预设窗口的加权聚合诊断，以及治疗/NCO/时间角色、t0、主窗口和稳定运行 SHA-256 收据；边界 14/15 日各归所属窗。任一臂事件 `<5` 沿用稀疏无结论。窗口与主结局不完全相同即写明“时间窗不可比，不宜直接外推至主结局全随访期”，并抑制正向一致性徽章；匹配且未告警仍不证明无未测残余偏倚。原全期或任一窗口的 NCO 红灯保持最高优先级，切窗不能消除。详见 [NCO-TIME PRD / Feature List](EmulatRx-NCO-Time-Windows-PRD-Feature-List-2026-12-25.md)；验收 `SYN-NCO-TIME-01..03`。
+
 ## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（2026-12-21）
 
 下表以 `main@8bbeae3a` 的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **23 个规范工具、6 个兼容别名、29 个工具、10 项只读资源**。
