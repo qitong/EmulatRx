@@ -331,7 +331,7 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 
 ## EmulatRx-NCO-TIME · 预设阴性对照短长窗与可比性收据
 
-第 5 步 `POST /api/v1/tte/benchmark` 的已锁定 `run_id` 若指定 NCO，须显式提交 NCO 时间列、`negative_control_t0_day: 0` 及 1–4 个 `{label,start_day,end_day}` 闭区间；无默认窗口。服务端用运行的标准化方案锁定主结局 `[地标+1, 最长随访终点]`，拒绝缺窗、非正时间、窗口重叠/越期、t0 冲突与角色覆盖，HTTP 400 结构化原因且失败请求零新产物。页面卡片 C 和离线 `clinician_executive_dossier.html` 独立显示 `[1,14]`、`[15,90]` 等预设窗口的加权聚合诊断，以及治疗/NCO/时间角色、t0、主窗口和稳定运行 SHA-256 收据；边界 14/15 日各归所属窗。任一臂事件 `<5` 沿用稀疏无结论。窗口与主结局不完全相同即写明“时间窗不可比，不宜直接外推至主结局全随访期”，并抑制正向一致性徽章；匹配且未告警仍不证明无未测残余偏倚。原全期或任一窗口的 NCO 红灯保持最高优先级，切窗不能消除。详见 [NCO-TIME PRD / Feature List](EmulatRx-NCO-Time-Windows-PRD-Feature-List-2026-12-25.md)；验收 `SYN-NCO-TIME-01..03`。
+第 5 步 REST `POST /api/v1/tte/benchmark` 或 MCP `benchmark_rct_and_negative_control` 的已锁定 `run_id` 若指定 NCO，须显式提交 NCO 时间列、`negative_control_t0_day: 0` 及 1–4 个 `{label,start_day,end_day}` 闭区间；无默认窗口。服务端用运行的标准化方案锁定主结局 `[地标+1, 最长随访终点]`，拒绝缺窗、非正时间、窗口重叠/越期、t0 冲突与角色覆盖，REST HTTP 400 / MCP 工具错误含原因码且失败请求零新产物。页面卡片 C 和离线 `clinician_executive_dossier.html` 独立显示 `[1,14]`、`[15,90]` 等预设窗口的加权聚合诊断，以及治疗/NCO/时间角色、t0、主窗口和稳定运行 SHA-256 收据；边界 14/15 日各归所属窗。任一臂事件 `<5` 沿用稀疏无结论。窗口与主结局不完全相同即写明“时间窗不可比，不宜直接外推至主结局全随访期”，并抑制正向一致性徽章；匹配且未告警仍不证明无未测残余偏倚。原全期或任一窗口的 NCO 红灯保持最高优先级，切窗不能消除。详见 [NCO-TIME PRD / Feature List](EmulatRx-NCO-Time-Windows-PRD-Feature-List-2026-12-25.md)；验收 `SYN-NCO-TIME-01..03`。
 
 ## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（2026-12-21）
 

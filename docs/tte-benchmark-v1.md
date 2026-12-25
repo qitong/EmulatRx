@@ -56,7 +56,7 @@
 
 ## 阴性对照
 
-五步向导第 5 步以持久化 `run_id` 请求 NCO 时，REST 入口还要求显式填写 `negative_control_time_col`、`negative_control_t0_day: 0` 和 1–4 个 `negative_control_risk_windows: [{"label":"short","start_day":1,"end_day":14}, {"label":"long","start_day":15,"end_day":90}]`（示例，不自动代填）。每个窗口为相对 t0 的整数日闭区间，互不重叠，且必须落在该运行锁定的主结局随访 `[landmark_day+1, max(horizon_days)]` 内。缺窗、时间列缺失/非正、越期或 t0 冲突返回 HTTP 400 结构化原因，不写新对标产物。返回 `negative_control_time_receipt`（角色、t0、主窗口、预设窗、稳定运行 SHA-256）和 `negative_control_windows`（各窗聚合诊断）。仅单窗与主窗口完全相同标为可比；否则抑制正向徽章并说明不可外推。既有全期或任一窗口红灯持续熔断。窗口内事件指示沿用同一基线队列与原风险差/风险比公式，不声称延迟入组 Cox 风险比。
+五步向导第 5 步或 MCP 以持久化 `run_id` 请求 NCO 时，两入口均要求显式填写 `negative_control_time_col`、`negative_control_t0_day: 0` 和 1–4 个 `negative_control_risk_windows: [{"label":"short","start_day":1,"end_day":14}, {"label":"long","start_day":15,"end_day":90}]`（示例，不自动代填）。每个窗口为相对 t0 的整数日闭区间，互不重叠，且必须落在该运行锁定的主结局随访 `[landmark_day+1, max(horizon_days)]` 内。缺窗、时间列缺失/非正、越期或 t0 冲突返回 REST HTTP 400 或 MCP 工具错误（均含原因码），不写新对标产物。返回 `negative_control_time_receipt`（角色、t0、主窗口、预设窗、稳定运行 SHA-256）和 `negative_control_windows`（各窗聚合诊断）。仅单窗与主窗口完全相同标为可比；否则抑制正向徽章并说明不可外推。既有全期或任一窗口红灯持续熔断。窗口内事件指示沿用同一基线队列与原风险差/风险比公式，不声称延迟入组 Cox 风险比。
 
 输入为队列、治疗列、主分析的阳性权重 \(w_i>0\)、预先指定且取值仅为 0/1 的阴性对照列。该列不能与治疗列或主要结局列相同。任一臂事件数 `< 5` 时无结论。
 
