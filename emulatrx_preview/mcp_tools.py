@@ -1935,3 +1935,29 @@ def register_benchmark_tools(mcp, runner) -> None:
             "confirm_arm_mismatch": confirm_arm_mismatch,
         }
         return benchmark_from_payload(payload, runner)
+
+    # FastMCP 1.30 silently drops undeclared arguments. Intercept role-spoof
+    # keys before its argument model discards them, without advertising unsafe
+    # role or row-level fields in the MCP tool schema.
+    from pydantic import model_validator
+
+    registered = mcp._tool_manager.get_tool("benchmark_rct_and_negative_control")  # noqa: SLF001
+    if registered is None:
+        raise RuntimeError("benchmark MCP tool registration failed")
+    argument_model = registered.fn_metadata.arg_model
+
+    class _LockedBenchmarkArguments(argument_model):
+        @model_validator(mode="before")
+        @classmethod
+        def _reject_locked_role_override(cls, values):
+            if isinstance(values, dict) and str(values.get("run_id") or "").strip():
+                forbidden = set(values) & {
+                    "treatment_col", "treatment_column", "weight_col", "weight_column", "weights",
+                    "outcome_col", "outcome_column", "time_col", "time_column", "id_col", "id_column",
+                    "weighted_cohort", "standardized_cohort", "cohort", "horizon_time",
+                }
+                if forbidden:
+                    raise ContractError("RUN_ROLE_OVERRIDE_PROHIBITED", "已锁定运行的角色不可覆盖。")
+            return values
+
+    registered.fn_metadata.arg_model = _LockedBenchmarkArguments

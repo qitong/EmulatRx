@@ -334,6 +334,8 @@ process.stdout.write(JSON.stringify({ html }));
               "negative_control_time_col": ""}, "NCO_TIME_COLUMN_REQUIRED"),
             ({**base, **_nco_window_fields("missing_nco_time")}, "NCO_TIME_COLUMN_INVALID"),
             ({**base, **_nco_window_fields("initiated_drug")}, "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE"),
+            ({**base, **_nco_window_fields("nco_frailty_time_days"), "treatment_col": "female"},
+             "RUN_ROLE_OVERRIDE_PROHIBITED"),
             ({**base, **_nco_window_fields("nco_frailty_time_days"), "negative_control_t0_day": 1}, "NCO_T0_MISMATCH"),
             ({**base, **_nco_window_fields("nco_frailty_time_days"),
               "negative_control_risk_windows": [{"label": "late", "start_day": 15, "end_day": 9999}]}, "NCO_WINDOW_OUTSIDE_FOLLOWUP"),
