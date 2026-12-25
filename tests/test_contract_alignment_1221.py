@@ -201,9 +201,14 @@ class ContractAlignment1221(unittest.TestCase):
         service = (ROOT / ".github/workflows/preview-service.yml").read_text(encoding="utf-8")
         foundation_job = foundation.split("  tte-foundation:", 1)[1]
         service_job = service.split("  service:", 1)[1].split("  arm64-image:", 1)[0]
-        for job in (foundation_job, service_job):
-            for filename in ("test_outcome_misclassification_qba.py", "test_contract_alignment_1221.py"):
-                self.assertRegex(job, rf"run: .*unittest discover -s tests -p '{filename}' -v")
+        inventory_script = (ROOT / "scripts/tte_ci_shards.py").read_text(encoding="utf-8")
+        for filename in ("test_outcome_misclassification_qba.py", "test_contract_alignment_1221.py"):
+            self.assertIn(filename, inventory_script)
+            self.assertRegex(service_job, rf"run: .*unittest discover -s tests -p '{filename}' -v")
+        self.assertIn("test_tte_*.py", inventory_script)
+        self.assertIn("test_wizard_w4.py", inventory_script)
+        self.assertIn("tte_ci_shards.py verify", foundation_job)
+        self.assertIn("needs: [tte-inventory, tte-shard]", foundation_job)
         self.assertIn("test_wizard_longitudinal.py", service_job)
         self.assertIn("test_tte_ltmle.py", service_job)
         for name in ("validate", "tte-foundation"):

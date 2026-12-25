@@ -983,6 +983,14 @@ async def api_get_dual_run(request):
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
 
+async def api_cancel_synthetic_run(request):
+    try:
+        return JSONResponse(runner.cancel_synthetic(request.path_params["run_id"]),
+                            status_code=202, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
 async def api_get_artifact_manifest(request):
     try:
         return JSONResponse(runner.artifact_manifest(request.path_params["run_id"]), headers={"Cache-Control": "no-store"})
@@ -1586,6 +1594,7 @@ inner = Starlette(
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),
+        Route("/api/dual-runs/{run_id}/cancel", api_cancel_synthetic_run, methods=["POST"]),
         Route("/api/runs/{run_id}/manifest", api_get_artifact_manifest, methods=["GET"]),
         Route("/api/runs/{run_id}/handback-ack", api_acknowledge_handback, methods=["POST"]),
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
