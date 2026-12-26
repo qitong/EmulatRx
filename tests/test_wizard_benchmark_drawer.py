@@ -2175,6 +2175,148 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertIn("&lt;5/互补遮蔽", section_html)
         self.assertNotIn("suppressed_complementary", section_html)
 
+    def test_syn_p01_12_full_period_sparse_1_per_arm_and_cross_request_reslice_blocked_e2e(self):
+        # Round-2 Blocking 1 & 2 E2E (REST + MCP + UI + Executive Dossier):
+        # Part A: 1 NCO event/arm full-period must be masked to <5 across API, UI, and dossier.
+        # Part B: Re-slicing the same (run_id, nco_col) from start_day=15 to start_day=30 must
+        # fail closed with NCO_WINDOW_RESLICE_PROHIBITED across REST and MCP (even after a non-NCO call).
+        import pandas as pd
+        from emulatrx_tte.sample_cohorts import generate_sample_cohort_csv_bytes
+
+        _fname, raw_csv = generate_sample_cohort_csv_bytes("t2dm_cv_carolina")
+        df = pd.read_csv(io.BytesIO(raw_csv))
+        # Sparse 1-event-per-arm NCO column
+        df["nco_sparse_one"] = 0
+        df["nco_sparse_time_days"] = 90
+        # Reslice-probe NCO column (>=5 events in both [15,90] and [30,90], 2 exits between day 15 and 30)
+        df["nco_reslice_probe"] = 0
+        df["nco_reslice_time_days"] = 90
+        for arm_val in ("Linagliptin", "Glimepiride"):
+            arm_idx = df.index[df["initiated_drug"] == arm_val].tolist()
+            df.loc[arm_idx[0], "nco_sparse_one"] = 1
+            df.loc[arm_idx[0], "nco_sparse_time_days"] = 10
+            # 10 exits before day 15, 2 exits on day 20, 10 events on day 50
+            df.loc[arm_idx[:10], "nco_reslice_probe"] = 1
+            df.loc[arm_idx[:10], "nco_reslice_time_days"] = 10
+            df.loc[arm_idx[10:12], "nco_reslice_time_days"] = 20
+            df.loc[arm_idx[12:22], "nco_reslice_probe"] = 1
+            df.loc[arm_idx[12:22], "nco_reslice_time_days"] = 50
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_round2_privacy.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = dict(up.json()["default_mapping"])
+        mapping["treatment_column"] = "initiated_drug"
+        mapping["covariate_columns"] = ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"]
+        mapping["bootstrap_iterations"] = 20
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        # Part A: 1 event/arm full-period NCO
+        sparse_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_sparse_one",
+                **_nco_window_fields("nco_sparse_time_days"),
+            },
+        )
+        self.assertEqual(sparse_resp.status_code, 200, sparse_resp.text[:600])
+        sparse_report = sparse_resp.json()
+        self.assertEqual(sparse_report["negative_control"]["status"], "insufficient_events_inconclusive")
+        self.assertEqual(sparse_report["negative_control"]["events_treated"], "<5")
+        self.assertEqual(sparse_report["negative_control"]["events_control"], "<5")
+        self.assertEqual(sparse_report["negative_control_full_period"]["events_treated"], "<5")
+        self.assertEqual(sparse_report["negative_control_full_period"]["events_control"], "<5")
+        self.assertFalse(sparse_report["consistency_conclusion_allowed"])
+
+        sparse_ui = self._render_report_in_vm(sparse_report, selected_nco="nco_sparse_one")
+        self.assertIn("试验臂事件数：&lt;5 · 对照臂事件数：&lt;5", sparse_ui)
+        self.assertNotIn("试验臂事件数：1", sparse_ui)
+        self.assertNotIn("对照臂事件数：1", sparse_ui)
+
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        self.assertIn("干预臂 <code>&lt;5</code> 例 vs 对照臂 <code>&lt;5</code> 例", dossier_resp.text)
+        self.assertNotIn("干预臂 <code>1</code> 例", dossier_resp.text)
+        self.assertNotIn("对照臂 <code>1</code> 例", dossier_resp.text)
+
+        # Part B: Prespecified window lock blocks cross-request 15d vs 30d re-slicing (REST & MCP)
+        w15_payload = {
+            "run_id": rid,
+            "nct_id": "NCT01243424",
+            "negative_control_outcome_col": "nco_reslice_probe",
+            "negative_control_time_col": "nco_reslice_time_days",
+            "negative_control_t0_day": 0,
+            "negative_control_risk_windows": [{"label": "from15", "start_day": 15, "end_day": 90}],
+        }
+        r15 = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w15_payload)
+        self.assertEqual(r15.status_code, 200, r15.text[:600])
+        r15_body = r15.json()
+        rs15 = r15_body["negative_control_windows"][0]["risk_set"]
+        self.assertEqual(rs15["risk_set_coarsening_width"], 5)
+        self.assertIsInstance(rs15["n_at_risk_treated"], str)
+        self.assertRegex(rs15["n_at_risk_treated"], r"^\d+-\d+$")
+        self.assertRegex(rs15["at_risk_fraction_treated"], r"^(?:<10%|\d+-\d+%)$")
+
+        # Identical repeat succeeds; intermediate non-NCO request preserves locked_nco_window_plans.
+        self.assertEqual(self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w15_payload).status_code, 200)
+        self.assertEqual(
+            self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json={"run_id": rid, "nct_id": "NCT01243424"}).status_code,
+            200,
+        )
+        manifest_before = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"]
+
+        # Re-slicing the same (run_id, nco_reslice_probe) to start_day=30 fails closed via REST
+        w30_payload = {
+            **w15_payload,
+            "negative_control_risk_windows": [{"label": "from30", "start_day": 30, "end_day": 90}],
+        }
+        r30 = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w30_payload)
+        self.assertEqual(r30.status_code, 400, r30.text)
+        self.assertEqual(r30.json()["code"], "NCO_WINDOW_RESLICE_PROHIBITED")
+        self.assertEqual(
+            self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"],
+            manifest_before,
+        )
+
+        # Same re-slice attempt via MCP also fails closed with NCO_WINDOW_RESLICE_PROHIBITED
+        mcp_r30 = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {"name": "benchmark_rct_and_negative_control", "arguments": w30_payload},
+            },
+        )
+        self.assertEqual(mcp_r30.status_code, 200, mcp_r30.text[:600])
+        mcp_res = mcp_r30.json()["result"]
+        self.assertTrue(mcp_res.get("isError"), mcp_res)
+        self.assertIn("NCO_WINDOW_RESLICE_PROHIBITED", mcp_res["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

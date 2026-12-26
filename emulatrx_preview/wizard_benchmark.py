@@ -26,7 +26,11 @@ from emulatrx_tte.benchmarking import (
 )
 from emulatrx_tte.cohort_ingest import read_tabular_cohort_bytes
 from .mcp_tools import benchmark_from_payload, load_run_weights
-from .nco_time import evaluate_prespecified_nco_windows, validate_prespecified_nco_time_request
+from .nco_time import (
+    evaluate_prespecified_nco_windows,
+    sanitize_nco_small_cells,
+    validate_prespecified_nco_time_request,
+)
 
 
 _FORBIDDEN_IPD_KEYS_LOWER = frozenset(
@@ -486,8 +490,67 @@ def _load_prior_benchmark_report(runner, run_id: str) -> dict | None:
     return previous if isinstance(previous, dict) else None
 
 
+def _canonical_window_plan(time_col: str, windows: list[dict]) -> dict:
+    spans = sorted(
+        (
+            {"start_day": int(item["start_day"]), "end_day": int(item["end_day"])}
+            for item in windows
+            if isinstance(item, dict) and "start_day" in item and "end_day" in item
+        ),
+        key=lambda item: (item["start_day"], item["end_day"]),
+    )
+    return {"time_col": str(time_col).strip(), "windows": spans}
+
+
+def _extract_locked_window_plans(report: object) -> dict[str, dict]:
+    if not isinstance(report, dict):
+        return {}
+    plans: dict[str, dict] = {}
+    stored = report.get("locked_nco_window_plans")
+    if isinstance(stored, dict):
+        for col, plan in stored.items():
+            if (
+                isinstance(col, str)
+                and col.strip()
+                and isinstance(plan, dict)
+                and isinstance(plan.get("windows"), list)
+            ):
+                plans[col.strip()] = _canonical_window_plan(
+                    str(plan.get("time_col") or ""),
+                    plan["windows"],
+                )
+    receipt = report.get("negative_control_time_receipt")
+    if isinstance(receipt, dict):
+        col = str(receipt.get("negative_control_outcome_col") or "").strip()
+        time_col = str(receipt.get("negative_control_time_col") or "").strip()
+        windows = receipt.get("risk_windows")
+        if col and time_col and isinstance(windows, list) and col not in plans:
+            plans[col] = _canonical_window_plan(time_col, windows)
+    return plans
+
+
+def _merge_locked_window_plans(result: dict, previous: dict | None) -> dict:
+    merged = _extract_locked_window_plans(previous)
+    merged.update(_extract_locked_window_plans(result))
+    if merged:
+        result["locked_nco_window_plans"] = merged
+    return result
+
+
+def _sanitize_report_nco_small_cells(result: dict) -> dict:
+    if not isinstance(result, dict):
+        return result
+    if isinstance(result.get("negative_control"), dict):
+        result["negative_control"] = sanitize_nco_small_cells(result["negative_control"])
+    if isinstance(result.get("negative_control_full_period"), dict):
+        result["negative_control_full_period"] = sanitize_nco_small_cells(result["negative_control_full_period"])
+    return result
+
+
 def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_requested: bool) -> dict:
-    """Fail-closed guard: a prior red NCO alert (full-period or window) can never be whitewashed."""
+    """Fail-closed guard: preserve locked window plans and any prior red NCO alert (full-period or window)."""
+    _merge_locked_window_plans(result, previous)
+    _sanitize_report_nco_small_cells(result)
     if not isinstance(previous, dict) or not _has_red_nco_alert(previous):
         return result
 
@@ -546,7 +609,7 @@ def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_re
     result["consistency_conclusion_allowed"] = False
     if result.get("status") == "benchmarked":
         result["overall_validity_flag"] = "high_residual_bias_risk"
-    return result
+    return _sanitize_report_nco_small_cells(result)
 
 
 def execute_rest_benchmark(payload: dict, runner) -> dict:
@@ -663,7 +726,15 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
         if nco_requested:
             if cohort is None or weights is None:
                 raise ContractError("NCO_WEIGHTED_COHORT_UNAVAILABLE", "缺少已锁定加权队列，不能执行预设 NCO 时间窗诊断。")
-            validate_prespecified_nco_time_request(effective_payload, sanitized_record, cohort)
+            parsed_nco = validate_prespecified_nco_time_request(effective_payload, sanitized_record, cohort)
+            nco_col_key = str(effective_payload.get("negative_control_outcome_col") or "").strip()
+            locked_plans = _extract_locked_window_plans(previous)
+            current_plan = _canonical_window_plan(parsed_nco["time_col"], parsed_nco["windows"])
+            if nco_col_key in locked_plans and locked_plans[nco_col_key] != current_plan:
+                raise ContractError(
+                    "NCO_WINDOW_RESLICE_PROHIBITED",
+                    "同一运行中同一阴性对照列的风险时间窗方案已预设锁定，严禁反复重切起止时间窗以防止事后挑选窗口与跨请求小单元格差分泄露。",
+                )
 
         result = execute_benchmark_request(
             effective_payload,

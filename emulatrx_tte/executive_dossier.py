@@ -445,6 +445,8 @@ def _fmt_small_cell(val: Any) -> str:
         return "—"
     if val == "suppressed_complementary":
         return "互补遮蔽"
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 5:
+        return "<5"
     return str(val)
 
 

@@ -1919,7 +1919,11 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
             result = _preserve_prior_red_nco_alert(result, previous, nco_requested=False)
             runner.record_benchmark_artifact(run_id, result)
             return result
-    return execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    from .wizard_benchmark import _sanitize_report_nco_small_cells
+
+    return _sanitize_report_nco_small_cells(
+        execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    )
 
 
 def register_benchmark_tools(mcp, runner) -> None:

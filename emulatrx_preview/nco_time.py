@@ -104,6 +104,55 @@ def validate_prespecified_nco_time_request(payload: dict, run_record: dict, coho
     }
 
 
+def _coarsen_band_5(value: int) -> str:
+    """Coarsen an aggregate count into a 5-wide privacy band (or '<5' for 0..4)."""
+    if value < 5:
+        return "<5"
+    low = (value // 5) * 5
+    return f"{low}-{low + 4}"
+
+
+def _coarsen_pct_band_10(fraction: float) -> str:
+    """Coarsen an at-risk proportion into a 10%-wide band that cannot invert exact counts."""
+    pct = max(0.0, min(100.0, float(fraction) * 100.0))
+    if pct < 10.0:
+        return "<10%"
+    if pct >= 90.0:
+        return "90-100%"
+    low = int(pct // 10) * 10
+    return f"{low}-{low + 9}%"
+
+
+def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = False) -> dict | None:
+    """Apply <5 primary and complementary suppression to public NCO event counts without altering estimates/alerts."""
+    if not isinstance(nco, dict):
+        return nco
+    out = dict(nco)
+    has_t = "events_treated" in out
+    has_c = "events_control" in out
+    if not has_t and not has_c:
+        return out
+    raw_t = out.get("events_treated")
+    raw_c = out.get("events_control")
+    t_is_num = isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool)
+    c_is_num = isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool)
+    t_small = (t_is_num and raw_t < 5) or raw_t == "<5"
+    c_small = (c_is_num and raw_c < 5) or raw_c == "<5"
+    already_suppressed = raw_t in ("<5", "suppressed_complementary") or raw_c in ("<5", "suppressed_complementary")
+    if not (t_small or c_small or already_suppressed or force_complementary):
+        return out
+    if has_t:
+        out["events_treated"] = "<5" if t_small else "suppressed_complementary"
+    if has_c:
+        out["events_control"] = "<5" if c_small else "suppressed_complementary"
+    if "events" in out:
+        out["events"] = "suppressed_complementary"
+    if "events_total" in out:
+        out["events_total"] = "suppressed_complementary"
+    out["small_cell_suppressed"] = True
+    return out
+
+
 def evaluate_prespecified_nco_windows(
     payload: dict,
     run_record: dict,
@@ -130,6 +179,8 @@ def evaluate_prespecified_nco_windows(
     n_baseline_total = int(len(cohort))
     n_baseline_treated = int(np.sum(trt == 1.0))
     n_baseline_control = int(np.sum(trt == 0.0))
+    full_events_treated = int(np.sum((raw_event == 1.0) & (trt == 1.0)))
+    full_events_control = int(np.sum((raw_event == 1.0) & (trt == 0.0)))
 
     def _weighted_ess(mask: np.ndarray) -> float:
         if len(weight_arr) != len(cohort) or not np.any(mask):
@@ -139,34 +190,44 @@ def evaluate_prespecified_nco_windows(
         if w.size == 0:
             return 0.0
         denom = float(np.sum(w * w))
-        return round(float(np.sum(w) ** 2 / denom), 3) if denom > 0.0 else 0.0
+        return float(np.sum(w) ** 2 / denom) if denom > 0.0 else 0.0
 
-    def _suppress_arm_pair(
+    def _suppress_event_pair(c_treated: int, c_control: int, *, force: bool = False) -> tuple[int | str, int | str, int | str, bool]:
+        """Apply strict <5 primary + complementary small-cell suppression to a 2-arm event count pair."""
+        if not force and c_treated >= 5 and c_control >= 5:
+            return c_treated, c_control, c_treated + c_control, False
+        pub_t: int | str = "<5" if c_treated < 5 else "suppressed_complementary"
+        pub_c: int | str = "<5" if c_control < 5 else "suppressed_complementary"
+        return pub_t, pub_c, "suppressed_complementary", True
+
+    def _coarsen_risk_pair(
         c_treated: int,
         c_control: int,
         *,
         baseline_treated: int | None = None,
         baseline_control: int | None = None,
-    ) -> tuple[int | str, int | str, int | str, bool]:
-        """Apply strict <5 primary + complementary small-cell suppression to a 2-arm count pair."""
+    ) -> tuple[str, str, str, bool]:
+        """Coarsen risk-set counts into 5-wide bands with <5 + complementary suppression."""
         primary_small = c_treated < 5 or c_control < 5
         exited_small = False
         if baseline_treated is not None and baseline_control is not None:
             exited_t = baseline_treated - c_treated
             exited_c = baseline_control - c_control
             exited_small = (0 < exited_t < 5) or (0 < exited_c < 5)
-        if not primary_small and not exited_small:
-            return c_treated, c_control, c_treated + c_control, False
-        pub_t: int | str = "<5" if c_treated < 5 else "suppressed_complementary"
-        pub_c: int | str = "<5" if c_control < 5 else "suppressed_complementary"
-        return pub_t, pub_c, "suppressed_complementary", True
+        if primary_small or exited_small:
+            pub_t = "<5" if c_treated < 5 else "suppressed_complementary"
+            pub_c = "<5" if c_control < 5 else "suppressed_complementary"
+            return pub_t, pub_c, "suppressed_complementary", True
+        return _coarsen_band_5(c_treated), _coarsen_band_5(c_control), _coarsen_band_5(c_treated + c_control), False
 
-    pub_base_t, pub_base_c, pub_base_tot, base_suppressed = _suppress_arm_pair(
+    pub_base_t, pub_base_c, pub_base_tot, base_suppressed = _coarsen_risk_pair(
         n_baseline_treated,
         n_baseline_control,
     )
 
-    results = []
+    # First pass: compute diagnostics and raw window counts so cross-window / full-period
+    # complementary suppression can close all within-report subtraction leaks (e.g. 10 - 6 = 4).
+    staged = []
     for window in parsed["windows"]:
         in_window = (parsed["times"] >= window["start_day"]) & (parsed["times"] <= window["end_day"])
         at_risk = parsed["times"] >= window["start_day"]
@@ -183,14 +244,45 @@ def evaluate_prespecified_nco_windows(
             negative_control_outcome_col=internal_col,
             outcome_col=outcome_col,
         )
-        n_at_risk_total = int(np.sum(at_risk))
         n_at_risk_treated = int(np.sum(at_risk & (trt == 1.0)))
         n_at_risk_control = int(np.sum(at_risk & (trt == 0.0)))
-        events_total = int(np.sum(window_event))
         events_treated = int(np.sum(window_event & (trt == 1.0)))
         events_control = int(np.sum(window_event & (trt == 0.0)))
-        frac_treated = round(n_at_risk_treated / n_baseline_treated, 4) if n_baseline_treated else 0.0
-        frac_control = round(n_at_risk_control / n_baseline_control, 4) if n_baseline_control else 0.0
+        staged.append(
+            {
+                "window": window,
+                "at_risk": at_risk,
+                "raw_diagnostic": raw_diagnostic,
+                "n_at_risk_treated": n_at_risk_treated,
+                "n_at_risk_control": n_at_risk_control,
+                "events_treated": events_treated,
+                "events_control": events_control,
+            }
+        )
+
+    sum_win_ev_t = sum(item["events_treated"] for item in staged)
+    sum_win_ev_c = sum(item["events_control"] for item in staged)
+    residual_ev_t = full_events_treated - sum_win_ev_t
+    residual_ev_c = full_events_control - sum_win_ev_c
+    cross_window_event_suppress = bool(
+        full_events_treated < 5
+        or full_events_control < 5
+        or any(item["events_treated"] < 5 or item["events_control"] < 5 for item in staged)
+        or (0 < residual_ev_t < 5)
+        or (0 < residual_ev_c < 5)
+    )
+
+    results = []
+    for item in staged:
+        window = item["window"]
+        at_risk = item["at_risk"]
+        raw_diagnostic = item["raw_diagnostic"]
+        n_at_risk_treated = item["n_at_risk_treated"]
+        n_at_risk_control = item["n_at_risk_control"]
+        events_treated = item["events_treated"]
+        events_control = item["events_control"]
+        frac_treated = n_at_risk_treated / n_baseline_treated if n_baseline_treated else 0.0
+        frac_control = n_at_risk_control / n_baseline_control if n_baseline_control else 0.0
         sparse_risk_set = bool(
             n_at_risk_treated < 10
             or n_at_risk_control < 10
@@ -198,21 +290,25 @@ def evaluate_prespecified_nco_windows(
             or (n_baseline_control > 0 and frac_control < 0.20)
         )
 
-        pub_risk_t, pub_risk_c, pub_risk_tot, risk_suppressed = _suppress_arm_pair(
+        pub_risk_t, pub_risk_c, pub_risk_tot, risk_suppressed = _coarsen_risk_pair(
             n_at_risk_treated,
             n_at_risk_control,
             baseline_treated=n_baseline_treated,
             baseline_control=n_baseline_control,
         )
-        pub_ev_t, pub_ev_c, pub_ev_tot, events_suppressed = _suppress_arm_pair(
+        pub_ev_t, pub_ev_c, pub_ev_tot, events_suppressed = _suppress_event_pair(
             events_treated,
             events_control,
+            force=cross_window_event_suppress,
         )
         hide_risk_derived = risk_suppressed or base_suppressed
         small_cell_suppressed = bool(risk_suppressed or events_suppressed or base_suppressed)
+        ess_1 = _weighted_ess(at_risk & (trt == 1.0))
+        ess_0 = _weighted_ess(at_risk & (trt == 0.0))
 
         risk_set = {
             "denominator_basis": "baseline_cohort_event_indicator",
+            "risk_set_coarsening_width": 5,
             "is_late_window": bool(window["start_day"] > main_start),
             "n_at_risk": pub_risk_tot,
             "n_at_risk_treated": pub_risk_t,
@@ -220,10 +316,10 @@ def evaluate_prespecified_nco_windows(
             "n_baseline_total": pub_base_tot,
             "n_baseline_treated": pub_base_t,
             "n_baseline_control": pub_base_c,
-            "at_risk_fraction_treated": None if hide_risk_derived else frac_treated,
-            "at_risk_fraction_control": None if hide_risk_derived else frac_control,
-            "weighted_at_risk_ess_treated": None if risk_suppressed else _weighted_ess(at_risk & (trt == 1.0)),
-            "weighted_at_risk_ess_control": None if risk_suppressed else _weighted_ess(at_risk & (trt == 0.0)),
+            "at_risk_fraction_treated": None if hide_risk_derived else _coarsen_pct_band_10(frac_treated),
+            "at_risk_fraction_control": None if hide_risk_derived else _coarsen_pct_band_10(frac_control),
+            "weighted_at_risk_ess_treated": None if risk_suppressed else _coarsen_band_5(int(math.floor(ess_1))),
+            "weighted_at_risk_ess_control": None if risk_suppressed else _coarsen_band_5(int(math.floor(ess_0))),
             "events": pub_ev_tot,
             "events_total": pub_ev_tot,
             "events_treated": pub_ev_t,
@@ -248,8 +344,11 @@ def evaluate_prespecified_nco_windows(
     comparable = len(parsed["windows"]) == 1 and [
         parsed["windows"][0]["start_day"], parsed["windows"][0]["end_day"]
     ] == main_window
-    full_period_nco = base_report.get("negative_control")
-    full_period_red = bool((full_period_nco or {}).get("residual_confounding_alert"))
+    sanitized_full_nco = sanitize_nco_small_cells(
+        base_report.get("negative_control"),
+        force_complementary=cross_window_event_suppress,
+    )
+    full_period_red = bool((sanitized_full_nco or {}).get("residual_confounding_alert"))
     window_alerts = [
         {
             "label": result["window"]["label"],
@@ -291,6 +390,8 @@ def evaluate_prespecified_nco_windows(
         "ipd_used": False,
     }
     report = dict(base_report)
+    if sanitized_full_nco is not None:
+        report["negative_control"] = dict(sanitized_full_nco)
     report["negative_control_time_receipt"] = receipt
     report["negative_control_windows"] = results
     report["negative_control_window_comparability"] = "comparable" if comparable else "incomparable"
@@ -300,7 +401,7 @@ def evaluate_prespecified_nco_windows(
     # Keep full-period NCO status strictly separated from window-level alerts;
     # never overwrite report["negative_control"] with a sub-window diagnostic.
     report["negative_control_full_period"] = (
-        dict(full_period_nco) if isinstance(full_period_nco, dict) else full_period_nco
+        dict(sanitized_full_nco) if isinstance(sanitized_full_nco, dict) else sanitized_full_nco
     )
     report["negative_control_window_alerts"] = window_alerts
     report["window_level_residual_confounding_alert"] = window_red

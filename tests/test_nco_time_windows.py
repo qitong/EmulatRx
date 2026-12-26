@@ -184,22 +184,26 @@ class NcoTimeWindowTests(unittest.TestCase):
         )
         early, late = report["negative_control_windows"]
         self.assertFalse(early["risk_set"]["is_late_window"])
-        self.assertEqual(early["risk_set"]["n_at_risk"], 120)
-        self.assertEqual(early["risk_set"]["n_at_risk_treated"], 60)
-        self.assertEqual(early["risk_set"]["n_at_risk_control"], 60)
+        self.assertEqual(early["risk_set"]["risk_set_coarsening_width"], 5)
+        self.assertEqual(early["risk_set"]["n_at_risk"], "120-124")
+        self.assertEqual(early["risk_set"]["n_at_risk_treated"], "60-64")
+        self.assertEqual(early["risk_set"]["n_at_risk_control"], "60-64")
+        self.assertEqual(early["risk_set"]["at_risk_fraction_treated"], "90-100%")
+        self.assertEqual(early["risk_set"]["weighted_at_risk_ess_treated"], "60-64")
         self.assertFalse(early["risk_set"]["sparse_risk_set_denominator"])
 
         self.assertTrue(late["risk_set"]["is_late_window"])
-        self.assertEqual(late["risk_set"]["n_at_risk"], 16)
-        self.assertEqual(late["risk_set"]["n_at_risk_treated"], 8)
-        self.assertEqual(late["risk_set"]["n_at_risk_control"], 8)
-        self.assertEqual(late["risk_set"]["n_baseline_total"], 120)
+        self.assertEqual(late["risk_set"]["n_at_risk"], "15-19")
+        self.assertEqual(late["risk_set"]["n_at_risk_treated"], "5-9")
+        self.assertEqual(late["risk_set"]["n_at_risk_control"], "5-9")
+        self.assertEqual(late["risk_set"]["n_baseline_total"], "120-124")
         self.assertEqual(late["risk_set"]["events"], 10)
         self.assertEqual(late["risk_set"]["events_treated"], 5)
         self.assertEqual(late["risk_set"]["events_control"], 5)
-        self.assertLess(late["risk_set"]["at_risk_fraction_treated"], 0.20)
+        self.assertEqual(late["risk_set"]["at_risk_fraction_treated"], "10-19%")
+        self.assertEqual(late["risk_set"]["weighted_at_risk_ess_treated"], "5-9")
         self.assertTrue(late["risk_set"]["sparse_risk_set_denominator"])
-        self.assertEqual(late["diagnostic"]["n_at_risk"], 16)
+        self.assertEqual(late["diagnostic"]["n_at_risk"], "15-19")
         self.assertTrue(late["diagnostic"]["sparse_risk_set_denominator"])
 
     def test_syn_p01_07_late_risk_set_and_events_small_cell_suppression_0_to_4(self):
@@ -269,6 +273,187 @@ class NcoTimeWindowTests(unittest.TestCase):
                 self.assertEqual(diag["events_treated"], "<5")
                 self.assertEqual(diag["events_control"], "<5")
                 self.assertEqual(diag["events"], "suppressed_complementary")
+
+    def test_syn_p01_10_full_period_sparse_1_per_arm_masked_in_report_and_dossier(self):
+        # Round-2 Blocking 1: 60 subjects/arm with 1 NCO event/arm must mask exact 1/1 in
+        # negative_control, negative_control_full_period, windows, and executive dossier HTML.
+        from emulatrx_tte.benchmarking import evaluate_negative_control_outcome
+        from emulatrx_tte.executive_dossier import _render_chapter3_benchmark_html
+
+        rows = []
+        for arm in (0, 1):
+            for i in range(60):
+                ev = int(i == 0)
+                day = 10 if ev else 90
+                rows.append({
+                    "synthetic_case_id": f"SYN-FP1-{arm}-{i:03d}",
+                    "treatment": arm,
+                    "nco": ev,
+                    "nco_day": day,
+                })
+        cohort = pd.DataFrame(rows)
+        weights = np.ones(len(cohort))
+        base = copy.deepcopy(_base_report())
+        base["negative_control"] = evaluate_negative_control_outcome(
+            cohort,
+            treatment_col="treatment",
+            weights=weights,
+            negative_control_outcome_col="nco",
+        )
+        # Confirm frozen benchmarking.py itself emits 1/1 before nco_time sanitization
+        self.assertEqual(base["negative_control"]["events_treated"], 1)
+        self.assertEqual(base["negative_control"]["events_control"], 1)
+
+        report = evaluate_prespecified_nco_windows(
+            _request([
+                {"label": "short", "start_day": 1, "end_day": 14},
+                {"label": "long", "start_day": 15, "end_day": 90},
+            ]),
+            _run_record(),
+            cohort,
+            weights,
+            "treatment",
+            None,
+            base,
+        )
+        for slot in ("negative_control", "negative_control_full_period"):
+            self.assertEqual(report[slot]["status"], "insufficient_events_inconclusive")
+            self.assertEqual(report[slot]["events_treated"], "<5")
+            self.assertEqual(report[slot]["events_control"], "<5")
+            self.assertTrue(report[slot]["small_cell_suppressed"])
+        self.assertFalse(report["consistency_conclusion_allowed"])
+
+        dossier_html = _render_chapter3_benchmark_html(report, gate_passed=True, nco_alert=False)
+        self.assertIn("干预臂 <code>&lt;5</code> 例 vs 对照臂 <code>&lt;5</code> 例", dossier_html)
+        self.assertNotIn("干预臂 <code>1</code> 例", dossier_html)
+        self.assertNotIn("对照臂 <code>1</code> 例", dossier_html)
+
+    def test_syn_p01_11_differencing_attacks_full_10_early_6_late_4_and_risk_set_50_vs_48(self):
+        # Round-2 Blocking 2: block within-report subtraction (full 10 - early 6 = late 4),
+        # single-window residual subtraction (full 10 - early 6 = unrequested 4),
+        # adjacent risk-set subtraction (50 - 48 = 2), and cross-request 15d vs 30d risk-set differencing.
+        from emulatrx_tte.benchmarking import evaluate_negative_control_outcome
+
+        # 1. Full = 10/arm, Early [1,14] = 6/arm, Late [15,90] = 4/arm
+        rows_10 = []
+        for arm in (0, 1):
+            for i in range(60):
+                if i < 6:
+                    ev, day = 1, 10
+                elif i < 10:
+                    ev, day = 1, 45
+                else:
+                    ev, day = 0, 90
+                rows_10.append({
+                    "synthetic_case_id": f"SYN-DIFF10-{arm}-{i:03d}",
+                    "treatment": arm,
+                    "nco": ev,
+                    "nco_day": day,
+                })
+        cohort_10 = pd.DataFrame(rows_10)
+        w10 = np.ones(len(cohort_10))
+        base_10 = copy.deepcopy(_base_report())
+        base_10["negative_control"] = evaluate_negative_control_outcome(
+            cohort_10, treatment_col="treatment", weights=w10, negative_control_outcome_col="nco",
+        )
+        rep_two = evaluate_prespecified_nco_windows(
+            _request([
+                {"label": "early", "start_day": 1, "end_day": 14},
+                {"label": "late", "start_day": 15, "end_day": 90},
+            ]),
+            _run_record(),
+            cohort_10,
+            w10,
+            "treatment",
+            None,
+            base_10,
+        )
+        # Full-period (10) and early (6) must be complementarily suppressed so 10 - 6 = 4 cannot be recovered.
+        self.assertEqual(rep_two["negative_control"]["events_treated"], "suppressed_complementary")
+        self.assertEqual(rep_two["negative_control"]["events_control"], "suppressed_complementary")
+        self.assertEqual(rep_two["negative_control_full_period"]["events_treated"], "suppressed_complementary")
+        early_w, late_w = rep_two["negative_control_windows"]
+        self.assertEqual(early_w["diagnostic"]["events_treated"], "suppressed_complementary")
+        self.assertEqual(early_w["diagnostic"]["events_control"], "suppressed_complementary")
+        self.assertEqual(late_w["diagnostic"]["events_treated"], "<5")
+        self.assertEqual(late_w["diagnostic"]["events_control"], "<5")
+
+        # 2. Single-window early [1,14] = 6/arm while full = 10/arm (unrequested residual = 4/arm)
+        rep_one = evaluate_prespecified_nco_windows(
+            _request([{"label": "early", "start_day": 1, "end_day": 14}]),
+            _run_record(),
+            cohort_10,
+            w10,
+            "treatment",
+            None,
+            base_10,
+        )
+        self.assertEqual(rep_one["negative_control"]["events_treated"], "suppressed_complementary")
+        self.assertEqual(rep_one["negative_control_windows"][0]["diagnostic"]["events_treated"], "suppressed_complementary")
+
+        # 3. Adjacent windows with risk sets 50/arm (start=15) and 48/arm (start=30) + stateless cross-request 15d vs 30d
+        rows_50_48 = []
+        for arm in (0, 1):
+            for i in range(60):
+                if i < 10:
+                    # 10 exits before day 15 -> 50 at risk entering day 15
+                    ev, day = 1, 10
+                elif i < 12:
+                    # 2 exits in [15, 29] -> 48 at risk entering day 30
+                    ev, day = 0, 20
+                elif i < 20:
+                    # 8 events in [30, 90] (>=5 in both [15,90] and [30,90])
+                    ev, day = 1, 50
+                else:
+                    ev, day = 0, 90
+                rows_50_48.append({
+                    "synthetic_case_id": f"SYN-RS5048-{arm}-{i:03d}",
+                    "treatment": arm,
+                    "nco": ev,
+                    "nco_day": day,
+                })
+        cohort_50_48 = pd.DataFrame(rows_50_48)
+        w50 = np.ones(len(cohort_50_48))
+        base_50 = copy.deepcopy(_base_report())
+        base_50["negative_control"] = evaluate_negative_control_outcome(
+            cohort_50_48, treatment_col="treatment", weights=w50, negative_control_outcome_col="nco",
+        )
+        rep_adj = evaluate_prespecified_nco_windows(
+            _request([
+                {"label": "w15", "start_day": 15, "end_day": 29},
+                {"label": "w30", "start_day": 30, "end_day": 90},
+            ]),
+            _run_record(),
+            cohort_50_48,
+            w50,
+            "treatment",
+            None,
+            base_50,
+        )
+        rs15 = rep_adj["negative_control_windows"][0]["risk_set"]
+        rs30 = rep_adj["negative_control_windows"][1]["risk_set"]
+        self.assertEqual(rs15["n_at_risk_treated"], "50-54")
+        self.assertEqual(rs30["n_at_risk_treated"], "45-49")
+        self.assertEqual(rs15["at_risk_fraction_treated"], "80-89%")
+        self.assertEqual(rs30["at_risk_fraction_treated"], "80-89%")
+        self.assertEqual(rs15["weighted_at_risk_ess_treated"], "50-54")
+        self.assertEqual(rs30["weighted_at_risk_ess_treated"], "45-49")
+
+        # Separate requests starting at day 15 vs day 30 (events >= 5 in both): no exact 50/48 or exact fractions/ESS
+        rep_req15 = evaluate_prespecified_nco_windows(
+            _request([{"label": "from15", "start_day": 15, "end_day": 90}]),
+            _run_record(), cohort_50_48, w50, "treatment", None, base_50,
+        )
+        rep_req30 = evaluate_prespecified_nco_windows(
+            _request([{"label": "from30", "start_day": 30, "end_day": 90}]),
+            _run_record(), cohort_50_48, w50, "treatment", None, base_50,
+        )
+        for rep_item, expected_band in ((rep_req15, "50-54"), (rep_req30, "45-49")):
+            rs = rep_item["negative_control_windows"][0]["risk_set"]
+            self.assertEqual(rs["n_at_risk_treated"], expected_band)
+            self.assertEqual(rs["n_at_risk_control"], expected_band)
+            self.assertEqual(rs["at_risk_fraction_treated"], "80-89%")
+            self.assertEqual(rs["weighted_at_risk_ess_treated"], expected_band)
 
 
 if __name__ == "__main__":

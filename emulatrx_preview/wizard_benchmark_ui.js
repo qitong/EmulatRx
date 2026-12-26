@@ -412,6 +412,8 @@ function _bmGateExplanationZh(code) {
     case 'NCO_MAIN_WINDOW_UNAVAILABLE':
     case 'NCO_WEIGHTED_COHORT_UNAVAILABLE':
       return '阴性对照时间窗方案未通过服务端核验：请明确预设相对 t0 的正数日时间列及闭区间，且不得越出已锁定主结局随访期；失败请求不产生正向徽章或新报告。';
+    case 'NCO_WINDOW_RESLICE_PROHIBITED':
+      return '同一运行中同一阴性对照列的风险时间窗已预设锁定（NCO_WINDOW_RESLICE_PROHIBITED）：严禁反复重切起止时间窗以防事后筛选与小单元格差分泄露。';
     case 'RUN_ROLE_OVERRIDE_PROHIBITED':
       return '严禁覆盖已绑定运行的治疗/权重/结局等持久化角色列（RUN_ROLE_OVERRIDE_PROHIBITED）：携带 run_id 对标时角色与权重由服务端产物强锁定，已失败关闭。';
     case 'RUN_SESSION_MISMATCH':
@@ -580,6 +582,7 @@ function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllo
 function bmFmtSmallCell(val) {
   if (val === null || val === undefined || val === '') return '—';
   if (val === 'suppressed_complementary') return '互补遮蔽';
+  if (typeof val === 'number' && Number.isFinite(val) && val < 5) return '<5';
   return String(val);
 }
 
