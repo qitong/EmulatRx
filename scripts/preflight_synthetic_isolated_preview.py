@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import stat
 import sys
@@ -411,10 +413,64 @@ def _validate_sha40(raw: str | None, *, field_name: str, error_code: str) -> tup
     return cleaned, None
 
 
+def _validate_bind_ip(raw_ip: str | None) -> tuple[str | None, str | None]:
+    if not isinstance(raw_ip, str) or not raw_ip.strip():
+        return None, f"INVALID_BIND_IP: --bind-ip ({raw_ip!r}) must be a valid IPv4 or IPv6 address"
+    cleaned = raw_ip.strip()
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00")):
+        return None, f"INVALID_BIND_IP: --bind-ip ({raw_ip!r}) contains forbidden control characters"
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None, f"INVALID_BIND_IP: --bind-ip ({raw_ip!r}) is not a valid IP address"
+    return str(addr), None
+
+
+def _validate_baseline_arg(raw_baseline: Path | str | None, *, field_name: str = "--baseline") -> tuple[str | None, str | None]:
+    text = str(raw_baseline) if raw_baseline is not None else "/tmp/emulatrx-synth-8614-baseline.json"
+    if not text.strip():
+        return None, f"INVALID_BASELINE_PATH: {field_name} must not be empty"
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        return None, f"INVALID_BASELINE_PATH: {field_name} must not contain newline or NUL characters"
+    return text, None
+
+
+def _build_post_rollback_verify_argv(
+    baseline_arg: str,
+    *,
+    bind_ip: str | None = None,
+    port: int | None = None,
+    target_sha: str | None = None,
+) -> tuple[list[str], str]:
+    argv = [
+        "python3",
+        "scripts/preflight_synthetic_isolated_preview.py",
+        "--mode",
+        "postcheck",
+        "--baseline",
+        baseline_arg,
+    ]
+    if target_sha is not None and bind_ip is not None and port is not None:
+        url_host = f"[{bind_ip}]" if ":" in bind_ip else bind_ip
+        argv.extend(
+            [
+                "--healthz-url",
+                f"http://{url_host}:{port}/healthz",
+                "--version-url",
+                f"http://{url_host}:{port}/api/version",
+                "--auth-header-env",
+                "EMULATRX_POSTCHECK_AUTH_HEADER",
+                "--expected-code-commit",
+                target_sha,
+            ]
+        )
+    return argv, shlex.join(argv)
+
+
 def build_rollback_switch_command(target_sha: str, compose_filename: str = "compose.synthetic-isolated.yaml") -> str:
     return (
         f"EMULATRX_CODE_COMMIT={target_sha} "
-        f"docker compose -p emulatrx-synth-8614 -f {compose_filename} "
+        f"docker compose -p emulatrx-synth-8614 -f {shlex.quote(compose_filename)} "
         "up -d --no-build --pull never --force-recreate"
     )
 
@@ -768,9 +824,15 @@ def run_preflight(args: argparse.Namespace) -> int:
     }
 
     violations: list[str] = []
-    port_err = _check_port_available(args.bind_ip, args.port)
-    if port_err:
-        violations.append(port_err)
+    valid_bind_ip, bind_ip_err = _validate_bind_ip(args.bind_ip)
+    if bind_ip_err:
+        violations.append(bind_ip_err)
+    else:
+        assert valid_bind_ip is not None
+        baseline_doc["bind_ip"] = valid_bind_ip
+        port_err = _check_port_available(valid_bind_ip, args.port)
+        if port_err:
+            violations.append(port_err)
 
     violations.extend(_check_disjoint(synth_root, forb_legacy))
     violations.extend(_check_disjoint(synth_data_dir, forb_legacy))
@@ -877,7 +939,11 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
         violations.append(target_err)
 
     current_sha: str | None = None
-    if args.current_sha is not None and str(args.current_sha).strip() != "":
+    if args.current_sha is None or str(args.current_sha).strip() == "":
+        violations.append(
+            "MISSING_CURRENT_SHA: --current-sha is required for rollback-preflight to prevent same-SHA no-op rollback"
+        )
+    else:
         current_sha, cur_err = _validate_sha40(
             args.current_sha,
             field_name="--current-sha",
@@ -889,6 +955,14 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
             violations.append(
                 f"ROLLBACK_TARGET_EQUALS_CURRENT_SHA: rollback target {target_sha} matches current SHA"
             )
+
+    valid_bind_ip, bind_ip_err = _validate_bind_ip(args.bind_ip)
+    if bind_ip_err:
+        violations.append(bind_ip_err)
+
+    baseline_arg, baseline_err = _validate_baseline_arg(args.out_baseline, field_name="--out-baseline")
+    if baseline_err:
+        violations.append(baseline_err)
 
     port_err = _check_rollback_port(args.port)
     if port_err:
@@ -935,11 +1009,14 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
         return 2
 
     assert target_sha is not None
+    assert current_sha is not None
+    assert valid_bind_ip is not None
+    assert baseline_arg is not None
     baseline_doc = {
         "schema": "emulatrx-synth-isolated-baseline-v1",
         "captured_utc": datetime.now(timezone.utc).isoformat(),
         "port": args.port,
-        "bind_ip": args.bind_ip,
+        "bind_ip": valid_bind_ip,
         "rollback_target_sha": target_sha,
         "current_sha": current_sha,
         "synth_root": str(Path(os.path.abspath(os.path.expanduser(str(synth_root))))),
@@ -971,14 +1048,11 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(baseline_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
-    baseline_arg = str(args.out_baseline) if args.out_baseline else "/tmp/emulatrx-synth-8614-baseline.json"
-    post_verify_cmd = (
-        f"python3 scripts/preflight_synthetic_isolated_preview.py --mode postcheck "
-        f"--baseline {baseline_arg} "
-        f"--healthz-url http://{args.bind_ip}:{args.port}/healthz "
-        f"--version-url http://{args.bind_ip}:{args.port}/api/version "
-        f"--auth-header-env EMULATRX_POSTCHECK_AUTH_HEADER "
-        f"--expected-code-commit {target_sha}"
+    post_verify_argv, post_verify_cmd = _build_post_rollback_verify_argv(
+        baseline_arg,
+        bind_ip=valid_bind_ip,
+        port=args.port,
+        target_sha=target_sha,
     )
     print(
         json.dumps(
@@ -986,11 +1060,13 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
                 "mode": "rollback-preflight",
                 "status": "passed",
                 "violations": [],
+                "current_sha": current_sha,
                 "rollback_target_sha": target_sha,
                 "rollback_image_ref": f"emulatrx-preview:{target_sha}",
                 "rollback_switch_command": build_rollback_switch_command(target_sha),
                 "rollback_command": ROLLBACK_COMMAND,
                 "post_rollback_verify_command": post_verify_cmd,
+                "post_rollback_verify_argv": post_verify_argv,
                 "baseline": baseline_doc,
             },
             ensure_ascii=False,
@@ -1181,34 +1257,83 @@ def run_postcheck(args: argparse.Namespace) -> int:
 
 
 def run_print_rollback(args: argparse.Namespace) -> int:
-    baseline_arg = str(args.baseline) if args.baseline else "/tmp/emulatrx-synth-8614-baseline.json"
-    post_cmd = f"python3 scripts/preflight_synthetic_isolated_preview.py --mode postcheck --baseline {baseline_arg}"
-    payload: dict[str, str] = {
-        "mode": "print-rollback",
-        "rollback_command": ROLLBACK_COMMAND,
-        "post_rollback_verify_command": post_cmd,
-    }
-    if args.rollback_target_sha is not None and str(args.rollback_target_sha).strip() != "":
+    violations: list[str] = []
+    baseline_arg, baseline_err = _validate_baseline_arg(args.baseline, field_name="--baseline")
+    if baseline_err:
+        violations.append(baseline_err)
+
+    valid_bind_ip, bind_ip_err = _validate_bind_ip(args.bind_ip)
+    if bind_ip_err:
+        violations.append(bind_ip_err)
+
+    wants_target_switch = args.rollback_target_sha is not None and str(args.rollback_target_sha).strip() != ""
+    target_sha: str | None = None
+    current_sha: str | None = None
+    if wants_target_switch:
         target_sha, err = _validate_sha40(
             args.rollback_target_sha,
             field_name="--rollback-target-sha",
             error_code="INVALID_ROLLBACK_TARGET_SHA",
         )
-        if err or target_sha is None:
-            print(
-                json.dumps({"mode": "print-rollback", "status": "blocked", "violations": [err]}, ensure_ascii=False),
-                file=sys.stderr,
+        if err:
+            violations.append(err)
+        if args.current_sha is None or str(args.current_sha).strip() == "":
+            violations.append(
+                "MISSING_CURRENT_SHA: --current-sha is required when --rollback-target-sha is specified"
             )
-            return 2
-        switch_cmd = build_rollback_switch_command(target_sha)
-        payload["rollback_target_sha"] = target_sha
-        payload["rollback_switch_command"] = switch_cmd
-        payload["post_rollback_verify_command"] = (
-            f"{post_cmd} --healthz-url http://{args.bind_ip}:{args.port}/healthz "
-            f"--version-url http://{args.bind_ip}:{args.port}/api/version "
-            f"--auth-header-env EMULATRX_POSTCHECK_AUTH_HEADER --expected-code-commit {target_sha}"
+        else:
+            current_sha, cur_err = _validate_sha40(
+                args.current_sha,
+                field_name="--current-sha",
+                error_code="INVALID_CURRENT_SHA",
+            )
+            if cur_err:
+                violations.append(cur_err)
+            elif target_sha is not None and current_sha == target_sha:
+                violations.append(
+                    f"ROLLBACK_TARGET_EQUALS_CURRENT_SHA: rollback target {target_sha} matches current SHA"
+                )
+        port_err = _check_rollback_port(args.port)
+        if port_err:
+            violations.append(port_err)
+
+    if violations:
+        print(
+            json.dumps({"mode": "print-rollback", "status": "blocked", "violations": violations}, ensure_ascii=False),
+            file=sys.stderr,
         )
+        return 2
+
+    assert baseline_arg is not None
+    assert valid_bind_ip is not None
+    if wants_target_switch:
+        assert target_sha is not None
+        assert current_sha is not None
+        post_argv, post_cmd = _build_post_rollback_verify_argv(
+            baseline_arg,
+            bind_ip=valid_bind_ip,
+            port=args.port,
+            target_sha=target_sha,
+        )
+        switch_cmd = build_rollback_switch_command(target_sha)
+        payload: dict[str, object] = {
+            "mode": "print-rollback",
+            "current_sha": current_sha,
+            "rollback_target_sha": target_sha,
+            "rollback_switch_command": switch_cmd,
+            "rollback_command": ROLLBACK_COMMAND,
+            "post_rollback_verify_command": post_cmd,
+            "post_rollback_verify_argv": post_argv,
+        }
         print(f"# 1-command immutable old-SHA rollback switch (zero rebuild, never touches /opt/emulatrx-preview):\n{switch_cmd}")
+    else:
+        post_argv, post_cmd = _build_post_rollback_verify_argv(baseline_arg)
+        payload = {
+            "mode": "print-rollback",
+            "rollback_command": ROLLBACK_COMMAND,
+            "post_rollback_verify_command": post_cmd,
+            "post_rollback_verify_argv": post_argv,
+        }
     print(f"# 1-command isolated container teardown (never touches /opt/emulatrx-preview):\n{ROLLBACK_COMMAND}")
     print(f"# Post-rollback zero-drift verification:\n{payload['post_rollback_verify_command']}")
     print(json.dumps(payload, ensure_ascii=False))

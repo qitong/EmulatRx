@@ -1,6 +1,6 @@
 # `qitong/EmulatRx` 功能与核心 API 概览（Feature & API Overview）
 
-- **当前施工基线（2026-12-26）**：`origin/main` 为 [`af61ab93`](https://github.com/qitong/EmulatRx/commit/af61ab93c44d0e1a6592094e0c7d640e38245b61)（`af61ab93c44d0e1a6592094e0c7d640e38245b61`），已合入 PR #58（W4 LTMLE + S3 向导）、PR #59（纯合成 CI 四分片精确一次校验、Bootstrap 预算与运行取消）、PR #60（预设 NCO 风险时间窗与可比性收据）与 PR #61（首次效应前方案锁版与确定性时间零点 SVG）。**本 Draft PR（`T142-GAP-04` / Issue #65，尚未合入 `main`、严禁触碰共享主机部署）**仅交付仓库代码侧发布闭环契约、测试与文档基线同步。
+- **当前施工基线（2026-12-26）**：`origin/main` 为 [`af61ab93`](https://github.com/qitong/EmulatRx/commit/af61ab93c44d0e1a6592094e0c7d640e38245b61)（`af61ab93c44d0e1a6592094e0c7d640e38245b61`），已合入 PR #41（`155f40c`，MCP 完整回传范围 A）、PR #58（W4 LTMLE + S3 向导）、PR #59（纯合成 CI 四分片精确一次校验、Bootstrap 预算与运行取消）、PR #60（预设 NCO 风险时间窗与可比性收据）与 PR #61（首次效应前方案锁版与确定性时间零点 SVG）。**本 Draft PR #67（`T142-GAP-04` / Issue #65，尚未合入 `main`、严禁触碰共享主机部署）**仅交付仓库代码侧发布闭环契约、测试与文档基线同步。
 - **离线自包含 HTML 版本**：同目录同步维护零外链中文离线概览页 [`docs/FEATURE_API_OVERVIEW.html`](FEATURE_API_OVERVIEW.html)。
 - **定位说明**：大模型（DeepSeek / 阿里云百炼 DashScope / 标准 OpenAI 兼容接口，未挂载密钥时 100% 自动降级为本地确定性规则引擎）仅用于解析临床想法 PICO、解读严格脱敏的表级汇总画像（**铁律：绝不向外部模型发送任何一行患者记录、个体 ID 或非白名单原始分类值**）与候选目标 RCT 排序说明；底层五维 PICO-T 对齐硬上限、倾向加权门禁、竞争风险生存估计与 P1 双侧宽限期分臂 IPCW-CCW（`emulatrx_tte.ccw`，已于 `a9f98790` 合入 `main`）100% 由确定性 `emulatrx_tte` 引擎计算。
 
@@ -22,7 +22,7 @@
 | **`main` 已合入（PR #59）** | 纯合成性能预算、取消生命周期与 CI 四分片精确一次核验 | 新增 `POST /api/dual-runs/{run_id}/cancel` 取消与截至时间窗硬预算（`tests/test_tte_perf_budget.py`），以及 `scripts/tte_ci_shards.py`（`tte-inventory` + 4 分片 `tte-shard` + `tte-foundation` 零漏测/零重测核验）。 |
 | **`main` 已合入（PR #60）** | 预设阴性对照短长风险窗（`NCO-TIME`）与可比性收据 | 已锁定 `run_id` 对标携带 NCO 时须显式提交时间列、`t0=0` 与 1–4 个风险时间窗，产出独立窗诊断与不可比徽章抑制，原全期/任一窗红灯保持最高优先级。 |
 | **`main` 已合入（PR #61；`af61ab93`）** | 首次效应前方案锁版与确定性时间零点 SVG | 新增 `POST /api/v1/tte/designs/{preflight,freeze,run}` 与对应 3 个 MCP 工具（`diagnose_synthetic_design_preflight`、`freeze_synthetic_design`、`run_frozen_synthetic_design`），强制五项设计声明与人工确认后不可变锁版并渲染 `time_zero.svg`。 |
-| **本 Draft PR（未合入；Issue #65 / `T142-GAP-04`）** | `:8614` 纯合成隔离发布闭环契约（仅代码至 Draft PR） | ARM64 制品留存延长至 `14` 天；新增鉴权版本核证 `GET /api/version` 及 `GET /api/workbench/bootstrap` 的 `code_commit`/`tte_dependency_commit`（`/healthz` 严格零泄露，未注入时确定性返回 `"unknown"`）；`compose.synthetic-isolated.yaml` 移除隐式 `build:` 并固定 `pull_policy: never`；`scripts/preflight_synthetic_isolated_preview.py` 新增 `rollback-preflight` 旧 SHA 回切预检与 compose/Dockerfile/preflight 默认路径一致性校验。**尚未合入、未部署。** |
+| **本 Draft PR #67（未合入；Issue #65 / `T142-GAP-04`）** | `:8614` 纯合成隔离发布闭环契约（仅代码至 Draft PR） | ARM64 制品留存延长至 `14` 天；新增鉴权版本核证 `GET /api/version` 及 `GET /api/workbench/bootstrap` 的 `code_commit`/`tte_dependency_commit`（`/healthz` 严格零泄露，未注入时确定性返回 `"unknown"`）；`compose.synthetic-isolated.yaml` 移除隐式 `build:` 并固定 `pull_policy: never`；纯合成实例缺省 `EMULATRX_RUNS_DIR` 严格对齐 `/data/tte`；`scripts/preflight_synthetic_isolated_preview.py` 新增强制 `--current-sha` 与安全命令转义的 `rollback-preflight` 旧 SHA 回切预检及 compose/Dockerfile/preflight 默认路径一致性校验。**尚未合入、未部署。** |
 
 ---
 
@@ -109,15 +109,15 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python3 -m unittest discover -s
 | Git 分支 / 追踪项 | 基线 / 范围 | 状态 |
 | --- | --- | --- |
 | `main` | `af61ab93c44d0e1a6592094e0c7d640e38245b61`；已含 L2/L3/L4/W3/W4/S3、SYN-PERF、NCO-TIME、首次效应前设计锁版 T0 图、中文方案导出与纯合成硬锁 | **已合入基线** |
+| `qitong/emulatrx-mcp-handback-a` | PR #41（`155f40c`，2026-12-09）：完整回传范围 A 与可核验工件清单/ACK 契约 | 已合入 `main`（代码已合入基线；共享主机部署与留存策略由独立治理审批） |
 | `qitong/emulatrx-w4-ltmle-s3-wizard` | PR #58（`963a2310`）：W4 LTMLE 与 S3 纯合成向导面板 | 已合入 `main` |
 | `qitong/emulatrx-perf-bootstrap-budget` | PR #59（`158fb0e8`）：CI 四分片精确一次校验、Bootstrap 预算与纯合成取消 | 已合入 `main` |
 | `qitong/emulatrx-nco-time` | PR #60（`8ccb5554`）：预设 NCO 风险时间窗收据与可比性门禁 | 已合入 `main` |
 | `qitong/emulatrx-design-freeze-t0` | PR #61（`af61ab93`）：首次效应前方案锁版与确定性时间零点 SVG | 已合入 `main` |
-| `qitong/emulatrx-t148-gap04-release-kit`（Issue #65 / `T142-GAP-04`） | `:8614` 发布闭环排雷（14 天 ARM64 制品留存、鉴权版本核证、无隐式 `build:` compose、旧 SHA 回切预检与文档同步） | **本 Draft PR；在途未合入、未部署** |
+| `qitong/emulatrx-t148-gap04-release-kit`（Draft PR #67 / Issue #65 / `T142-GAP-04`） | `:8614` 发布闭环排雷（14 天 ARM64 制品留存、鉴权版本核证、无隐式 `build:` compose、旧 SHA 回切预检与文档同步） | **本 Draft PR #67；在途未合入、未部署** |
 | Issue #62（`EMX-FIX-20261228-P0-1`） | 序贯目标试验删失加权偏移与 NCO 时间窗告警覆写修复 | **在途未合入（待 PR 审阅合并）** |
 | Issue #63（`EMX-FIX-20261228-P0-2`） | 票据上传流式大小上限、中文 PII 硬阻断与 CI 全量测试防漏护栏 | **在途未合入（待 PR 审阅合并）** |
 | Issue #64（`T142-GAP-02`） | 纵向与错分敏感性纯合成任务纳入统一并发槽位与三端取消生命周期 | **在途未合入（待 PR 审阅合并）** |
-| `qitong/emulatrx-mcp-handback-a` | 完整回传范围 A 与留存规则待审 PRD | 历史在途项（Draft PR #41）；未合并、未部署 |
 
 `v1-codebase.ipynb`、`environment.yml` 与 `emulatrx_tte/ccw.py` 数学公式保持冻结；不触碰冻结保全中的 `ymadmin` 私网预览实例。
 ---
@@ -373,13 +373,13 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 - **运行截止预算与取消生命周期**：新增 `POST /api/dual-runs/{run_id}/cancel`，在纯合成异步运行阶段强制执行截至时间预算直至产物原子发布，防止失控任务长期占用槽位；回归见 `tests/test_tte_perf_budget.py`。
 - **CI 四分片精确一次核验**：`scripts/tte_ci_shards.py` 在 `tte-inventory` 阶段冻结串行测试 ID 清单，`tte-shard[0..3]` 各自校验 HEAD 与发现集合一致性，`tte-foundation` 校验并集零遗漏、零重复。
 
-## T142-GAP-04（本 Draft PR · Issue #65 · 未合入）· `:8614` 发布闭环排雷契约
+## T142-GAP-04（本 Draft PR #67 · Issue #65 · 未合入）· `:8614` 发布闭环排雷契约
 
-> **状态声明**：本节能力仅存在于待审 Draft PR（分支 `qitong/emulatrx-t148-gap04-release-kit`），**尚未合入 `main`，严禁在本任务中触碰或部署任何共享主机（`:8602` / `:8614`）**。
+> **状态声明**：本节能力仅存在于待审 Draft PR #67（分支 `qitong/emulatrx-t148-gap04-release-kit`），**尚未合入 `main`，严禁在本任务中触碰或部署任何共享主机（`:8602` / `:8614`）**。PR #41（`155f40c`）已于 2026-12-09 合入 `main`（共享主机部署独立治理）。
 
 | 契约维度 | 变更文件与入口 | 验收标准与安全边界 |
 | --- | --- | --- |
 | **ARM64 镜像制品 14 天留存** | `.github/workflows/preview-service.yml` | `emulatrx-preview-arm64`（`.tar.gz` + `.sha256`）的 `retention-days` 由 `2` 调至 `14`，满足跨周发布与回滚窗口；构建阶段继续严格注入 `--build-arg CODE_COMMIT` 与 `TTE_DEPENDENCY_COMMIT` 并在容器黑盒中核验。 |
 | **带鉴权版本核证字段** | `emulatrx_preview/app.py`（`GET /api/version`、`GET /api/workbench/bootstrap`） | 未鉴权请求返回 `401`；`GET /healthz` 保持 4 键存活契约且 **0 泄露** `code_commit`/`tte_dependency_commit`；Web Basic 或 Bearer 鉴权后返回确定性 `code_commit` 与 `tte_dependency_commit`，环境变量未设置或非合法提交哈希时确定性回退为 `"unknown"`（绝不泄露本地路径或 `"development checkout"`）。 |
-| **不可变 Compose 与路径一致性** | `compose.synthetic-isolated.yaml`、`Dockerfile.preview`、`emulatrx_preview/isolation_guard.py` | 移除 `compose.synthetic-isolated.yaml` 隐式 `build:` 块，固定 `image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?...}` 与 `pull_policy: never`；宿主目录 `/opt/emulatrx-synth-preview-8614`（`data` / `secrets`）、容器 `EMULATRX_RUNS_DIR=/data/tte` 与 `EMULATRX_OFFLINE_RCT_CATALOG` 默认值在 compose、Dockerfile/app 与 preflight 脚本三处严格一致。 |
-| **旧 SHA 回切预检与版本后验** | `scripts/preflight_synthetic_isolated_preview.py`（`--mode rollback-preflight` / `print-rollback --rollback-target-sha` / `postcheck --version-url`） | 严格校验 40 位小写十六进制回切目标 SHA（拒绝非 40 位、与当前 SHA 相同或含注入字符）、校验不可变 compose 无 `build:`、可选校验离线 `.tar.gz` + `.sha256`、只读复核已有纯合成卷（零删盘零写盘）、输出 `--no-build --pull never` 回切命令，并支持 `postcheck` 鉴权核验线上 `code_commit` 与 `/healthz` 零泄露。回归：`tests/test_tte_release_kit_gap04.py`。 |
+| **不可变 Compose 与路径一致性** | `compose.synthetic-isolated.yaml`、`Dockerfile.preview`、`emulatrx_preview/app.py`、`emulatrx_preview/isolation_guard.py` | 移除 `compose.synthetic-isolated.yaml` 隐式 `build:` 块，固定 `image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?...}` 与 `pull_policy: never`；纯合成实例（`EMULATRX_SYNTHETIC_INSTANCE_ONLY=1`）缺省 `EMULATRX_RUNS_DIR` 时在 `app.py` 中严格对齐 `DEFAULT_CONTAINER_RUNS_DIR`（`/data/tte`），绝不静默回落 `/tmp`；宿主目录 `/opt/emulatrx-synth-preview-8614`（`data` / `secrets`）、容器 `EMULATRX_RUNS_DIR=/data/tte` 与 `EMULATRX_OFFLINE_RCT_CATALOG` 默认值三处严格一致。 |
+| **旧 SHA 回切预检与版本后验** | `scripts/preflight_synthetic_isolated_preview.py`（`--mode rollback-preflight` / `print-rollback --rollback-target-sha --current-sha` / `postcheck --version-url`） | `rollback-preflight` 与带 `--rollback-target-sha` 的 `print-rollback` 均强制要求 40 位小写十六进制 `--current-sha`（省略报 `MISSING_CURRENT_SHA`、同 SHA 报 `ROLLBACK_TARGET_EQUALS_CURRENT_SHA`）；`--bind-ip` 经 `ipaddress.ip_address` 校验，所有输出命令参数经 `shlex.join` 安全转义并附结构化 `post_rollback_verify_argv`；校验不可变 compose 无 `build:`、可选校验离线 `.tar.gz` + `.sha256`、只读复核已有纯合成卷（零删盘零写盘），并支持 `postcheck` 鉴权核验线上 `code_commit` 与 `/healthz` 零泄露。回归：`tests/test_tte_release_kit_gap04.py`。 |

@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import tempfile
 import threading
@@ -143,10 +144,13 @@ class ReleaseKitStaticContractTests(unittest.TestCase):
         for doc_name, text in (("MD", md_text), ("HTML", html_text)):
             for token in (
                 "af61ab93",
+                "PR #41",
+                "155f40c",
                 "PR #58",
                 "PR #59",
                 "PR #60",
                 "PR #61",
+                "PR #67",
                 "T142-GAP-04",
                 "Issue #65",
                 "/api/version",
@@ -158,6 +162,8 @@ class ReleaseKitStaticContractTests(unittest.TestCase):
                 "Issue #64",
             ):
                 self.assertIn(token, text, f"{doc_name} missing token {token!r}")
+            # Round-1 Blocking 4: PR #41 merged into main (155f40c) must NOT be mislabeled as unmerged Draft PR #41
+            self.assertNotIn("Draft PR #41", text, f"{doc_name} must not label merged PR #41 as Draft PR #41")
 
         # Strict offline self-contained check for HTML (zero external http(s) links/resources)
         self.assertNotRegex(
@@ -320,6 +326,53 @@ class AuthenticatedVersionProvenanceTests(unittest.TestCase):
             self.assertNotIn("/Users/secret/path", ver_san.text)
             self.assertNotIn("development checkout", ver_san.text)
 
+    def test_synthetic_only_missing_runs_dir_defaults_to_container_runs_dir_not_tmp(self):
+        """Round-1 Blocking 3: synthetic-only mode aligns missing EMULATRX_RUNS_DIR to /data/tte, never /tmp."""
+        svc, _client, _web_auth, _mcp_auth = self._build_client({})
+        self.assertEqual(
+            svc.resolve_app_runs_dir(env={"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1"}),
+            isolation_guard.DEFAULT_CONTAINER_RUNS_DIR,
+        )
+        self.assertEqual(
+            svc.resolve_app_runs_dir(env={"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1", "EMULATRX_RUNS_DIR": "   "}),
+            isolation_guard.DEFAULT_CONTAINER_RUNS_DIR,
+        )
+        self.assertEqual(
+            svc.resolve_app_runs_dir(env={"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "0"}),
+            svc.DEFAULT_LOCAL_RUNS_DIR,
+        )
+
+        # Verify actual module reload with EMULATRX_SYNTHETIC_INSTANCE_ONLY=1 and EMULATRX_RUNS_DIR absent
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "w").write_text("w" * 40, encoding="utf-8")
+            (base / "m").write_text("m" * 40, encoding="utf-8")
+            captured_roots: list[str] = []
+
+            class _FakeRunner:
+                def __init__(self, root):
+                    captured_roots.append(str(root))
+
+            env_missing_runs = {
+                "EMULATRX_WEB_PASSWORD_FILE": str(base / "w"),
+                "EMULATRX_MCP_TOKEN_FILE": str(base / "m"),
+                "EMULATRX_ALLOWED_HOSTS": "testserver",
+                "EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1",
+                "EMULATRX_DISABLE_STARTUP_PURGE": "1",
+                "EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME": "1",
+                "EMULATRX_MCP_USER_TOKENS_FILE": "",
+                "EMULATRX_MCP_ALLOWED_INGEST_DIR": "",
+                "EMULATRX_DEV_TRUST_UNBOUND_USER_HEADER": "0",
+            }
+            with mock.patch.dict(os.environ, env_missing_runs, clear=False):
+                os.environ.pop("EMULATRX_RUNS_DIR", None)
+                from emulatrx_preview import app, tte_runner
+
+                with mock.patch.object(tte_runner, "TTERunner", _FakeRunner):
+                    importlib.reload(app)
+            self.assertEqual(captured_roots, [isolation_guard.DEFAULT_CONTAINER_RUNS_DIR])
+            self.assertNotIn("/tmp/emulatrx-tte-preview-runs", captured_roots)
+
 
 class RollbackPreflightAndPostcheckTests(unittest.TestCase):
     OLD_SHA = "8ccb555428dc5e7cf528232c3545daf4efc8ee36"
@@ -391,7 +444,7 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
             self.assertTrue(baseline_path.is_file())
             self.assertNotIn("LEGACY_SECRET_DO_NOT_TOUCH", baseline_path.read_text(encoding="utf-8"))
 
-            # print-rollback with --rollback-target-sha emits both switch and teardown commands
+            # print-rollback with --rollback-target-sha and --current-sha emits both switch and teardown commands
             rc_pr, out_pr, err_pr = self._run_cli(
                 [
                     "--mode",
@@ -400,11 +453,25 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
                     str(baseline_path),
                     "--rollback-target-sha",
                     self.OLD_SHA,
+                    "--current-sha",
+                    self.NEW_SHA,
                 ]
             )
             self.assertEqual(rc_pr, 0, err_pr)
             self.assertIn(f"EMULATRX_CODE_COMMIT={self.OLD_SHA}", out_pr)
             self.assertIn("down --remove-orphans", out_pr)
+            pr_json = json.loads(out_pr.strip().splitlines()[-1])
+            self.assertEqual(pr_json["current_sha"], self.NEW_SHA)
+            self.assertEqual(pr_json["rollback_target_sha"], self.OLD_SHA)
+            self.assertEqual(shlex.split(pr_json["post_rollback_verify_command"]), pr_json["post_rollback_verify_argv"])
+
+            # Plain print-rollback without --rollback-target-sha stays backward compatible
+            rc_plain, out_plain, err_plain = self._run_cli(
+                ["--mode", "print-rollback", "--baseline", str(baseline_path)]
+            )
+            self.assertEqual(rc_plain, 0, err_plain)
+            self.assertIn("down --remove-orphans", out_plain)
+            self.assertNotIn("rollback_switch_command", out_plain)
 
     def test_rollback_preflight_negative_cases_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,23 +498,63 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
 
             # 1. Invalid rollback target SHAs (missing, short, uppercase, latest, shell metacharacters)
             for bad_sha in ("", "af61ab93", self.OLD_SHA.upper(), "latest", f"{self.OLD_SHA};rm -rf /"):
-                rc, _o, err = self._run_cli([*base_args, "--rollback-target-sha", bad_sha])
+                rc, _o, err = self._run_cli(
+                    [*base_args, "--rollback-target-sha", bad_sha, "--current-sha", self.NEW_SHA]
+                )
                 self.assertEqual(rc, 2, (bad_sha, err))
                 self.assertIn("INVALID_ROLLBACK_TARGET_SHA", err)
 
-            # 2. Target SHA equals current SHA (no-op rollback rejected)
-            rc_eq, _o, err_eq = self._run_cli(
+            # 1b. Round-1 Blocking 1: omitting --current-sha MUST fail closed in both rollback-preflight and print-rollback!
+            rc_miss_rp, out_miss_rp, err_miss_rp = self._run_cli(
+                [*base_args, "--rollback-target-sha", self.OLD_SHA]
+            )
+            self.assertEqual(rc_miss_rp, 2)
+            self.assertIn("MISSING_CURRENT_SHA", err_miss_rp)
+            self.assertEqual(out_miss_rp.strip(), "")
+
+            rc_miss_pr, out_miss_pr, err_miss_pr = self._run_cli(
+                ["--mode", "print-rollback", "--rollback-target-sha", self.OLD_SHA]
+            )
+            self.assertEqual(rc_miss_pr, 2)
+            self.assertIn("MISSING_CURRENT_SHA", err_miss_pr)
+            self.assertEqual(out_miss_pr.strip(), "")
+
+            # 2. Target SHA equals current SHA (no-op rollback rejected in BOTH rollback-preflight and print-rollback)
+            rc_eq, out_eq, err_eq = self._run_cli(
                 [*base_args, "--rollback-target-sha", self.OLD_SHA, "--current-sha", self.OLD_SHA]
             )
             self.assertEqual(rc_eq, 2)
             self.assertIn("ROLLBACK_TARGET_EQUALS_CURRENT_SHA", err_eq)
+            self.assertEqual(out_eq.strip(), "")
+
+            rc_eq_pr, out_eq_pr, err_eq_pr = self._run_cli(
+                [
+                    "--mode",
+                    "print-rollback",
+                    "--rollback-target-sha",
+                    self.OLD_SHA,
+                    "--current-sha",
+                    self.OLD_SHA,
+                ]
+            )
+            self.assertEqual(rc_eq_pr, 2)
+            self.assertIn("ROLLBACK_TARGET_EQUALS_CURRENT_SHA", err_eq_pr)
+            self.assertEqual(out_eq_pr.strip(), "")
 
             # 3. Corrupted image archive SHA-256 mismatch
             archive = base / "corrupt.tar.gz"
             archive.write_bytes(b"actual-bytes")
             (base / "corrupt.tar.gz.sha256").write_text(f"{'0' * 64}  corrupt.tar.gz\n", encoding="utf-8")
             rc_sha, _o, err_sha = self._run_cli(
-                [*base_args, "--rollback-target-sha", self.OLD_SHA, "--image-archive", str(archive)]
+                [
+                    *base_args,
+                    "--rollback-target-sha",
+                    self.OLD_SHA,
+                    "--current-sha",
+                    self.NEW_SHA,
+                    "--image-archive",
+                    str(archive),
+                ]
             )
             self.assertEqual(rc_sha, 2)
             self.assertIn("ROLLBACK_ARCHIVE_SHA256_MISMATCH", err_sha)
@@ -455,7 +562,9 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
             # 4. Contaminated synthetic volume (unexpected stray file under data/tte) rejected without deletion
             stray = synth_root / "data" / "tte" / "unexpected_external.csv"
             stray.write_text("patient_id\nREAL-001\n", encoding="utf-8")
-            rc_contam, _o, err_contam = self._run_cli([*base_args, "--rollback-target-sha", self.OLD_SHA])
+            rc_contam, _o, err_contam = self._run_cli(
+                [*base_args, "--rollback-target-sha", self.OLD_SHA, "--current-sha", self.NEW_SHA]
+            )
             self.assertEqual(rc_contam, 2)
             self.assertIn("SYNTHETIC_VOLUME_CONTAMINATION", err_contam)
             self.assertTrue(stray.is_file())
@@ -463,10 +572,134 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
 
             # 5. print-rollback with bad target SHA exits 2
             rc_bad_pr, _o, err_bad_pr = self._run_cli(
-                ["--mode", "print-rollback", "--rollback-target-sha", "not-a-sha"]
+                [
+                    "--mode",
+                    "print-rollback",
+                    "--rollback-target-sha",
+                    "not-a-sha",
+                    "--current-sha",
+                    self.NEW_SHA,
+                ]
             )
             self.assertEqual(rc_bad_pr, 2)
             self.assertIn("INVALID_ROLLBACK_TARGET_SHA", err_bad_pr)
+
+    def test_shell_injection_guard_on_bind_ip_and_baseline_metacharacters(self):
+        """Round-1 Blocking 2: invalid --bind-ip rejected; shell metacharacters in --baseline safely quoted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            legacy_root = base / "legacy-preview"
+            (legacy_root / "data").mkdir(parents=True)
+            (legacy_root / "secrets").mkdir(parents=True)
+            synth_root = base / "synth-preview-8614"
+            (synth_root / "data" / "tte" / "sessions").mkdir(parents=True)
+            (synth_root / "secrets").mkdir(parents=True)
+
+            # 1. Malicious --bind-ip containing shell metacharacters rejected in preflight, rollback-preflight & print-rollback
+            bad_bind_ips = (
+                "127.0.0.1;touch /tmp/pwned",
+                "127.0.0.1$(id)",
+                "not-an-ip",
+                "",
+            )
+            for bad_ip in bad_bind_ips:
+                rc_rp, out_rp, err_rp = self._run_cli(
+                    [
+                        "--mode",
+                        "rollback-preflight",
+                        "--port",
+                        "18614",
+                        "--bind-ip",
+                        bad_ip,
+                        "--synth-root",
+                        str(synth_root),
+                        "--legacy-root",
+                        str(legacy_root),
+                        "--allowed-hosts",
+                        "127.0.0.1:18614",
+                        "--rollback-target-sha",
+                        self.OLD_SHA,
+                        "--current-sha",
+                        self.NEW_SHA,
+                    ]
+                )
+                self.assertEqual(rc_rp, 2, (bad_ip, err_rp))
+                self.assertIn("INVALID_BIND_IP", err_rp)
+                self.assertEqual(out_rp.strip(), "")
+
+                rc_pr, out_pr, err_pr = self._run_cli(
+                    [
+                        "--mode",
+                        "print-rollback",
+                        "--bind-ip",
+                        bad_ip,
+                        "--rollback-target-sha",
+                        self.OLD_SHA,
+                        "--current-sha",
+                        self.NEW_SHA,
+                    ]
+                )
+                self.assertEqual(rc_pr, 2, (bad_ip, err_pr))
+                self.assertIn("INVALID_BIND_IP", err_pr)
+                self.assertEqual(out_pr.strip(), "")
+
+            # 2. Baseline path containing semicolons and command substitution is safely single-quoted via shlex.join
+            tricky_baseline = base / "base;touch /tmp/pwned;$(id).json"
+            rc_ok, out_ok, err_ok = self._run_cli(
+                [
+                    "--mode",
+                    "rollback-preflight",
+                    "--port",
+                    "18614",
+                    "--bind-ip",
+                    "127.0.0.1",
+                    "--synth-root",
+                    str(synth_root),
+                    "--legacy-root",
+                    str(legacy_root),
+                    "--allowed-hosts",
+                    "127.0.0.1:18614",
+                    "--rollback-target-sha",
+                    self.OLD_SHA,
+                    "--current-sha",
+                    self.NEW_SHA,
+                    "--out-baseline",
+                    str(tricky_baseline),
+                ]
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+            rp_payload = json.loads(out_ok)
+            cmd = rp_payload["post_rollback_verify_command"]
+            argv = rp_payload["post_rollback_verify_argv"]
+            self.assertEqual(shlex.split(cmd), argv)
+            self.assertIn(str(tricky_baseline), argv)
+            # Single-quoted token guarantees shell treats metacharacters as literal filename
+            self.assertIn(shlex.quote(str(tricky_baseline)), cmd)
+
+            rc_pr_ok, out_pr_ok, err_pr_ok = self._run_cli(
+                [
+                    "--mode",
+                    "print-rollback",
+                    "--baseline",
+                    str(tricky_baseline),
+                    "--rollback-target-sha",
+                    self.OLD_SHA,
+                    "--current-sha",
+                    self.NEW_SHA,
+                ]
+            )
+            self.assertEqual(rc_pr_ok, 0, err_pr_ok)
+            pr_payload = json.loads(out_pr_ok.strip().splitlines()[-1])
+            self.assertEqual(shlex.split(pr_payload["post_rollback_verify_command"]), pr_payload["post_rollback_verify_argv"])
+            self.assertIn(shlex.quote(str(tricky_baseline)), pr_payload["post_rollback_verify_command"])
+
+            # 3. Newline injection in --baseline fails closed
+            rc_nl, out_nl, err_nl = self._run_cli(
+                ["--mode", "print-rollback", "--baseline", "/tmp/a\nrm -rf /"]
+            )
+            self.assertEqual(rc_nl, 2)
+            self.assertIn("INVALID_BASELINE_PATH", err_nl)
+            self.assertEqual(out_nl.strip(), "")
 
     def test_postcheck_verifies_version_sha_and_blocks_healthz_commit_leak(self):
         with tempfile.TemporaryDirectory() as tmp:

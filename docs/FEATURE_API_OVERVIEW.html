@@ -138,32 +138,32 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: af61ab93（已合入 W4 / SYN-PERF / NCO-TIME / Design-Freeze T0）</span>
-      <span class="badge badge-pr">T142-GAP-04 · :8614 发布闭环契约 Draft PR（Issue #65 · 未合入）</span>
+      <span class="badge badge-main">main 基线: af61ab93（已合入 PR #41 / W4 / SYN-PERF / NCO-TIME / Design-Freeze T0）</span>
+      <span class="badge badge-pr">Draft PR #67 · T142-GAP-04 :8614 发布闭环契约（Issue #65 · 未合入）</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
     <h1>qitong/EmulatRx · 功能、核心 API 与自动化测试矩阵概览</h1>
     <p style="margin:6px 0 0;color:var(--muted)">
-      当前施工基线 <code>origin/main@af61ab93</code>（<code>af61ab93c44d0e1a6592094e0c7d640e38245b61</code>），涵盖确定性目标试验模拟（Target Trial Emulation, TTE）科学计算引擎（<code>emulatrx_tte</code>）、双侧宽限期克隆–删失–加权工作台（<code>emulatrx_tte.ccw</code>）与面向临床研究者的「研究想法 / 自有数据」双入口 Web / REST / MCP 服务（<code>emulatrx_preview</code>）。本 Draft PR（<code>T142-GAP-04</code> / Issue #65）及在途项（Issue #62/#63/#64、Draft PR #41）均明确标注为未合入、未部署。
+      当前施工基线 <code>origin/main@af61ab93</code>（<code>af61ab93c44d0e1a6592094e0c7d640e38245b61</code>，含已于 2026-12-09 合入 <code>main</code> 的 PR #41 <code>155f40c</code> 与 PR #58–#61），涵盖确定性目标试验模拟（Target Trial Emulation, TTE）科学计算引擎（<code>emulatrx_tte</code>）、双侧宽限期克隆–删失–加权工作台（<code>emulatrx_tte.ccw</code>）与面向临床研究者的「研究想法 / 自有数据」双入口 Web / REST / MCP 服务（<code>emulatrx_preview</code>）。当前未合入项仅为本 Draft PR #67（<code>T142-GAP-04</code> / Issue #65）及在途 Issue #62/#63/#64，均未部署至共享主机。
     </p>
   </header>
 
   <h2>1. 仓库能力矩阵（<code>main</code> 已合入与本 PR 增量）</h2>
   <div class="grid-2">
     <div class="card card-merged">
-      <h3>✅ 已合入 <code>main@af61ab93</code>（含 PR #58/#59/#60/#61）</h3>
+      <h3>✅ 已合入 <code>main@af61ab93</code>（含 PR #41 / #58 / #59 / #60 / #61）</h3>
       <ul>
         <li><strong>标准库合成契约与公开来源收据（<code>emulatrx_demo</code>，PR #4/#5/#6）</strong>：零第三方依赖 <code>validate</code> / <code>demo</code> 与公开 <code>ClinicalTrials.gov</code> 12 键双 SHA-256 来源收据 <code>metadata</code>。</li>
         <li><strong>七要素静态/地标竞争风险 TTE 引擎（<code>emulatrx_tte</code>，PR #10/#14）</strong>：<code>emulatrx_tte.validate-protocol</code>、<code>emulatrx_tte.synth</code>、<code>emulatrx_tte.diagnose</code>（重叠加权/IPTW 正值性·ESS·|SMD| 门禁，退出码 <code>3</code> Fail-Closed）、<code>emulatrx_tte.estimate</code> 与 <code>emulatrx_tte.run-synthetic</code>（加权 Aalen–Johansen 双 CIF、Fine–Gray <code>sHR</code>、原因特异 Cox <code>csHR_1</code>/<code>csHR_2</code>、时点 <code>RD</code>/<code>RR_CIF</code> 与 E-value 并列输出）及外部技能规范 <code>skills/emulatrx-tte/SKILL.md</code>。</li>
         <li><strong>P1 双侧宽限期治疗克隆–删失–加权模块（<code>emulatrx_tte.ccw</code>，#17 / PR #18，历史合并提交 <code>a9f98790</code>）</strong>：<code>validate-ccw</code>、<code>synth-ccw</code>、<code>run-ccw-synthetic</code>（<code>tte-ccw-v1</code> 对称双侧克隆、分臂独立稳定化 IPCW——仅基线协变量时拟合宽限期边界依从 Logistic、声明 <code>time_varying_covariates</code> <code>X_tv</code> 时在无期后治疗–混杂反馈边界下拟合逐期决策前启动风险率乘积——分位数感知截尾与截尾前极值门禁、克隆前患者主键聚类重拟合 Bootstrap 及自包含中文 SVG 报告 <code>ccw_preview_report.html</code>），并收口遗留缺陷函数 <code>emulation_utils.adjust_immortal_time_bias</code> 为显式 <code>RuntimeError</code>。</li>
-        <li><strong>私网合成预览容器基座（PR #13）与最新已合入能力（PR #58–#61）</strong>：ARM64 容器构建（<code>Dockerfile.preview</code>）、W4 LTMLE/S3 向导面板（PR #58）、纯合成性能预算/取消生命周期与 CI 四分片精确一次校验（PR #59）、预设 NCO 短长风险窗收据（PR #60）及首次效应前设计锁版与时间零点 SVG（PR #61，<code>af61ab93</code>）。</li>
+        <li><strong>私网合成预览容器基座（PR #13）、MCP 完整回传范围 A（PR #41，<code>155f40c</code>，2026-12-09 已合入 <code>main</code>；共享主机部署独立治理）与最新已合入能力（PR #58–#61）</strong>：ARM64 容器构建（<code>Dockerfile.preview</code>）、W4 LTMLE/S3 向导面板（PR #58）、纯合成性能预算/取消生命周期与 CI 四分片精确一次校验（PR #59）、预设 NCO 短长风险窗收据（PR #60）及首次效应前设计锁版与时间零点 SVG（PR #61，<code>af61ab93</code>）。</li>
       </ul>
     </div>
     <div class="card card-inflight">
-      <h3>🚧 在途未合入项（本 Draft PR 与其他待审工作流）</h3>
+      <h3>🚧 在途未合入项（本 Draft PR #67 与其他待审工作流）</h3>
       <ul>
-        <li><strong>本 Draft PR（未合入；Issue #65 / <code>T142-GAP-04</code>，分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>）</strong>：<code>:8614</code> 发布闭环代码契约——ARM64 制品留存延长至 <code>14</code> 天、新增鉴权版本核证 <code>GET /api/version</code> 与 <code>bootstrap</code> <code>code_commit</code>/<code>tte_dependency_commit</code>（<code>/healthz</code> 零泄露，未配置确定性回退 <code>"unknown"</code>）、去除 <code>compose.synthetic-isolated.yaml</code> 隐式 <code>build:</code> 并固定 <code>pull_policy: never</code>、扩展 <code>scripts/preflight_synthetic_isolated_preview.py</code> 支持 <code>rollback-preflight</code> 旧 SHA 回切预检与默认路径一致性校验。<strong>仅改仓库代码，严禁操作共享主机。</strong></li>
-        <li><strong>其他在途未合入项</strong>：Issue #62（<code>EMX-FIX-20261228-P0-1</code>，序贯删失加权与 NCO 告警覆写修复）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>，票据上传流式大小上限、中文 PII 硬阻断与 CI 防漏护栏）、Issue #64（<code>T142-GAP-02</code>，纵向与错分任务统一并发槽位与三端取消）、Draft PR #41（历史留存 PRD）。</li>
+        <li><strong>本 Draft PR #67（未合入；Issue #65 / <code>T142-GAP-04</code>，分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>）</strong>：<code>:8614</code> 发布闭环代码契约——ARM64 制品留存延长至 <code>14</code> 天、新增鉴权版本核证 <code>GET /api/version</code> 与 <code>bootstrap</code> <code>code_commit</code>/<code>tte_dependency_commit</code>（<code>/healthz</code> 零泄露，未配置确定性回退 <code>"unknown"</code>）、去除 <code>compose.synthetic-isolated.yaml</code> 隐式 <code>build:</code> 并固定 <code>pull_policy: never</code>、纯合成实例缺省 <code>EMULATRX_RUNS_DIR</code> 严格对齐 <code>/data/tte</code>、扩展 <code>scripts/preflight_synthetic_isolated_preview.py</code> 支持强制 <code>--current-sha</code> 与 <code>shlex.join</code> 安全转义的 <code>rollback-preflight</code> 旧 SHA 回切预检及默认路径一致性校验。<strong>仅改仓库代码，严禁操作共享主机。</strong></li>
+        <li><strong>其他在途未合入项</strong>：Issue #62（<code>EMX-FIX-20261228-P0-1</code>，序贯删失加权与 NCO 告警覆写修复）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>，票据上传流式大小上限、中文 PII 硬阻断与 CI 防漏护栏）、Issue #64（<code>T142-GAP-02</code>，纵向与错分任务统一并发槽位与三端取消）。</li>
         <li><strong>已合入双入口五步工作台基座（PR #23）</strong>：研究者「脱敏队列 / 临床研究想法」双入口、4 套内置样表、实时 <code>ClinicalTrials.gov</code> 五维 PICO-T 硬上限与 <code>422</code> 确认门禁、25 MB 流式上传保护、三层隐私安全 LLM 辅助与会话一键物理清除。</li>
       </ul>
     </div>
@@ -542,15 +542,15 @@
   <p>新增 <code>POST /api/dual-runs/{run_id}/cancel</code> 与纯合成异步运行截止预算（贯穿产物原子发布），配套 <code>scripts/tte_ci_shards.py</code>（<code>tte-inventory</code> + 4 分片 <code>tte-shard</code> + <code>tte-foundation</code> 并集核验）确保无漏测、无重测。回归：<code>tests/test_tte_perf_budget.py</code>。</p>
 </section>
 <section id="t142-gap04-release-kit">
-  <h2>T142-GAP-04 · <code>:8614</code> 发布闭环排雷契约（本 Draft PR · Issue #65 · 未合入）</h2>
+  <h2>T142-GAP-04 · <code>:8614</code> 发布闭环排雷契约（本 Draft PR #67 · Issue #65 · 未合入）</h2>
   <div class="callout">
-    <strong>未合入与零主机操作声明：</strong>本节对应待审 Draft PR（分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>，Issue #65），<strong>尚未合入 <code>main</code>、未部署至共享主机</strong>。同期在途未合入工作流还包括 Issue #62（<code>EMX-FIX-20261228-P0-1</code>）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>）、Issue #64（<code>T142-GAP-02</code>）及历史 Draft PR #41。
+    <strong>未合入与零主机操作声明：</strong>本节对应待审 Draft PR #67（分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>，Issue #65），<strong>尚未合入 <code>main</code>、未部署至共享主机</strong>。同期在途未合入工作流还包括 Issue #62（<code>EMX-FIX-20261228-P0-1</code>）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>）、Issue #64（<code>T142-GAP-02</code>）；PR #41（<code>155f40c</code>）已于 2026-12-09 合入 <code>main</code>（共享主机部署独立治理）。
   </div>
   <table><thead><tr><th>契约维度</th><th>文件与入口</th><th>验收标准与边界</th></tr></thead><tbody>
     <tr><td><strong>ARM64 制品 14 天留存</strong></td><td><code>.github/workflows/preview-service.yml</code></td><td><code>emulatrx-preview-arm64</code> 制品 <code>retention-days</code> 由 <code>2</code> 调为 <code>14</code>；构建阶段严格注入 <code>CODE_COMMIT</code> 与 <code>TTE_DEPENDENCY_COMMIT</code> 并在容器黑盒中核验。</td></tr>
     <tr><td><strong>鉴权版本核证字段</strong></td><td><code>emulatrx_preview/app.py</code>（<code>GET /api/version</code>、<code>GET /api/workbench/bootstrap</code>）</td><td>未鉴权返回 <code>401</code>；<code>GET /healthz</code> 严格保持 4 键存活契约且 0 泄露内部 SHA；鉴权后返回确定性 <code>code_commit</code> 与 <code>tte_dependency_commit</code>，未注入或非法时确定性回退 <code>"unknown"</code>。</td></tr>
-    <tr><td><strong>不可变 Compose 与路径一致</strong></td><td><code>compose.synthetic-isolated.yaml</code>、<code>Dockerfile.preview</code>、<code>emulatrx_preview/isolation_guard.py</code></td><td>移除隐式 <code>build:</code> 块，固定 <code>image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?...}</code> 与 <code>pull_policy: never</code>；宿主 <code>/opt/emulatrx-synth-preview-8614</code>、容器 <code>EMULATRX_RUNS_DIR=/data/tte</code> 与离线目录默认值三处一致。</td></tr>
-    <tr><td><strong>旧 SHA 回切预检与版本后验</strong></td><td><code>scripts/preflight_synthetic_isolated_preview.py</code></td><td>新增 <code>--mode rollback-preflight</code>、<code>print-rollback --rollback-target-sha</code> 与 <code>postcheck --version-url</code>：校验 40 位小写十六进制旧 SHA、不可变 compose、可选离线包 SHA-256、只读合成卷无污染、零旧卷漂移与 <code>/healthz</code> 零泄露。回归：<code>tests/test_tte_release_kit_gap04.py</code>。</td></tr>
+    <tr><td><strong>不可变 Compose 与路径一致</strong></td><td><code>compose.synthetic-isolated.yaml</code>、<code>Dockerfile.preview</code>、<code>emulatrx_preview/app.py</code>、<code>emulatrx_preview/isolation_guard.py</code></td><td>移除隐式 <code>build:</code> 块，固定 <code>image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?...}</code> 与 <code>pull_policy: never</code>；纯合成实例（<code>EMULATRX_SYNTHETIC_INSTANCE_ONLY=1</code>）缺省 <code>EMULATRX_RUNS_DIR</code> 时在 <code>app.py</code> 严格对齐 <code>/data/tte</code>；宿主 <code>/opt/emulatrx-synth-preview-8614</code>、容器 <code>EMULATRX_RUNS_DIR=/data/tte</code> 与离线目录默认值三处一致。</td></tr>
+    <tr><td><strong>旧 SHA 回切预检与版本后验</strong></td><td><code>scripts/preflight_synthetic_isolated_preview.py</code></td><td><code>--mode rollback-preflight</code> 与 <code>print-rollback --rollback-target-sha --current-sha</code> 均强制校验 40 位小写十六进制 <code>--current-sha</code>（省略报 <code>MISSING_CURRENT_SHA</code>、同 SHA 报 <code>ROLLBACK_TARGET_EQUALS_CURRENT_SHA</code>）；<code>--bind-ip</code> 经 <code>ipaddress.ip_address</code> 校验，命令参数经 <code>shlex.join</code> 安全转义并附 <code>post_rollback_verify_argv</code>；同时校验不可变 compose、可选离线包 SHA-256、只读合成卷无污染、零旧卷漂移与 <code>/healthz</code> 零泄露。回归：<code>tests/test_tte_release_kit_gap04.py</code>。</td></tr>
   </tbody></table>
 </section>
 </main>

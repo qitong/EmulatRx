@@ -197,10 +197,24 @@ def build_version_info(*, env: dict[str, str] | None = None) -> dict[str, str]:
     }
 
 
+DEFAULT_LOCAL_RUNS_DIR = "/tmp/emulatrx-tte-preview-runs"
+
+
+def resolve_app_runs_dir(*, env: dict[str, str] | None = None) -> str:
+    """Resolve runs root, aligning synthetic-only mode to DEFAULT_CONTAINER_RUNS_DIR (/data/tte)."""
+    src = env if env is not None else os.environ
+    raw = src.get("EMULATRX_RUNS_DIR")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if is_synthetic_instance_only(env=src):
+        return DEFAULT_CONTAINER_RUNS_DIR
+    return DEFAULT_LOCAL_RUNS_DIR
+
+
 CODE_COMMIT = _resolve_build_commit("EMULATRX_CODE_COMMIT")
 DEPENDENCY_COMMIT = _resolve_build_commit("EMULATRX_TTE_DEPENDENCY_COMMIT")
 validate_synthetic_instance_env()
-runner = TTERunner(os.environ.get("EMULATRX_RUNS_DIR", "/tmp/emulatrx-tte-preview-runs"))
+runner = TTERunner(resolve_app_runs_dir())
 
 
 def _is_token_material(value) -> bool:
