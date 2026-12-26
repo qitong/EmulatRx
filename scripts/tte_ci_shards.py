@@ -25,6 +25,7 @@ PATTERNS = (
     "test_tte_*.py",
     "test_subgroup_hte.py",
     "test_outcome_misclassification_qba.py",
+    "test_exposure_misclassification_qba.py",
     "test_contract_alignment_1221.py",
     "test_wizard_w4.py",
     "test_nco_time_windows.py",

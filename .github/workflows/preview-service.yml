@@ -37,6 +37,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_sequential_trials.py' -v
       - name: Test synthetic outcome misclassification QBA and PBA
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_outcome_misclassification_qba.py' -v
+      - name: Test synthetic time-zero exposure misclassification QBA and PBA
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_exposure_misclassification_qba.py' -v
       - name: Test synthetic entry contract alignment
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_contract_alignment_1221.py' -v
       - name: Test wizard step-5 RCT benchmark and negative-control drawer
@@ -75,6 +77,7 @@ jobs:
           docker run --rm "emulatrx-preview:$COMMIT_SHA" python -m emulatrx_tte run-ccw-synthetic --protocol /app/examples/tte_grace_period_ccw_v1.json --seed 42 --cases 800 --bootstrap-iterations 20 --out /tmp/arm-ccw-smoke
           docker run --rm "emulatrx-preview:$COMMIT_SHA" sh -c 'python -m emulatrx_tte synth-sequential --protocol /app/examples/tte_sequential_v1.json --seed 42 --cases 500 --out /tmp/sequential.csv && python -m emulatrx_tte run-sequential --protocol /app/examples/tte_sequential_v1.json --cohort /tmp/sequential.csv --out /tmp/sequential-run'
           docker run --rm "emulatrx-preview:$COMMIT_SHA" sh -c 'python -m emulatrx_tte validate-misclassification-protocol --protocol /app/examples/tte_misclassification_v1.json && python -m emulatrx_tte run-misclassification-qba --protocol /app/examples/tte_misclassification_v1.json --out /tmp/misclassification-run'
+          docker run --rm "emulatrx-preview:$COMMIT_SHA" sh -c 'python -m emulatrx_tte validate-exposure-misclassification-protocol --protocol /app/examples/tte_exposure_misclassification_v1.json && python -m emulatrx_tte run-exposure-misclassification-qba --protocol /app/examples/tte_exposure_misclassification_v1.json --out /tmp/exposure-misclassification-run'
           SMOKE_SECRETS="$(mktemp -d)"
           printf '%s\n' "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" > "$SMOKE_SECRETS/web_pass"
           printf '%s\n' "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm" > "$SMOKE_SECRETS/mcp_token"
@@ -132,6 +135,7 @@ jobs:
               "get_tte_artifact_manifest", "acknowledge_tte_handback",
               "benchmark_rct_and_negative_control",
               "run_outcome_misclassification_qba",
+              "run_exposure_misclassification_qba",
           ):
               assert tool_name in mcp_body, tool_name
           res_code, res_body = status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":2,"method":"resources/list"}', headers=mcp_hdr, method="POST"))
@@ -141,6 +145,7 @@ jobs:
               "emulatrx://schemas/tte-benchmark-v1", "emulatrx://samples/catalog",
               "emulatrx://guide/error-and-gate-codes", "emulatrx://guides/multiuser-upload-and-stages",
               "emulatrx://schemas/tte-misclassification-v1",
+              "emulatrx://schemas/tte-exposure-misclassification-v1",
           ):
               assert uri in res_body, uri
           read_code, read_body = status_of(urllib.request.Request(
