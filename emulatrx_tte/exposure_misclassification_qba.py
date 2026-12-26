@@ -6,6 +6,7 @@ Each outcome stratum is inverted separately; no individual rows are accepted.
 from __future__ import annotations
 
 import itertools
+import html
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,10 @@ import numpy as np
 from jsonschema import Draft202012Validator
 from scipy.special import ndtr
 
-from ._common import ContractError, GateBlockedError, is_strict_number, parse_strict_bool_env
+from ._common import (
+    ContractError, GateBlockedError, is_strict_number, json_bytes,
+    parse_strict_bool_env, read_strict_json,
+)
 from .misclassification_qba import (
     MIN_COMPATIBLE_DRAWS_FLOOR, PBA_INTERVAL_LIMITATION, _count, _ppf,
     _prior_max, _prior_mean, _safe_public,
@@ -209,20 +213,29 @@ def compatible_exposure_draws(protocol: dict, rng: np.random.Generator) -> tuple
     risk_bad = valid & np.logical_or.reduce([~np.isfinite(corrected[k]) | (corrected[k] <= 0) for k in COUNT_NAMES])
     keep = valid & ~risk_bad
     n = int(np.count_nonzero(keep))
-    fraction = n/m
-    min_fraction = protocol["min_compatible_draw_fraction"]
     diagnostics = {
         "mc_iterations": m, "total_draws": m, "compatible_draws": n,
-        "compatible_draw_fraction": fraction, "n_compatible": _count(n),
+        "compatible_draw_fraction": n/m, "n_compatible": _count(n),
         "discarded_noninformative_draws": _count(int(np.count_nonzero(noninfo))),
         "discarded_table_incompatible_draws": _count(int(np.count_nonzero(risk_bad))),
-        "min_compatible_draw_fraction": min_fraction,
+        "min_compatible_draw_fraction": protocol["min_compatible_draw_fraction"],
         "min_compatible_draws_floor": MIN_COMPATIBLE_DRAWS_FLOOR,
-        "fraction_gate_passed": fraction >= min_fraction,
-        "draw_count_floor_passed": n >= MIN_COMPATIBLE_DRAWS_FLOOR,
-        "all_draws_rejected": n == 0,
         "interval_limitation": PBA_INTERVAL_LIMITATION,
     }
+    _enforce_compatibility_gate(diagnostics)
+    return {**{key: corrected[key][keep] for key in COUNT_NAMES},
+            **{key: draws[key][keep] for key in PRIOR_NAMES}}, diagnostics
+
+
+def _enforce_compatibility_gate(diagnostics: dict) -> None:
+    n = diagnostics["compatible_draws"]
+    m = diagnostics["total_draws"]
+    fraction = n/m
+    min_fraction = diagnostics["min_compatible_draw_fraction"]
+    diagnostics.update(compatible_draw_fraction=fraction, n_compatible=_count(n),
+                       fraction_gate_passed=fraction >= min_fraction,
+                       draw_count_floor_passed=n >= MIN_COMPATIBLE_DRAWS_FLOOR,
+                       all_draws_rejected=n == 0)
     if fraction < min_fraction:
         code = "INSUFFICIENT_COMPATIBLE_PBA_DRAWS"
         reason = "兼容抽样比例低于方案预设门槛；全部抽样均被拒绝。" if n == 0 else "兼容抽样比例低于方案预设门槛。"
@@ -238,4 +251,132 @@ def compatible_exposure_draws(protocol: dict, rng: np.random.Generator) -> tuple
         exc = GateBlockedError(code, reason)
         exc.diagnostics = diagnostics
         raise exc
-    return {key: corrected[key][keep] for key in COUNT_NAMES}, diagnostics
+
+
+def _effect_arrays(table: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    risk1 = table["y1_e1"]/(table["y1_e1"]+table["y0_e1"])
+    risk0 = table["y1_e0"]/(table["y1_e0"]+table["y0_e0"])
+    return risk1/risk0, risk1-risk0
+
+
+def _interval(values: np.ndarray) -> list[float]:
+    return [float(value) for value in np.quantile(values, [0.025, 0.975])]
+
+
+def analyze_exposure_misclassification(protocol: dict) -> dict:
+    """QBA plus total-error PBA under a multinomial observed-table sampling law."""
+    qba = analyze_exposure_qba(protocol)
+    rng = np.random.default_rng(protocol["seed"])
+    fixed, fixed_diagnostics = compatible_exposure_draws(protocol, rng)
+    n_fixed = len(fixed["y1_e1"])
+    n_total = qba["sample_size"]
+    observed = protocol["observed_counts"]
+    probabilities = np.array([observed[key] for key in COUNT_NAMES], dtype=float)/n_total
+    sampled = rng.multinomial(n_total, probabilities, size=n_fixed)
+    total = {key: np.full(n_fixed, np.nan) for key in COUNT_NAMES}
+    for outcome in ("y1", "y0"):
+        se, sp = fixed[f"se_{outcome}"], fixed[f"sp_{outcome}"]
+        determinant = se+sp-1
+        e1 = sampled[:, COUNT_NAMES.index(f"{outcome}_e1")]
+        e0 = sampled[:, COUNT_NAMES.index(f"{outcome}_e0")]
+        total[f"{outcome}_e1"] = (sp*e1-(1-sp)*e0)/determinant
+        total[f"{outcome}_e0"] = (se*e0-(1-se)*e1)/determinant
+    total_keep = ~np.logical_or.reduce([~np.isfinite(total[key]) | (total[key] <= 0) for key in COUNT_NAMES])
+    diagnostics = dict(fixed_diagnostics)
+    diagnostics.update(fixed_table_compatible_draws=n_fixed,
+                       discarded_multinomial_incompatible_draws=_count(n_fixed-int(np.count_nonzero(total_keep))),
+                       compatible_draws=int(np.count_nonzero(total_keep)))
+    _enforce_compatibility_gate(diagnostics)
+    fixed_kept = {key: fixed[key][total_keep] for key in COUNT_NAMES}
+    total_kept = {key: total[key][total_keep] for key in COUNT_NAMES}
+    rr_systematic, rd_systematic = _effect_arrays(fixed_kept)
+    rr_total, rd_total = _effect_arrays(total_kept)
+    observed_rd = qba["observed"]["rd"]
+    pba = {
+        "outcome_correlation_mode": protocol["outcome_correlation_mode"],
+        "rho_se": protocol.get("rho_se", 1.0 if protocol["outcome_correlation_mode"] == "non_differential" else 0.0),
+        "rho_sp": protocol.get("rho_sp", 1.0 if protocol["outcome_correlation_mode"] == "non_differential" else 0.0),
+        "priors": protocol["pba_priors"],
+        "sampling_model": "multinomial_observed_joint_counts",
+        "diagnostics": diagnostics,
+        "interval_limitation": PBA_INTERVAL_LIMITATION,
+        "systematic_bias_interval_95": {"rr": _interval(rr_systematic), "rd": _interval(rd_systematic)},
+        "total_error_simulation_interval_95": {"rr": _interval(rr_total), "rd": _interval(rd_total)},
+        "RR_total_95_si": _interval(rr_total), "RD_total_95_si": _interval(rd_total),
+        "same_direction_fraction": (float(np.mean(np.sign(rd_total) == np.sign(observed_rd)))
+                                    if observed_rd != 0 else None),
+    }
+    return _safe_public({**qba, "effect_target": "unweighted_marginal_crude_risk_ratio_at_t_star", "pba": pba})
+
+
+def render_exposure_misclassification_report(result: dict | None,
+                                             diagnostics: dict | None = None,
+                                             frozen_reference: dict | None = None) -> str:
+    """Aggregate-only dossier; a blocked run exposes diagnostics but no effect interval."""
+    if result is None and diagnostics is None:
+        raise ValueError("result or diagnostics required")
+    freeze_note = ""
+    if frozen_reference is not None:
+        _safe_public(frozen_reference)
+        sha = html.escape(str(frozen_reference["frozen_protocol_sha256"]))
+        version = html.escape(str(frozen_reference.get("design_version", "")))
+        freeze_note = (f'<section id="design-freeze"><h2>方案冻结引用</h2><p>frozen_protocol_sha256: '
+                       f'<code>{sha}</code>；design_version: <code>{version}</code>。'
+                       '本分析引用该已冻结版本；输入的四格合成频数由本次协议显式提供，未从上游自动核对。</p></section>')
+    if result is None:
+        reason = html.escape(str(diagnostics.get("gate_reason") or "PBA 兼容抽样门禁阻断。"))
+        body = ("<section id=\"exposure-misclassification-qba\"><h2>基线暴露错分门禁阻断</h2>"
+                f"<p>{reason} 未输出 QBA/PBA 校正效应或模拟区间。</p>"
+                f"<pre>{html.escape(json.dumps(_safe_public(diagnostics), ensure_ascii=False, sort_keys=True))}</pre></section>")
+    else:
+        pba = result["pba"]
+        diag = pba["diagnostics"]
+        rr_lo, rr_hi = pba["RR_total_95_si"]
+        rd_lo, rd_hi = pba["RD_total_95_si"]
+        incompatible = sum(cell["status"] != "compatible" for cell in result["qba_grid"])
+        body = ("<section id=\"exposure-misclassification-qba\"><h2>时间零点二分类治疗暴露错分 QBA/PBA</h2>"
+                "<p>仅纯合成未加权四格原始整数频数；N 为四格之和。目标为 t* 边际粗风险比。"
+                "多项分布传播观测联合频数抽样误差，再按结局分层的显式 Se/Sp 反解；负频数不截断。</p>"
+                f"<table><tr><th>t*</th><td>{result['t_star']:g}</td></tr>"
+                f"<tr><th>N</th><td>{result['sample_size']}</td></tr>"
+                f"<tr><th>观测粗 RR</th><td>{result['observed']['rr']:.4f}</td></tr>"
+                f"<tr><th>不兼容 QBA 格点</th><td>{incompatible}</td></tr>"
+                f"<tr><th>相关结构</th><td>{html.escape(pba['outcome_correlation_mode'])}</td></tr>"
+                f"<tr><th>兼容抽样比例 / 预设下限</th><td>{diag['compatible_draw_fraction']:.4f} / {diag['min_compatible_draw_fraction']:.4f}</td></tr>"
+                f"<tr><th>兼容抽样数 / 输出底线</th><td>{diag['compatible_draws']} / {diag['min_compatible_draws_floor']}</td></tr>"
+                f"<tr><th>RR 总误差 95% 模拟区间</th><td>{rr_lo:.4f}–{rr_hi:.4f}</td></tr>"
+                f"<tr><th>RD 总误差 95% 模拟区间</th><td>{rd_lo:.4f}–{rd_hi:.4f}</td></tr></table>"
+                "<p>兼容抽样数至少 5 仅防止退化分位数；不能单独证明尾部分位数稳定或名义覆盖率。</p>"
+                f"<figure>{render_exposure_qba_svg(result)}<figcaption>绿色：方向保持；红色：翻转；灰色：列联表不兼容。</figcaption></figure></section>")
+    document = ("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<title>EmulatRx 基线暴露错分敏感性总报告</title>"
+                "<style>body{font:15px sans-serif;color:#172334;background:#f5f7f7;margin:0}main{max-width:980px;margin:28px auto;padding:24px;background:#ffffff}"
+                "h1,h2{color:#172334}table{border-collapse:collapse;width:100%}th,td{border:1px solid #b4bec6;padding:8px;text-align:left}"
+                "figure{margin:20px 0;overflow:auto}pre{white-space:pre-wrap}</style></head><body><main>"
+                "<h1>EmulatRx · 暴露错分定量偏倚分析</h1>" + freeze_note + body +
+                "<p>方法学界限：仅模拟时间零点二分类暴露错分；非真实患者数据，非临床疗效或因果实证证明。</p>"
+                "</main></body></html>\n")
+    return _safe_public(document)
+
+
+def run_exposure_misclassification_qba(protocol_path: Path, out_dir: Path) -> dict:
+    """CLI artifact run; static rejection writes nothing, runtime gate writes diagnostics only."""
+    out_dir = Path(out_dir)
+    if out_dir.exists() or out_dir.is_symlink():
+        raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out_dir}")
+    _, protocol = read_strict_json(Path(protocol_path))
+    validate_exposure_misclassification_protocol(protocol)
+    try:
+        result = analyze_exposure_misclassification(protocol)
+    except GateBlockedError as exc:
+        out_dir.mkdir(parents=False, exist_ok=False)
+        (out_dir / "exposure_misclassification_diagnostics.json").write_bytes(json_bytes(exc.diagnostics))
+        (out_dir / "clinician_executive_dossier.html").write_text(
+            render_exposure_misclassification_report(None, exc.diagnostics), encoding="utf-8")
+        raise
+    out_dir.mkdir(parents=False, exist_ok=False)
+    (out_dir / "exposure_misclassification_qba.json").write_bytes(json_bytes(result))
+    (out_dir / "exposure_misclassification_qba.svg").write_text(render_exposure_qba_svg(result), encoding="utf-8")
+    (out_dir / "clinician_executive_dossier.html").write_text(
+        render_exposure_misclassification_report(result), encoding="utf-8")
+    return result

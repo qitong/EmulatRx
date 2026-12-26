@@ -244,6 +244,9 @@ def main(argv: list[str] | None = None) -> int:
     vm.add_argument("--protocol", type=Path, required=True)
     ve = subparsers.add_parser("validate-exposure-misclassification-protocol", help="Validate synthetic-only time-zero binary exposure misclassification protocol")
     ve.add_argument("--protocol", type=Path, required=True)
+    rexp = subparsers.add_parser("run-exposure-misclassification-qba", help="Run synthetic-only time-zero binary exposure QBA/PBA")
+    rexp.add_argument("--protocol", type=Path, required=True)
+    rexp.add_argument("--out", type=Path, required=True)
     rm = subparsers.add_parser("run-misclassification-qba", help="Run synthetic-only t* outcome misclassification QBA/PBA")
     rm.add_argument("--protocol", type=Path, required=True)
     rm.add_argument("--out", type=Path, required=True)
@@ -423,6 +426,9 @@ def main(argv: list[str] | None = None) -> int:
             _, protocol = read_strict_json(args.protocol)
             validate_exposure_misclassification_protocol(protocol)
             result, exit_code = {"status": "valid", "data_mode": "synthetic_only"}, 0
+        elif args.command == "run-exposure-misclassification-qba":
+            from .exposure_misclassification_qba import run_exposure_misclassification_qba
+            result, exit_code = run_exposure_misclassification_qba(args.protocol, args.out), 0
         elif args.command == "run-misclassification-qba":
             from .misclassification_qba import run_misclassification_qba
             upstream_status = None
@@ -757,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
     except ContractError as exc:
         msg = str(exc)
         err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
-        if args.command in ("run-misclassification-qba", "validate-misclassification-protocol", "validate-exposure-misclassification-protocol"):
+        if args.command in ("run-misclassification-qba", "validate-misclassification-protocol", "validate-exposure-misclassification-protocol", "run-exposure-misclassification-qba"):
             print(json.dumps({"code": exc.code, "error_code": exc.code, "error": err_text},
                              ensure_ascii=False, sort_keys=True), file=sys.stderr)
         else:
