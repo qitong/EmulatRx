@@ -30,7 +30,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen as _std_urlopen
 
-from ._common import ContractError
+from ._common import ContractError, is_synthetic_instance_only
 
 
 DEFAULT_LLM_SECRET_FILE = Path("/run/secrets/llm_api_key")
@@ -41,7 +41,8 @@ MIN_K_ANONYMITY_CATEGORY_COUNT = 5
 
 # Regexes matching identifier-like column names, subject IDs, person names, or numeric identifiers
 ID_COL_RE = re.compile(
-    r"(?:^|_)(?:id|pat|patient|subj|subject|case_no|case_id|mrn|hosp|record|ssn|uuid|name|phone|email|site_id)(?:$|_)",
+    r"(?:^|_)(?:id|pat|patient|subj|subject|case_no|case_id|mrn|hosp|record|ssn|uuid|name|phone|mobile|tel|telephone|address|email|site_id|id_card|idcard|national_id)(?:$|_)"
+    r"|姓名|患者姓名|病人姓名|患者名|身份证|证件号|手机|电话|座机|住址|地址|住院号|病案号|就诊卡号|诊疗卡号|门诊号|医保号|社保号|邮箱",
     re.IGNORECASE,
 )
 ID_VALUE_RE = re.compile(
@@ -364,8 +365,25 @@ def _read_optional_secret_file(path_candidate: Path) -> str:
     return ""
 
 
+def _is_llm_outbound_locked_offline() -> bool:
+    """Return True when pure-synthetic / no-outbound mode locks out all LLM API keys and outbound calls."""
+    try:
+        if is_synthetic_instance_only():
+            return True
+    except RuntimeError:
+        return True
+    if os.environ.get("EMULATRX_SYNTHETIC_ONLY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if os.environ.get("EMULATRX_INSTANCE_PROFILE", "").strip().lower() == "synthetic_only":
+        return True
+    return False
+
+
 def _resolve_api_key() -> tuple[str, str]:
     """Return (api_key, key_source) following strict ymadmin priority without ever raising on missing files."""
+    if _is_llm_outbound_locked_offline():
+        return "", "synthetic_only_locked"
+
     explicit_file = os.environ.get("EMULATRX_LLM_API_KEY_FILE", "").strip()
     if explicit_file:
         val = _read_optional_secret_file(Path(explicit_file))
@@ -388,7 +406,10 @@ def _resolve_api_key() -> tuple[str, str]:
 
 
 def _resolve_llm_config() -> dict:
-    api_key, key_source = _resolve_api_key()
+    if _is_llm_outbound_locked_offline():
+        api_key, key_source = "", "synthetic_only_locked"
+    else:
+        api_key, key_source = _resolve_api_key()
     raw_base = (
         os.environ.get("EMULATRX_LLM_BASE_URL", "").strip()
         or os.environ.get("OPENAI_BASE_URL", "").strip()
@@ -404,10 +425,10 @@ def _resolve_llm_config() -> dict:
         timeout = float(os.environ.get("EMULATRX_LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT)))
     except ValueError:
         timeout = float(DEFAULT_LLM_TIMEOUT)
-    enabled = bool(api_key)
+    enabled = bool(api_key) and not _is_llm_outbound_locked_offline()
     return {
         "enabled": enabled,
-        "api_key": api_key,
+        "api_key": api_key if enabled else "",
         "key_source": key_source,
         "base_url": base_url,
         "model": model if enabled else None,
@@ -429,6 +450,16 @@ def get_llm_status() -> dict:
             "label_zh": f"AI 智能辅助已启用（{cfg['configured_model']} @ {parsed_host}）",
             "model": cfg["configured_model"],
             "privacy_policy_zh": "严格临床词表白名单与匿名占位符脱敏：仅外发受控词与数值分位数，未核验标签一律替换为 CATEGORY_LEVEL_*，0 行患者记录外发",
+        }
+    if cfg["key_source"] == "synthetic_only_locked":
+        return {
+            "enabled": False,
+            "mode": "deterministic_rules",
+            "key_source": "synthetic_only_locked",
+            "gateway_host": None,
+            "label_zh": "纯合成隔离模式已硬锁禁用外部大模型密钥与外网调用（本地规则引擎模式）",
+            "model": None,
+            "privacy_policy_zh": "纯合成离线硬锁：严禁读取任何环境变量或密钥文件中的外部大模型凭证，0 外部大模型网络调用",
         }
     return {
         "enabled": False,
@@ -768,6 +799,8 @@ def _call_chat_json(
     forbidden_values: tuple[str, ...] = (),
 ) -> dict | None:
     """Invoke OpenAI / DeepSeek / DashScope compatible `/chat/completions` with 3-layer payload separation."""
+    if _is_llm_outbound_locked_offline():
+        return None
     cfg = _resolve_llm_config()
     if not cfg["enabled"]:
         return None

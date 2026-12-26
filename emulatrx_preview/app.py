@@ -93,7 +93,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ORIGIN_MISMATCH"):
         status_http = 403
     elif exc.code == "MISCLASSIFICATION_QBA_SYNTHETIC_ONLY":
         status_http = 403
@@ -104,6 +104,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "UNSUPPORTED_TIPPING_MEASURE",
         "MISSING_RATIO_ESTIMATE",
         "ROW_LEVEL_DATA_PROHIBITED",
+        "PII_COLUMN_PROHIBITED",
         "INVALID_MISCLASSIFICATION_PROTOCOL",
         "UPSTREAM_AGGREGATE_MISMATCH",
         "UPSTREAM_AGGREGATE_UNAVAILABLE",
@@ -403,6 +404,16 @@ async def api_download_sample(request):
     )
 
 
+def _parse_content_length(request) -> int | None:
+    raw = request.headers.get("content-length")
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdecimal():
+        raise ContractError("INVALID_CONTENT_LENGTH", "请求头 Content-Length 格式无效、为负数或非整型。")
+    return int(cleaned)
+
+
 async def api_upload_with_ticket(request):
     """Single-use ticket stream. Authentication is the unguessable ticket, not Web Basic."""
     try:
@@ -411,42 +422,75 @@ async def api_upload_with_ticket(request):
                 "SYNTHETIC_INSTANCE_ONLY",
                 "纯合成隔离实例已硬锁关闭外部文件与上传票据入口；请仅使用内置 SYN-* 合成样表或无数据模拟预演。",
             )
-        content_length = request.headers.get("content-length")
-        if content_length is not None and int(content_length) > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
-            raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
+        cl_int = _parse_content_length(request)
         ctype = request.headers.get("content-type", "").lower()
+        is_multipart = ctype.startswith("multipart/form-data")
+        if cl_int is not None:
+            max_cl = MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES if is_multipart else MAX_USER_COHORT_BYTES
+            if cl_int > max_cl:
+                raise _UploadTooLargeError("上传请求超过 25 MB 上限（Content-Length 超限），已拒绝接收。")
         upload_name = None
-        if ctype.startswith("multipart/form-data"):
-            form = await request.form()
-            upload = form.get("file")
-            if upload is None:
-                upload = next((value for value in form.values() if hasattr(value, "read")), None)
-            if upload is None or not hasattr(upload, "read"):
-                raise ContractError("UPLOAD_TICKET_INVALID", "multipart upload requires a file field")
+        if is_multipart:
+            seen_wire_bytes = 0
+
+            async def bounded_receive():
+                nonlocal seen_wire_bytes
+                message = await request.receive()
+                if message.get("type") == "http.request":
+                    chunk_bytes = message.get("body", b"") or b""
+                    seen_wire_bytes += len(chunk_bytes)
+                    if seen_wire_bytes > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
+                        raise _UploadTooLargeError("流式上传数据超过 25 MB 上限，已立即中止接收。")
+                return message
+
+            bounded_req = StarletteRequest(request.scope, receive=bounded_receive)
+            form_data = await bounded_req.form(max_files=1, max_fields=6, max_part_size=64 * 1024)
             try:
-                raw = await upload.read()
+                upload = form_data.get("file")
+                if upload is None:
+                    upload = next((value for value in form_data.values() if hasattr(value, "read")), None)
+                if upload is None or not hasattr(upload, "read"):
+                    raise ContractError("UPLOAD_TICKET_INVALID", "multipart upload requires a file field")
+                buf = bytearray()
+                try:
+                    while True:
+                        chunk = await upload.read(UPLOAD_READ_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if len(buf) + len(chunk) > MAX_USER_COHORT_BYTES:
+                            raise _UploadTooLargeError("上传队列文件超过 25 MB 上限，已中止读取并清理临时缓冲。")
+                        buf.extend(chunk)
+                finally:
+                    close = getattr(upload, "close", None)
+                    if close is not None:
+                        closed = close()
+                        if hasattr(closed, "__await__"):
+                            await closed
+                raw = bytes(buf)
                 upload_name = getattr(upload, "filename", None) or None
             finally:
-                close = getattr(upload, "close", None)
-                if close is not None:
-                    closed = close()
-                    if hasattr(closed, "__await__"):
-                        await closed
+                await form_data.close()
         else:
-            if content_length is not None and int(content_length) > MAX_USER_COHORT_BYTES:
-                raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
+            seen_wire_bytes = 0
             body = bytearray()
             async for chunk in request.stream():
-                if len(body) + len(chunk) > MAX_USER_COHORT_BYTES:
-                    raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
+                seen_wire_bytes += len(chunk)
+                if seen_wire_bytes > MAX_USER_COHORT_BYTES or len(body) + len(chunk) > MAX_USER_COHORT_BYTES:
+                    raise _UploadTooLargeError("上传数据文件超过 25 MB 限制。")
                 body.extend(chunk)
             raw = bytes(body)
         if len(raw) > MAX_USER_COHORT_BYTES:
-            raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
+            raise _UploadTooLargeError("上传数据文件超过 25 MB 限制。")
         saved = runner.consume_upload_ticket(request.path_params["ticket_id"], raw, filename=upload_name)
         from .mcp_tools import _session_view
 
         return JSONResponse(_session_view(saved), headers={"Cache-Control": "no-store"})
+    except _UploadTooLargeError as exc:
+        return JSONResponse(
+            {"error": f"COHORT_FILE_TOO_LARGE: {exc}", "code": "COHORT_FILE_TOO_LARGE", "error_code": "COHORT_FILE_TOO_LARGE"},
+            status_code=413,
+            headers={"Cache-Control": "no-store"},
+        )
     except ContractError as exc:
         return _contract_error_json(exc)
     except ValueError as exc:
@@ -466,14 +510,9 @@ async def api_upload_or_load_session(request):
                 "纯合成隔离实例已硬锁关闭外部文件上传入口；请仅通过内置 SYN-* 合成样表或无数据模拟预演开展实验。",
             )
 
-        cl_header = request.headers.get("content-length")
-        if cl_header is not None:
-            try:
-                cl_int = int(cl_header)
-            except ValueError as exc:
-                raise ContractError("INVALID_CONTENT_LENGTH", "请求头 Content-Length 格式无效。") from exc
-            if cl_int > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
-                raise _UploadTooLargeError("上传请求超过 25 MB 上限（Content-Length 超限），已拒绝接收。")
+        cl_int = _parse_content_length(request)
+        if cl_int is not None and cl_int > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
+            raise _UploadTooLargeError("上传请求超过 25 MB 上限（Content-Length 超限），已拒绝接收。")
 
         if ctype.startswith("application/json"):
             from emulatrx_tte.sample_cohorts import SAMPLE_ID_ALIASES
@@ -1016,10 +1055,20 @@ async def api_get_dual_run(request):
 
 async def api_cancel_synthetic_run(request):
     try:
-        return JSONResponse(runner.cancel_synthetic(request.path_params["run_id"]),
-                            status_code=202, headers={"Cache-Control": "no-store"})
+        _check_same_origin(request)
+        return JSONResponse(
+            runner.cancel_synthetic(request.path_params["run_id"]),
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
     except ContractError as exc:
         return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 async def api_get_artifact_manifest(request):

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import fnmatch
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -28,8 +30,11 @@ PATTERNS = (
     "test_contract_alignment_1221.py",
     "test_wizard_w4.py",
     "test_nco_time_windows.py",
+    "test_tipping_point_benchmarks.py",
 )
 SHARD_COUNT = 4
+_WORKFLOW_DISCOVER_RE = re.compile(r"unittest\s+discover\s+-s\s+tests\s+-p\s+['\"]([^'\"]+)['\"]")
+_WORKFLOW_DIRECT_TEST_RE = re.compile(r"unittest\s+tests[./](test_[A-Za-z0-9_]+)(?:\.py)?\b")
 
 
 def _flatten(suite):
@@ -40,11 +45,64 @@ def _flatten(suite):
             yield item
 
 
+def workflow_test_patterns(workflows_dir: Path | None = None) -> tuple[str, ...]:
+    """Return explicit unittest test-file patterns invoked by active GitHub Actions workflows."""
+    wf_root = Path(workflows_dir) if workflows_dir is not None else ROOT / ".github" / "workflows"
+    if not wf_root.is_dir():
+        return ()
+    found: list[str] = []
+    for path in sorted(wf_root.iterdir()):
+        if path.suffix.lower() not in (".yml", ".yaml") or not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            for pat in _WORKFLOW_DISCOVER_RE.findall(stripped):
+                if pat not in found:
+                    found.append(pat)
+            for mod in _WORKFLOW_DIRECT_TEST_RE.findall(stripped):
+                fname = f"{mod}.py"
+                if fname not in found:
+                    found.append(fname)
+    return tuple(found)
+
+
+def assert_no_orphan_test_files(
+    tests_dir: Path | None = None,
+    workflows_dir: Path | None = None,
+    patterns: tuple[str, ...] = PATTERNS,
+) -> list[str]:
+    """Fail closed if any `tests/test_*.py` file is omitted from both CI shards and workflows."""
+    tdir = Path(tests_dir) if tests_dir is not None else ROOT / "tests"
+    all_test_files = sorted(p.name for p in tdir.glob("test_*.py") if p.is_file())
+    if not all_test_files:
+        raise ValueError(f"TTE_CI_ORPHAN_TEST_DETECTED: no test_*.py files found in {tdir}")
+    allowed_patterns = tuple(patterns) + workflow_test_patterns(workflows_dir)
+    orphans = [
+        name
+        for name in all_test_files
+        if not any(fnmatch.fnmatch(name, pat) for pat in allowed_patterns)
+    ]
+    if orphans:
+        raise ValueError(
+            "TTE_CI_ORPHAN_TEST_DETECTED: Following test files are omitted from CI shards "
+            f"PATTERNS and .github/workflows: {orphans}"
+        )
+    return all_test_files
+
+
 def discover_ids():
+    tests_dir = ROOT / "tests"
+    workflows_dir = ROOT / ".github" / "workflows"
+    assert_no_orphan_test_files(tests_dir=tests_dir, workflows_dir=workflows_dir)
     loader = unittest.TestLoader()
     ids = []
     for pattern in PATTERNS:
-        selected = [test.id() for test in _flatten(loader.discover("tests", pattern=pattern))]
+        selected = [
+            test.id()
+            for test in _flatten(loader.discover(str(tests_dir), pattern=pattern, top_level_dir=str(tests_dir)))
+        ]
         if not selected:
             raise ValueError(f"no tests discovered for {pattern}")
         ids.extend(selected)

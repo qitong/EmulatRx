@@ -243,6 +243,23 @@ def _classify_outcome_values(distinct_vals: list[str]) -> dict[str, list[str]]:
     }
 
 
+_PII_COLUMN_RE = re.compile(
+    r"(?:"
+    r"姓名|患者姓名|病人姓名|患者名|身份证|身份证号|证件号|"
+    r"手机|手机号|电话|联系电话|座机|"
+    r"住址|家庭住址|联系地址|居住地址|地址|"
+    r"住院号|病案号|就诊卡号|诊疗卡号|门诊号|医保号|社保号|邮箱|电子邮箱|"
+    r"(?:^|_)(?:phone|mobile|tel|telephone|patient_name|full_name|id_card|idcard|national_id|mrn|ssn|address|home_address|email|site_id)(?:$|_)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_pii_column_names(columns: list[str] | tuple[str, ...] | pd.Index) -> list[str]:
+    """Return column names matching direct Chinese/English PII headers (fail-closed)."""
+    return [str(col) for col in columns if _PII_COLUMN_RE.search(str(col))]
+
+
 def profile_cohort_dataframe(df: pd.DataFrame, *, filename: str = "cohort.csv", input_sha256: str = "") -> dict:
     """Build a privacy-safe aggregate CohortProfile with zero individual patient row records."""
     n_rows = int(len(df))
@@ -270,17 +287,19 @@ def profile_cohort_dataframe(df: pd.DataFrame, *, filename: str = "cohort.csv", 
             if float(num_series.notna().mean()) >= 0.995:
                 is_numeric = True
 
-        # Detect identifier columns (unique/near-unique or ID header name or ID value pattern)
+        # Detect identifier / direct PII columns (Chinese/English PII headers are unconditionally quarantined)
         sample_strs = [str(v).strip() for v in non_null.iloc[: min(30, len(non_null))]]
         id_val_ratio = (
             sum(1 for sv in sample_strs if ID_VALUE_RE.match(sv)) / len(sample_strs) if sample_strs else 0.0
         )
+        is_pii_col = bool(_PII_COLUMN_RE.search(col))
         is_id = bool(
-            (ID_COL_RE.search(col) and n_unique >= max(10, int(0.5 * len(non_null))))
+            is_pii_col
+            or (ID_COL_RE.search(col) and n_unique >= max(10, int(0.5 * len(non_null))))
             or (not is_numeric and n_unique == len(non_null) and len(non_null) >= 20)
             or id_val_ratio >= 0.6
         )
-        if is_id and id_column_guess is None:
+        if is_id and not is_pii_col and id_column_guess is None:
             id_column_guess = col
 
         col_entry: dict = {
@@ -450,10 +469,6 @@ def profile_cohort_dataframe(df: pd.DataFrame, *, filename: str = "cohort.csv", 
     }
 
 
-_PII_COLUMN_RE = re.compile(
-    r"姓名|患者名|身份证|手机|电话|住址|phone|mobile|patient_name|id_card|idcard",
-    re.IGNORECASE,
-)
 _OPAQUE_BINARY = {"0", "1", "0.0", "1.0"}
 
 
@@ -574,7 +589,7 @@ def recommend_column_mapping(profile: dict, target_rct: dict | None = None) -> d
         cname = col["name"]
         if cname in excluded_roles:
             continue
-        if col["inferred_role"] in ("identifier", "constant_or_unusable"):
+        if col["inferred_role"] in ("identifier", "constant_or_unusable") or _PII_COLUMN_RE.search(cname):
             continue
         if cname.strip().lower().startswith(("nco_", "negative_control")):
             continue
@@ -778,6 +793,13 @@ def ingest_user_cohort(
     df_raw, delimiter, encoding = read_tabular_cohort_bytes(raw_bytes, filename=Path(source_path).name)
     if is_synthetic_instance_only():
         assert_synthetic_builtin_cohort_bytes(raw_bytes, df_raw)
+
+    pii_cols = detect_pii_column_names(df_raw.columns)
+    if pii_cols:
+        raise ContractError(
+            "PII_COLUMN_PROHIBITED",
+            f"检测到受阻断的明文隐私/PII 字段（{', '.join(pii_cols)}），已强制 fail-closed 拦截；请删除所有直接标识符列后再导入。",
+        )
 
     trt_col = str(mapping.get("treatment_column", "")).strip()
     comp_val = str(mapping.get("comparator_value", "")).strip()
