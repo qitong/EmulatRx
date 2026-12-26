@@ -686,6 +686,36 @@ jobs:
           python -m unittest discover -s tests -p test_orphan_probe.py
           EOF
 """,
+                "step_if_false_inline_comment": """
+on: [pull_request]
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - if: false # disabled
+        run: python -m unittest discover -s tests -p test_orphan_probe.py
+      - if: 'false' # disabled quoted
+        run: python -m unittest discover -s tests -p test_orphan_probe.py
+      - if: ${{ false }} # disabled expression
+        run: python -m unittest discover -s tests -p test_orphan_probe.py
+      - run: |
+          python -m unittest discover -s tests -p test_orphan_probe.py
+        if: false # trailing disabled
+""",
+                "job_if_false_inline_comment": """
+on: [pull_request]
+jobs:
+  j1:
+    if: false # disabled job
+    runs-on: ubuntu-latest
+    steps:
+      - run: python -m unittest discover -s tests -p test_orphan_probe.py
+  j2:
+    runs-on: ubuntu-latest
+    steps:
+      - run: python -m unittest discover -s tests -p test_orphan_probe.py
+    if: ${{ false }} # trailing disabled job
+""",
                 "name_comment_and_leading_if_false": """
 name: "unittest discover -s tests -p 'test_orphan_probe.py'"
 on: [pull_request]
@@ -713,6 +743,12 @@ jobs:
             spoof_wf = fake_wf / "spoof-non-exec.yml"
             for case_name, wf_body in spoof_cases.items():
                 with self.subTest(spoof_case=case_name):
+                    # Verify BOTH the stdlib parser directly AND the public workflow_test_targets() entrypoint
+                    stdlib_scripts = tte_ci_shards._extract_workflow_run_scripts_stdlib(wf_body)
+                    stdlib_targets = [
+                        t for s in stdlib_scripts for t in tte_ci_shards._parse_unittest_targets_from_script(s)
+                    ]
+                    self.assertEqual(stdlib_targets, [], f"stdlib parser leaked targets for {case_name}: {stdlib_targets}")
                     spoof_wf.write_text(wf_body, encoding="utf-8")
                     self.assertNotIn(("tests", "test_orphan_probe.py"), tte_ci_shards.workflow_test_targets(fake_wf))
                     with self.assertRaisesRegex(ValueError, r"TTE_CI_ORPHAN_TEST_DETECTED.*test_orphan_probe\.py"):

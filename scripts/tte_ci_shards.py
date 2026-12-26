@@ -38,7 +38,7 @@ SHARD_COUNT = 4
 _IGNORED_TEST_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache"})
 _BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:(.*)$")
-_DISABLED_IF_RE = re.compile(r"^(?:\$\{\{\s*)?(?:false|0)(?:\s*\}\})?$", re.IGNORECASE)
+_DISABLED_IF_RE = re.compile(r"^(?:\$\{\{\s*)?(?:false|0|!\s*true)(?:\s*\}\})?$", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
 _HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_.-]+))")
@@ -54,26 +54,100 @@ def _flatten(suite):
             yield item
 
 
-def _unquote_yaml_scalar(raw: str) -> str:
+def _strip_yaml_inline_comment(raw: str) -> str:
+    """Strip an unquoted YAML inline `# ...` comment (preceded by whitespace or at start)."""
     text = raw.strip()
+    if not text:
+        return ""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+            return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    text = _strip_yaml_inline_comment(raw)
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
-        return text[1:-1]
+        inner = text[1:-1]
+        if text[0] == "'":
+            return inner.replace("''", "'")
+        return inner
     return text
 
 
-def _is_statically_disabled_if(raw_value: str) -> bool:
-    unquoted = _unquote_yaml_scalar(raw_value).strip()
+def _is_statically_disabled_if(raw_value: object) -> bool:
+    if raw_value is False or raw_value == 0 or raw_value is None:
+        return True
+    if raw_value is True:
+        return False
+    unquoted = _unquote_yaml_scalar(str(raw_value)).strip()
     return unquoted == "" or bool(_DISABLED_IF_RE.match(unquoted))
 
 
-def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
-    """Extract ONLY executable `jobs.<job>.steps[*].run` shell scripts from a GitHub Actions workflow YAML.
+def _extract_workflow_run_scripts_pyyaml(yaml_text: str) -> list[str] | None:
+    """Parse workflow YAML via PyYAML when installed, returning None if PyYAML is unavailable."""
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    doc = yaml.safe_load(yaml_text)
+    if not isinstance(doc, dict):
+        return []
+    jobs_map = doc.get("jobs")
+    if not isinstance(jobs_map, dict):
+        return []
+    collected: list[str] = []
+    for job_cfg in jobs_map.values():
+        if not isinstance(job_cfg, dict):
+            continue
+        if "if" in job_cfg and _is_statically_disabled_if(job_cfg["if"]):
+            continue
+        steps = job_cfg.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            if "if" in step and _is_statically_disabled_if(step["if"]):
+                continue
+            run_val = step.get("run")
+            if isinstance(run_val, str) and run_val.strip():
+                collected.append(run_val)
+    return collected
 
-    Two-phase order-independent structured parser: parses every job and step completely
-    before evaluating job-level and step-level `if:` conditions, stops block scalars
-    precisely at sibling key indentation, and ignores `name:`, `with:`, `env:`, comments,
-    and statically disabled (`if: false` / `if: ${{ false }}`) jobs or steps.
-    """
+
+def _extract_workflow_run_scripts_stdlib(yaml_text: str) -> list[str]:
+    """Pure-stdlib two-phase order-independent extractor for `jobs.<job>.steps[*].run`."""
     lines = yaml_text.splitlines()
     n = len(lines)
     idx = 0
@@ -173,6 +247,11 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
                     step_key_indent = -1
                     current_step = None
                 elif key == "if":
+                    if _BLOCK_SCALAR_HEADER_RE.match(rest):
+                        block_text, idx = _consume_indented_block(idx + 1, indent)
+                        if _is_statically_disabled_if(block_text):
+                            current_job["disabled"] = True
+                        continue
                     if _is_statically_disabled_if(rest):
                         current_job["disabled"] = True
                 elif _BLOCK_SCALAR_HEADER_RE.match(rest) or rest == "":
@@ -202,6 +281,8 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
                     block_text, idx = _consume_indented_block(idx + 1, step_key_indent)
                     if skey == "run":
                         current_step["runs"].append(block_text)
+                    elif skey == "if" and _is_statically_disabled_if(block_text):
+                        current_step["disabled"] = True
                     continue
                 if skey == "run" and srest:
                     current_step["runs"].append(_unquote_yaml_scalar(srest))
@@ -225,6 +306,8 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
                         block_text, idx = _consume_indented_block(idx + 1, step_key_indent)
                         if skey == "run":
                             current_step["runs"].append(block_text)
+                        elif skey == "if" and _is_statically_disabled_if(block_text):
+                            current_step["disabled"] = True
                         continue
                     if skey == "run" and srest:
                         current_step["runs"].append(_unquote_yaml_scalar(srest))
@@ -249,6 +332,18 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
                 continue
             collected.extend(step["runs"])
     return collected
+
+
+def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
+    """Extract ONLY executable `jobs.<job>.steps[*].run` shell scripts from a GitHub Actions workflow YAML.
+
+    Uses PyYAML `safe_load` when available and falls back to the hardened pure-stdlib two-phase
+    YAML parser (which strips unquoted inline `# ...` comments and handles arbitrary key order).
+    """
+    parsed = _extract_workflow_run_scripts_pyyaml(yaml_text)
+    if parsed is not None:
+        return parsed
+    return _extract_workflow_run_scripts_stdlib(yaml_text)
 
 
 def _strip_heredoc_bodies(script: str) -> list[str]:
