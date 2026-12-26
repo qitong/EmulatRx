@@ -13,9 +13,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from emulatrx_tte._common import ContractError, json_bytes
+from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
 from emulatrx_tte.exposure_misclassification_qba import (
-    analyze_exposure_qba, correct_exposure_table, draw_exposure_priors,
+    analyze_exposure_qba, compatible_exposure_draws, correct_exposure_table, draw_exposure_priors,
     render_exposure_qba_svg, validate_exposure_misclassification_protocol,
 )
 
@@ -124,6 +124,39 @@ class ExposureMisclassificationQBAAcceptance(unittest.TestCase):
             self.assertEqual(rejected.returncode, 2)
             self.assertEqual(json.loads(rejected.stderr)["error_code"], "INVALID_EXPOSURE_MISCLASSIFICATION_PROTOCOL")
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["protocol.json"])
+
+    def test_syn_exp_qba_02_independent_fraction_and_count_gates(self):
+        def fixture(n_compatible: int) -> dict:
+            se_y1 = np.full(1000, 0.5)
+            se_y1[:n_compatible] = 0.9
+            return {"se_y1": se_y1, "se_y0": np.full(1000, 0.9),
+                    "sp_y1": np.full(1000, 0.9), "sp_y0": np.full(1000, 0.9)}
+
+        p = copy.deepcopy(EXAMPLE)
+        p["mc_iterations"] = 1000
+        p["min_compatible_draw_fraction"] = 0.004
+        with patch("emulatrx_tte.exposure_misclassification_qba.draw_exposure_priors", return_value=fixture(0)):
+            with self.assertRaises(GateBlockedError) as cm:
+                compatible_exposure_draws(p, np.random.default_rng(1))
+        self.assertEqual(cm.exception.code, "INSUFFICIENT_COMPATIBLE_PBA_DRAWS")
+        self.assertTrue(cm.exception.diagnostics["all_draws_rejected"])
+        self.assertNotIn("total_error_simulation_interval_95", cm.exception.diagnostics)
+        with patch("emulatrx_tte.exposure_misclassification_qba.draw_exposure_priors", return_value=fixture(4)):
+            with self.assertRaises(GateBlockedError) as cm:
+                compatible_exposure_draws(p, np.random.default_rng(1))
+        self.assertEqual(cm.exception.code, "INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT")
+        self.assertTrue(cm.exception.diagnostics["fraction_gate_passed"])
+        self.assertFalse(cm.exception.diagnostics["draw_count_floor_passed"])
+        with patch("emulatrx_tte.exposure_misclassification_qba.draw_exposure_priors", return_value=fixture(5)):
+            corrected, diagnostic = compatible_exposure_draws(p, np.random.default_rng(1))
+        self.assertEqual(len(corrected["y1_e1"]), 5)
+        self.assertEqual(diagnostic["compatible_draws"], 5)
+        self.assertEqual(diagnostic["compatibility_gate_status"], "passed")
+        p["min_compatible_draw_fraction"] = 0.006
+        with patch("emulatrx_tte.exposure_misclassification_qba.draw_exposure_priors", return_value=fixture(5)):
+            with self.assertRaises(GateBlockedError) as cm:
+                compatible_exposure_draws(p, np.random.default_rng(1))
+        self.assertEqual(cm.exception.code, "INSUFFICIENT_COMPATIBLE_PBA_DRAWS")
 
 
 if __name__ == "__main__":

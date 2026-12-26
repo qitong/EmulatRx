@@ -14,8 +14,11 @@ import numpy as np
 from jsonschema import Draft202012Validator
 from scipy.special import ndtr
 
-from ._common import ContractError, is_strict_number, parse_strict_bool_env
-from .misclassification_qba import _ppf, _prior_max, _prior_mean, _safe_public
+from ._common import ContractError, GateBlockedError, is_strict_number, parse_strict_bool_env
+from .misclassification_qba import (
+    MIN_COMPATIBLE_DRAWS_FLOOR, PBA_INTERVAL_LIMITATION, _count, _ppf,
+    _prior_max, _prior_mean, _safe_public,
+)
 
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "tte-exposure-misclassification-v1.schema.json"
@@ -181,3 +184,58 @@ def render_exposure_qba_svg(result: dict) -> str:
             parts.append(f'<rect x="{170+xi*size}" y="{82+yi*size}" width="{size-2}" height="{size-2}" fill="{paint}"/>')
     parts.append('</svg>\n')
     return _safe_public(''.join(parts))
+
+
+def compatible_exposure_draws(protocol: dict, rng: np.random.Generator) -> tuple[dict[str, np.ndarray], dict]:
+    """Apply S3's independently diagnosed fraction and count gates to S4 draws.
+
+    This function deliberately stops before any total-error sampling or effect
+    interval calculation. It returns only compatible corrected 2x2 tables.
+    """
+    validate_exposure_misclassification_protocol(protocol)
+    m = protocol["mc_iterations"]
+    draws = draw_exposure_priors(protocol, rng, m)
+    noninfo = ((draws["se_y1"] + draws["sp_y1"] <= 1) |
+               (draws["se_y0"] + draws["sp_y0"] <= 1))
+    valid = ~noninfo
+    observed = protocol["observed_counts"]
+    corrected = {key: np.full(m, np.nan) for key in COUNT_NAMES}
+    for outcome in ("y1", "y0"):
+        se, sp = draws[f"se_{outcome}"], draws[f"sp_{outcome}"]
+        determinant = se[valid] + sp[valid] - 1
+        e1, e0 = observed[f"{outcome}_e1"], observed[f"{outcome}_e0"]
+        corrected[f"{outcome}_e1"][valid] = (sp[valid]*e1 - (1-sp[valid])*e0)/determinant
+        corrected[f"{outcome}_e0"][valid] = (se[valid]*e0 - (1-se[valid])*e1)/determinant
+    risk_bad = valid & np.logical_or.reduce([~np.isfinite(corrected[k]) | (corrected[k] <= 0) for k in COUNT_NAMES])
+    keep = valid & ~risk_bad
+    n = int(np.count_nonzero(keep))
+    fraction = n/m
+    min_fraction = protocol["min_compatible_draw_fraction"]
+    diagnostics = {
+        "mc_iterations": m, "total_draws": m, "compatible_draws": n,
+        "compatible_draw_fraction": fraction, "n_compatible": _count(n),
+        "discarded_noninformative_draws": _count(int(np.count_nonzero(noninfo))),
+        "discarded_table_incompatible_draws": _count(int(np.count_nonzero(risk_bad))),
+        "min_compatible_draw_fraction": min_fraction,
+        "min_compatible_draws_floor": MIN_COMPATIBLE_DRAWS_FLOOR,
+        "fraction_gate_passed": fraction >= min_fraction,
+        "draw_count_floor_passed": n >= MIN_COMPATIBLE_DRAWS_FLOOR,
+        "all_draws_rejected": n == 0,
+        "interval_limitation": PBA_INTERVAL_LIMITATION,
+    }
+    if fraction < min_fraction:
+        code = "INSUFFICIENT_COMPATIBLE_PBA_DRAWS"
+        reason = "兼容抽样比例低于方案预设门槛；全部抽样均被拒绝。" if n == 0 else "兼容抽样比例低于方案预设门槛。"
+    elif n < MIN_COMPATIBLE_DRAWS_FLOOR:
+        code = "INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT"
+        reason = "方案兼容比例已达标，但有效兼容抽样数 < 5，不足非退化分位数输出底线。"
+    else:
+        code = reason = None
+    diagnostics.update(compatibility_gate_status="blocked" if code else "passed",
+                       gate_reason_code=code, gate_reason=reason)
+    _safe_public(diagnostics)
+    if code:
+        exc = GateBlockedError(code, reason)
+        exc.diagnostics = diagnostics
+        raise exc
+    return {key: corrected[key][keep] for key in COUNT_NAMES}, diagnostics
