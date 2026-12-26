@@ -460,7 +460,8 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                 completed = service.runner.run_outcome_misclassification_qba(_fast_s3(), wait=True)
                 rid = completed["run_id"]
 
-                # HTTPS client: cross-scheme http://testserver MUST be rejected; https://testserver[:443] accepted.
+                # HTTPS client: cross-scheme http://testserver MUST be rejected (even with spoofed X-Forwarded-Proto);
+                # https://testserver[:443] accepted.
                 with TestClient(service.app, base_url="https://testserver") as https_client:
                     cross_scheme = https_client.post(
                         f"/api/v1/tte/runs/{rid}/cancel",
@@ -469,6 +470,30 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                     self.assertEqual(cross_scheme.status_code, 400, cross_scheme.text)
                     self.assertEqual(cross_scheme.json()["code"], "ORIGIN_MISMATCH")
 
+                    # Blocking 1 (Round-2): spoofed X-Forwarded-Proto header MUST NEVER bypass scheme check,
+                    # even if EMULATRX_TRUST_X_FORWARDED_PROTO=1 is set in env.
+                    with mock.patch.dict(os.environ, {"EMULATRX_TRUST_X_FORWARDED_PROTO": "1"}):
+                        spoofed_xfp = https_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Origin": "http://testserver", "X-Forwarded-Proto": "http"},
+                        )
+                        self.assertEqual(spoofed_xfp.status_code, 400, spoofed_xfp.text)
+                        self.assertEqual(spoofed_xfp.json()["code"], "ORIGIN_MISMATCH")
+
+                    # Non-blocking 1 (Round-2): malformed IPv6 / port Origins MUST return deterministic 400 ORIGIN_MISMATCH (never 500).
+                    for malformed_origin in (
+                        "https://[broken",
+                        "https://[::1:443",
+                        "https://testserver:999999",
+                        "https://testserver:abc",
+                    ):
+                        malformed = https_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Origin": malformed_origin},
+                        )
+                        self.assertEqual(malformed.status_code, 400, (malformed_origin, malformed.text))
+                        self.assertEqual(malformed.json()["code"], "ORIGIN_MISMATCH")
+
                     for valid_origin in ("https://testserver", "https://testserver:443"):
                         ok = https_client.post(
                             f"/api/v1/tte/runs/{rid}/cancel",
@@ -476,7 +501,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         )
                         self.assertEqual(ok.status_code, 202, ok.text)
 
-                # HTTP client: cross-scheme https://testserver, wrong port, and null origin MUST be rejected.
+                # HTTP client: cross-scheme https://testserver, wrong port, malformed IPv6, and null origin MUST be rejected.
                 service = importlib.reload(app)
                 with TestClient(service.app, base_url="http://testserver") as http_client:
                     for bad_origin in (
@@ -484,6 +509,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         "http://testserver:8080",
                         "null",
                         "http://testserver/evil",
+                        "https://[broken",
                     ):
                         bad = http_client.post(
                             f"/api/v1/tte/runs/{rid}/cancel",
@@ -492,26 +518,20 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         self.assertEqual(bad.status_code, 400, (bad_origin, bad.text))
                         self.assertEqual(bad.json()["code"], "ORIGIN_MISMATCH")
 
+                    with mock.patch.dict(os.environ, {"EMULATRX_TRUST_X_FORWARDED_PROTO": "1"}):
+                        spoofed_https = http_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "https://testserver"},
+                        )
+                        self.assertEqual(spoofed_https.status_code, 400, spoofed_https.text)
+                        self.assertEqual(spoofed_https.json()["code"], "ORIGIN_MISMATCH")
+
                     for valid_origin in ("http://testserver", "http://testserver:80"):
                         ok = http_client.post(
                             f"/api/v1/tte/runs/{rid}/cancel",
                             headers={**web_auth, "Origin": valid_origin},
                         )
                         self.assertEqual(ok.status_code, 202, ok.text)
-
-                    # Explicit reverse-proxy scheme opt-in
-                    with mock.patch.dict(os.environ, {"EMULATRX_TRUST_X_FORWARDED_PROTO": "1"}):
-                        rej = http_client.post(
-                            f"/api/v1/tte/runs/{rid}/cancel",
-                            headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "http://testserver"},
-                        )
-                        self.assertEqual(rej.status_code, 400, rej.text)
-                        self.assertEqual(rej.json()["code"], "ORIGIN_MISMATCH")
-                        acc = http_client.post(
-                            f"/api/v1/tte/runs/{rid}/cancel",
-                            headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "https://testserver"},
-                        )
-                        self.assertEqual(acc.status_code, 202, acc.text)
 
     def test_syn_gap02_cancel_racing_completion_returns_idempotent_already_terminal(self):
         with tempfile.TemporaryDirectory() as tmpdir:

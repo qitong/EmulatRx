@@ -330,16 +330,24 @@ def _origin_tuple(scheme: str, netloc: str) -> tuple[str, str, int]:
     norm_scheme = str(scheme or "").strip().lower()
     if norm_scheme not in ("http", "https"):
         raise ContractError("ORIGIN_MISMATCH", "request origin scheme is invalid")
-    parsed = urlsplit(f"{norm_scheme}://{netloc}")
-    if parsed.username is not None or parsed.password is not None or not parsed.hostname:
-        raise ContractError("ORIGIN_MISMATCH", "request origin host is invalid")
     try:
+        parsed = urlsplit(f"{norm_scheme}://{netloc}")
+        hostname = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise ContractError("ORIGIN_MISMATCH", "request origin port is invalid") from exc
+        raise ContractError("ORIGIN_MISMATCH", "request origin is malformed") from exc
+    if (
+        parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or not hostname
+    ):
+        raise ContractError("ORIGIN_MISMATCH", "request origin host is invalid")
     if port is None:
         port = 443 if norm_scheme == "https" else 80
-    return (norm_scheme, parsed.hostname.lower(), port)
+    return (norm_scheme, hostname.lower(), port)
 
 
 def _check_same_origin(request):
@@ -349,7 +357,10 @@ def _check_same_origin(request):
     origin_str = origin.strip()
     if not origin_str or origin_str.lower() == "null":
         raise ContractError("ORIGIN_MISMATCH", "request origin does not match host")
-    parsed_origin = urlsplit(origin_str)
+    try:
+        parsed_origin = urlsplit(origin_str)
+    except ValueError as exc:
+        raise ContractError("ORIGIN_MISMATCH", "request origin is malformed") from exc
     if (
         parsed_origin.path not in ("", "/")
         or parsed_origin.query
@@ -359,10 +370,6 @@ def _check_same_origin(request):
     ):
         raise ContractError("ORIGIN_MISMATCH", "request origin is malformed")
     req_scheme = (request.url.scheme or request.scope.get("scheme") or "").strip().lower()
-    if os.environ.get("EMULATRX_TRUST_X_FORWARDED_PROTO") == "1":
-        xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-        if xfp in ("http", "https"):
-            req_scheme = xfp
     req_host = (request.headers.get("host") or request.url.netloc or "").strip()
     if not req_host:
         raise ContractError("ORIGIN_MISMATCH", "request host is missing")
