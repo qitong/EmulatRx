@@ -39,7 +39,8 @@ def validate_design(protocol: dict, declarations: dict) -> tuple[dict, dict, str
     if not isinstance(protocol, dict):
         raise ContractError("INVALID_DESIGN_PROTOCOL", "protocol must be an object")
     if not isinstance(declarations, dict):
-        raise ContractError("MISSING_DESIGN_DECLARATION", "design_declarations must be an object", extra={"fields": list(DECLARATION_FIELDS)})
+        raise ContractError("MISSING_DESIGN_DECLARATION", "design_declarations must be an object",
+                            extra={"fields": [f"design_declarations.{name}" for name in DECLARATION_FIELDS]})
     missing = [name for name in DECLARATION_FIELDS if not isinstance(declarations.get(name), str) or not declarations[name].strip()]
     if missing:
         raise ContractError(

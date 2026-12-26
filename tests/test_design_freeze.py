@@ -57,6 +57,12 @@ class DesignFreezeTests(unittest.TestCase):
         self.fail("frozen synthetic run did not finish")
 
     def test_missing_design_declarations_and_postbaseline_eligibility_leave_no_freeze(self):
+        with self.assertRaises(ContractError) as absent:
+            preflight(self.runner, {"design_id": "SYN-DESIGN-01", "protocol": STATIC, "seed": 42, "cases": 500})
+        self.assertEqual(absent.exception.extra["fields"],
+                         [f"design_declarations.{name}" for name in (
+                             "target_trial_selection_rationale", "target_trial_itt", "target_trial_pp",
+                             "emulated_trial_itt", "emulated_trial_pp")])
         for field in ("target_trial_selection_rationale", "target_trial_itt", "target_trial_pp",
                       "emulated_trial_itt", "emulated_trial_pp"):
             with self.subTest(field=field):
