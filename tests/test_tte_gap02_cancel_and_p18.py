@@ -200,11 +200,25 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                                 self.assertTrue(cancel_resp.json()["cancel_requested"])
 
                                 terminal = self._wait_terminal(runner, run_id, timeout=10.0)
-                                release.set()
                                 self.assertEqual(
                                     (terminal["state"], terminal["stage"], terminal.get("error_code")),
                                     ("failed", "cancelled", "RUN_CANCELLED"),
                                 )
+                                # Blocking 1: while worker has not yet exited, slot MUST stay occupied (no oversubscription).
+                                self.assertFalse(
+                                    runner._slot.acquire(blocking=False),
+                                    f"{label} released concurrency slot before worker exited on cancel",
+                                )
+                                still_busy = client.post(
+                                    "/api/v1/tte/misclassification-qba",
+                                    headers=web_auth,
+                                    json={"protocol": _fast_s3()},
+                                )
+                                self.assertEqual(still_busy.status_code, 429, still_busy.text)
+                                self.assertEqual(still_busy.json()["code"], "BUSY")
+
+                                # Once worker actually exits, slot is freed exactly once.
+                                release.set()
                                 self.assertIsNone(terminal["gate_status"])
                                 self.assertTrue(terminal["finished_utc"])
                                 self.assertEqual([p.name for p in runner._path(run_id).iterdir()], ["status.json"])
@@ -217,7 +231,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
 
                                 self._assert_slot_available(runner)
 
-                    # Timeout recovery on L4 & S3
+                    # Timeout recovery on L4 & S3 (including strict non-oversubscription before worker exit)
                     for label, url, payload, patch_target in specs[2:]:
                         with self.subTest(timeout_engine=label):
                             entered = threading.Event()
@@ -228,18 +242,31 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                                 release.wait(15.0)
                                 raise RuntimeError("still sleeping")
 
-                            with mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 0.25), \
+                            with mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 0.2), \
                                  mock.patch(patch_target, side_effect=slow_engine):
                                 started = client.post(url, headers=web_auth, json=payload)
                                 self.assertEqual(started.status_code, 202)
                                 run_id = started.json()["run_id"]
                                 self.assertTrue(entered.wait(5.0))
                                 terminal = self._wait_terminal(runner, run_id, timeout=10.0)
-                                release.set()
                                 self.assertEqual(
                                     (terminal["state"], terminal["stage"], terminal.get("error_code")),
                                     ("failed", "timed_out", "RUN_TIMEOUT"),
                                 )
+                                # Blocking 1: worker still blocked -> second task MUST be rejected with 429 BUSY.
+                                self.assertFalse(
+                                    runner._slot.acquire(blocking=False),
+                                    f"{label} released concurrency slot before worker exited on timeout",
+                                )
+                                oversub = client.post(
+                                    "/api/v1/tte/misclassification-qba",
+                                    headers=web_auth,
+                                    json={"protocol": _fast_s3()},
+                                )
+                                self.assertEqual(oversub.status_code, 429, oversub.text)
+                                self.assertEqual(oversub.json()["code"], "BUSY")
+
+                                release.set()
                                 self.assertEqual([p.name for p in runner._path(run_id).iterdir()], ["status.json"])
                                 self._assert_slot_available(runner)
 
@@ -421,6 +448,101 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         self.assertEqual(resp.json()["code"], "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY")
                     self.assertEqual(list((root / "runs").rglob("status.json")), [])
 
+    def test_syn_gap02_same_origin_enforces_full_scheme_host_port(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env, _tokens = self._boot_service(root, max_slots=2, slot_wait="0")
+            web_auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
+            with mock.patch.dict(os.environ, env):
+                from emulatrx_preview import app
+
+                service = importlib.reload(app)
+                completed = service.runner.run_outcome_misclassification_qba(_fast_s3(), wait=True)
+                rid = completed["run_id"]
+
+                # HTTPS client: cross-scheme http://testserver MUST be rejected; https://testserver[:443] accepted.
+                with TestClient(service.app, base_url="https://testserver") as https_client:
+                    cross_scheme = https_client.post(
+                        f"/api/v1/tte/runs/{rid}/cancel",
+                        headers={**web_auth, "Origin": "http://testserver"},
+                    )
+                    self.assertEqual(cross_scheme.status_code, 400, cross_scheme.text)
+                    self.assertEqual(cross_scheme.json()["code"], "ORIGIN_MISMATCH")
+
+                    for valid_origin in ("https://testserver", "https://testserver:443"):
+                        ok = https_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Origin": valid_origin},
+                        )
+                        self.assertEqual(ok.status_code, 202, ok.text)
+
+                # HTTP client: cross-scheme https://testserver, wrong port, and null origin MUST be rejected.
+                service = importlib.reload(app)
+                with TestClient(service.app, base_url="http://testserver") as http_client:
+                    for bad_origin in (
+                        "https://testserver",
+                        "http://testserver:8080",
+                        "null",
+                        "http://testserver/evil",
+                    ):
+                        bad = http_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Origin": bad_origin},
+                        )
+                        self.assertEqual(bad.status_code, 400, (bad_origin, bad.text))
+                        self.assertEqual(bad.json()["code"], "ORIGIN_MISMATCH")
+
+                    for valid_origin in ("http://testserver", "http://testserver:80"):
+                        ok = http_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Origin": valid_origin},
+                        )
+                        self.assertEqual(ok.status_code, 202, ok.text)
+
+                    # Explicit reverse-proxy scheme opt-in
+                    with mock.patch.dict(os.environ, {"EMULATRX_TRUST_X_FORWARDED_PROTO": "1"}):
+                        rej = http_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "http://testserver"},
+                        )
+                        self.assertEqual(rej.status_code, 400, rej.text)
+                        self.assertEqual(rej.json()["code"], "ORIGIN_MISMATCH")
+                        acc = http_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "https://testserver"},
+                        )
+                        self.assertEqual(acc.status_code, 202, acc.text)
+
+    def test_syn_gap02_cancel_racing_completion_returns_idempotent_already_terminal(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner = TTERunner(Path(tmpdir) / "runs")
+            done = runner.run_outcome_misclassification_qba(_fast_s3(), wait=True)
+            rid = done["run_id"]
+            real_status = runner._status
+            calls = {"n": 0}
+
+            def racing_status(path: Path):
+                calls["n"] += 1
+                actual = real_status(path)
+                if calls["n"] == 1:
+                    # Simulate reading in-flight status right before worker finalizes and removes event.
+                    return dict(actual, state="running", stage="running")
+                return actual
+
+            with mock.patch.object(runner, "_status", side_effect=racing_status):
+                resp = runner.cancel_synthetic(rid)
+            self.assertTrue(resp["already_terminal"])
+            self.assertEqual(resp["state"], "completed")
+            self.assertFalse(resp["cancel_requested"])
+
+            # Genuine orphan (persists as running on disk with no active event) still raises RUN_CANCEL_UNAVAILABLE.
+            orphan_path = runner._path(rid)
+            orphan_st = dict(real_status(orphan_path), state="running", stage="running")
+            runner._write_status(orphan_path, orphan_st)
+            with self.assertRaises(ContractError) as exc_cm:
+                runner.cancel_synthetic(rid)
+            self.assertEqual(exc_cm.exception.code, "RUN_CANCEL_UNAVAILABLE")
+
 
 class SyntheticGap02WebUITests(unittest.TestCase):
     """Web wizard cancel button rendering and JS async cancel flows (L2/L3/L4 + S3)."""
@@ -552,6 +674,205 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
   if (!els['w4-s3-error'].textContent.includes('RUN_CANCELLED')) throw Error('S3 RUN_CANCELLED message missing');
   if (!els['btn-cancel-w4-s3'].classList.contains('hidden')) throw Error('S3 cancel button remained visible after cancel');
   if (els['btn-run-w4-s3'].disabled) throw Error('S3 run button remained disabled after cancel');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [
+                "node",
+                "-e",
+                script,
+                str(ROOT / "emulatrx_preview/wizard_longitudinal_ui.js"),
+                str(ROOT / "emulatrx_preview/wizard_misclassification_ui.js"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS race condition tests")
+    def test_js_wizard_cancel_races_before_202_and_late_stale_cancel_response(self):
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+function makeEl(initialVal) {
+  const classes = new Set();
+  return {
+    value: initialVal ?? '',
+    checked: false,
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    classList: {
+      toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); }
+    },
+    setAttribute() {}
+  };
+}
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const els = {
+  'l4-followup': makeEl('3'), 'l4-kind': makeEl('continuous'), 'l4-lag': makeEl('1'),
+  'l4-operator': makeEl('>='), 'l4-threshold': makeEl('0.5'), 'l4-calibration': makeEl('0.1'),
+  'l4-max-ipw': makeEl('50'), 'l4-seed': makeEl('42'), 'l4-cases': makeEl('500'),
+  'btn-run-longitudinal': makeEl(''), 'btn-cancel-longitudinal': makeEl(''),
+  'longitudinal-status': makeEl(''), 'longitudinal-error': makeEl(''), 'longitudinal-result': makeEl(''),
+  'w4-qba-grid': makeEl('{"se_treated":[0.9],"se_control":[0.9],"sp_treated":[0.95],"sp_control":[0.95]}'),
+  'w4-pba-priors': makeEl('{"se_treated":{"family":"beta","alpha":90,"beta":10},"se_control":{"family":"beta","alpha":90,"beta":10},"sp_treated":{"family":"beta","alpha":95,"beta":5},"sp_control":{"family":"beta","alpha":95,"beta":5}}'),
+  'w4-correlation': makeEl('non_differential'), 'w4-min-compatible': makeEl('0.5'),
+  'w4-mc': makeEl('1000'), 'w4-seed': makeEl('20261217'), 'w4-upstream-run-id': makeEl(''),
+  'btn-run-w4-s3': makeEl(''), 'btn-cancel-w4-s3': makeEl(''),
+  'w4-s3-status': makeEl(''), 'w4-s3-error': makeEl(''), 'w4-s3-result': makeEl('')
+};
+els['btn-cancel-longitudinal'].classList.toggle('hidden', true);
+els['btn-cancel-w4-s3'].classList.toggle('hidden', true);
+
+let handler = null;
+const context = {
+  STATE: { mode: 'simulated_cohort', simDesignMode: 'ltmle', currentStep: 4, longitudinalResult: null },
+  BOOT: { wizard_ccw_enabled: false, wizard_longitudinal_enabled: true, wizard_misclassification_enabled: true },
+  document: { getElementById: id => els[id] || null, querySelector: () => null },
+  fetch: (url, opts) => handler(url, opts),
+  AbortController,
+  encodeURIComponent,
+  setTimeout: (fn) => { Promise.resolve().then(fn); return 0; },
+  escHtml: s => s,
+  goStep: n => { context.STATE.currentStep = n; },
+  invalidateDownstream: () => {},
+  syncCcwPanelsVisibility: () => {},
+  switchSimDesignMode: () => {},
+  showError: () => {},
+  isCcwActive: () => false,
+  setStep4Locked: () => {},
+  setStep5Enabled: () => {},
+  preflightFreshPassed: () => false,
+  renderStudyTimeline: () => {},
+  renderSummaryChips: () => {}
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
+
+(async () => {
+  // Race 1 (L4): click Cancel BEFORE 202 returns run_id -> must NOT lose run_id and MUST POST /cancel!
+  const l4Submit = deferred();
+  const l4CancelCalls = [];
+  handler = async (url) => {
+    if (url.endsWith('/ltmle/run-synthetic?async=1')) return l4Submit.promise;
+    if (url === '/api/v1/tte/runs/l4_pre202/cancel') {
+      l4CancelCalls.push(url);
+      return { ok: true, status: 202, json: async () => ({ run_id: 'l4_pre202', cancel_requested: true, already_terminal: false, state: 'running' }) };
+    }
+    if (url === '/api/v1/tte/wizard-longitudinal/ltmle/runs/l4_pre202') {
+      return { ok: true, status: 200, json: async () => ({ run_id: 'l4_pre202', state: 'failed', stage: 'cancelled', error_code: 'RUN_CANCELLED' }) };
+    }
+    throw Error('Unexpected L4 Race 1 fetch: ' + url);
+  };
+  const l4RunPromise = context.runWizardLongitudinal();
+  await Promise.resolve();
+  await context.cancelActiveLongitudinalRun();
+  l4Submit.resolve({ ok: true, status: 202, json: async () => ({ run_id: 'l4_pre202', state: 'queued', status_url: '/api/v1/tte/wizard-longitudinal/ltmle/runs/l4_pre202' }) });
+  await l4RunPromise;
+  if (l4CancelCalls.length !== 1) throw Error('L4 Race 1: cancel was not dispatched after 202 arrived');
+  if (!els['longitudinal-error'].textContent.includes('RUN_CANCELLED')) throw Error('L4 Race 1: missing RUN_CANCELLED');
+
+  // Race 1 (S3): click Cancel BEFORE 202 returns run_id -> must POST /cancel after 202!
+  const s3Submit = deferred();
+  const s3CancelCalls = [];
+  handler = async (url) => {
+    if (url.endsWith('/wizard-misclassification/run-synthetic?async=1')) return s3Submit.promise;
+    if (url === '/api/v1/tte/runs/s3_pre202/cancel') {
+      s3CancelCalls.push(url);
+      return { ok: true, status: 202, json: async () => ({ run_id: 's3_pre202', cancel_requested: true, already_terminal: false, state: 'running' }) };
+    }
+    if (url === '/api/v1/tte/wizard-misclassification/runs/s3_pre202') {
+      return { ok: true, status: 200, json: async () => ({ run_id: 's3_pre202', state: 'failed', stage: 'cancelled', error_code: 'RUN_CANCELLED' }) };
+    }
+    throw Error('Unexpected S3 Race 1 fetch: ' + url);
+  };
+  const s3RunPromise = context.runWizardMisclassification();
+  await Promise.resolve();
+  await context.cancelActiveW4S3Run();
+  s3Submit.resolve({ ok: true, status: 202, json: async () => ({ run_id: 's3_pre202', state: 'queued', status_url: '/api/v1/tte/wizard-misclassification/runs/s3_pre202' }) });
+  await s3RunPromise;
+  if (s3CancelCalls.length !== 1) throw Error('S3 Race 1: cancel was not dispatched after 202 arrived');
+  if (!els['w4-s3-error'].textContent.includes('RUN_CANCELLED')) throw Error('S3 Race 1: missing RUN_CANCELLED');
+
+  // Race 2 (L4 & S3): stale cancel response from old run arrives LATE after new run started -> must NOT clobber new run!
+  const staleL4Cancel = deferred();
+  const newL4Poll = deferred();
+  let l4SubmitCount = 0;
+  handler = async (url) => {
+    if (url.endsWith('/ltmle/run-synthetic?async=1')) {
+      l4SubmitCount += 1;
+      const rid = l4SubmitCount === 1 ? 'l4_old' : 'l4_new';
+      return { ok: true, status: 202, json: async () => ({ run_id: rid, state: 'queued', status_url: '/api/v1/tte/wizard-longitudinal/ltmle/runs/' + rid }) };
+    }
+    if (url === '/api/v1/tte/runs/l4_old/cancel') return staleL4Cancel.promise;
+    if (url === '/api/v1/tte/wizard-longitudinal/ltmle/runs/l4_old') {
+      return { ok: true, status: 200, json: async () => ({ run_id: 'l4_old', state: 'running' }) };
+    }
+    if (url === '/api/v1/tte/wizard-longitudinal/ltmle/runs/l4_new') return newL4Poll.promise;
+    if (url === '/api/v1/tte/runs/l4_new/cancel') {
+      return { ok: false, status: 500, json: async () => ({ error: 'HTTP 500 transient' }) };
+    }
+    throw Error('Unexpected L4 Race 2 fetch: ' + url);
+  };
+  const oldL4Promise = context.runWizardLongitudinal();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  const staleCancelPromise = context.cancelActiveLongitudinalRun();
+  const newL4Promise = context.runWizardLongitudinal();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  staleL4Cancel.resolve({ ok: true, status: 202, json: async () => ({ run_id: 'l4_old', already_terminal: true, state: 'completed' }) });
+  await staleCancelPromise;
+  if (!els['btn-run-longitudinal'].disabled) throw Error('L4 Race 2: stale cancel re-enabled run button during new run');
+  if (els['btn-cancel-longitudinal'].classList.contains('hidden')) throw Error('L4 Race 2: stale cancel hid cancel button during new run');
+
+  // Recoverable non-2xx cancel error on l4_new re-enables cancel button
+  await context.cancelActiveLongitudinalRun();
+  if (els['btn-cancel-longitudinal'].disabled) throw Error('L4 Error recovery: cancel button stayed disabled after 500');
+  if (!els['longitudinal-error'].textContent.includes('500')) throw Error('L4 Error recovery: missing error feedback');
+
+  newL4Poll.resolve({ ok: true, status: 200, json: async () => ({ run_id: 'l4_new', state: 'failed', stage: 'cancelled', error_code: 'RUN_CANCELLED' }) });
+  await Promise.all([oldL4Promise, newL4Promise]);
+
+  // Same Race 2 for S3
+  const staleS3Cancel = deferred();
+  const newS3Poll = deferred();
+  let s3SubmitCount = 0;
+  handler = async (url) => {
+    if (url.endsWith('/wizard-misclassification/run-synthetic?async=1')) {
+      s3SubmitCount += 1;
+      const rid = s3SubmitCount === 1 ? 's3_old' : 's3_new';
+      return { ok: true, status: 202, json: async () => ({ run_id: rid, state: 'queued', status_url: '/api/v1/tte/wizard-misclassification/runs/' + rid }) };
+    }
+    if (url === '/api/v1/tte/runs/s3_old/cancel') return staleS3Cancel.promise;
+    if (url === '/api/v1/tte/wizard-misclassification/runs/s3_old') {
+      return { ok: true, status: 200, json: async () => ({ run_id: 's3_old', state: 'running' }) };
+    }
+    if (url === '/api/v1/tte/wizard-misclassification/runs/s3_new') return newS3Poll.promise;
+    if (url === '/api/v1/tte/runs/s3_new/cancel') throw new Error('offline');
+    throw Error('Unexpected S3 Race 2 fetch: ' + url);
+  };
+  const oldS3Promise = context.runWizardMisclassification();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  const staleS3CancelPromise = context.cancelActiveW4S3Run();
+  const newS3Promise = context.runWizardMisclassification();
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  staleS3Cancel.resolve({ ok: true, status: 202, json: async () => ({ run_id: 's3_old', already_terminal: true, state: 'completed' }) });
+  await staleS3CancelPromise;
+  if (!els['btn-run-w4-s3'].disabled) throw Error('S3 Race 2: stale cancel re-enabled run button during new run');
+  if (els['btn-cancel-w4-s3'].classList.contains('hidden')) throw Error('S3 Race 2: stale cancel hid cancel button during new run');
+
+  // Network error on S3 cancel re-enables cancel button
+  await context.cancelActiveW4S3Run();
+  if (els['btn-cancel-w4-s3'].disabled) throw Error('S3 Error recovery: cancel button stayed disabled after network error');
+
+  newS3Poll.resolve({ ok: true, status: 200, json: async () => ({ run_id: 's3_new', state: 'failed', stage: 'cancelled', error_code: 'RUN_CANCELLED' }) });
+  await Promise.all([oldS3Promise, newS3Promise]);
 })().catch(err => { console.error(err); process.exit(1); });
 """
         proc = subprocess.run(
@@ -706,6 +1027,102 @@ class EmxP18EngineResilienceTests(unittest.TestCase):
                     self.assertIn("max-width:100%", svg)
                     self.assertIn("height:auto", svg)
                     self.assertNotRegex(svg, r'<svg[^>]*\bwidth="\d+"')
+
+    def test_syn_gap02_svg_max_followup_k24_vertices_strictly_within_viewbox(self):
+        """Blocking 4: K=24 (max legal follow-up periods) polyline points stay strictly inside viewBox."""
+
+        def assert_all_polylines_in_bounds(svg_text: str, expected_points: int) -> None:
+            vb = re.search(r'viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"', svg_text)
+            self.assertIsNotNone(vb, svg_text[:200])
+            vw, vh = float(vb.group(1)), float(vb.group(2))
+            polylines = re.findall(r'points="([^"]+)"', svg_text)
+            self.assertTrue(polylines, "expected at least one polyline")
+            for pts_str in polylines:
+                pairs = [tuple(float(v) for v in p.split(",")) for p in pts_str.strip().split()]
+                self.assertEqual(len(pairs), expected_points)
+                for x, y in pairs:
+                    self.assertGreaterEqual(x, 0.0)
+                    self.assertLessEqual(x, vw)
+                    self.assertGreaterEqual(y, 0.0)
+                    self.assertLessEqual(y, vh)
+
+        curve_24 = [round(0.01 + 0.03 * j, 4) for j in range(24)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # L3 g-formula K=24
+            gf_proto = copy.deepcopy(_fast_gformula())
+            gf_proto["followup_periods"] = 24
+            gf_p = root / "gf24.json"
+            gf_c = root / "gf24.csv"
+            gf_p.write_text(json.dumps(gf_proto), encoding="utf-8")
+            gf_c.write_text("subject_id,period,treatment,event,censored,baseline_risk,biomarker\nSYN-000001,0,0,0,0,0,0.5\n", encoding="utf-8")
+            mock_gf = {
+                "status": "passed", "gate_status": "passed",
+                "natural_course": [{"time": k + 1, "observed_cif": curve_24[k], "predicted_cif": curve_24[k], "absolute_residual": 0.0, "standardized_residual": 0.0} for k in range(24)],
+                "period_diagnostics": {"period_treatment_cells": [], "n_unique_subjects": 500, "n_period_rows": 5000},
+                "primary_time": 24,
+                "comparison_tiers": {
+                    "tier_1_naive_baseline": {"always_treat_risk": 0.4, "never_treat_risk": 0.5, "risk_difference": -0.1},
+                    "tier_2_conventional_time_varying": {"always_treat_risk": 0.42, "never_treat_risk": 0.5, "risk_difference": -0.08},
+                },
+                "estimates": {
+                    "always": {"cif_curve": curve_24, "risk": curve_24[-1], "risk_difference": -0.05, "risk_ratio": 0.9, "bootstrap_95_ci": {"risk_difference": [-0.1, 0.0]}},
+                    "never": {"cif_curve": [min(0.95, v + 0.05) for v in curve_24], "risk": min(0.95, curve_24[-1] + 0.05), "risk_difference": 0.0, "risk_ratio": 1.0, "bootstrap_95_ci": {"risk_difference": [0.0, 0.0]}},
+                },
+            }
+            with mock.patch("emulatrx_tte.gformula.read_gformula_cohort", return_value=[]), \
+                 mock.patch("emulatrx_tte.gformula.analyze_gformula", return_value=mock_gf):
+                run_gformula(gf_p, gf_c, root / "gf24_out")
+            assert_all_polylines_in_bounds((root / "gf24_out" / "gformula_cif_curves.svg").read_text(encoding="utf-8"), 24)
+
+            # L4 LTMLE K=24
+            lt_proto = copy.deepcopy(_fast_ltmle())
+            lt_proto["followup_periods"] = 24
+            lt_p = root / "lt24.json"
+            lt_c = root / "lt24.csv"
+            lt_p.write_text(json.dumps(lt_proto), encoding="utf-8")
+            lt_c.write_text("subject_id,period,treatment,event,censored,baseline_risk,biomarker\nSYN-000001,0,0,0,0,0,0.5\n", encoding="utf-8")
+            mock_lt = {
+                "diagnostics": {
+                    "gate_status": "passed",
+                    "support_diagnostics": {"always": {"followers_per_period": [100] * 24, "min_period_ess": 50.0, "minimum_conditional_adherence_probability": 0.2, "max_observed_cumulative_ipw": 5.0}},
+                    "period_diagnostics": {"period_treatment_cells": [], "n_unique_subjects": 500, "n_period_rows": 5000},
+                    "gformula_cif_curves": {"always": curve_24, "never": [min(0.95, v + 0.05) for v in curve_24]},
+                    "gformula_vs_ltmle_contrast": {},
+                    "limitations": [],
+                },
+                "estimates": {
+                    "always": {"cif_curve": curve_24, "risk": curve_24[-1], "eic_se": 0.01, "eic_mean": 0.0, "eic_ci_95": [0.68, 0.72], "cluster_bootstrap_ci_95": {"risk": [0.68, 0.72]}, "risk_difference": -0.05, "risk_ratio": 0.9},
+                    "never": {"cif_curve": [min(0.95, v + 0.05) for v in curve_24], "risk": min(0.95, curve_24[-1] + 0.05), "eic_se": 0.01, "eic_mean": 0.0, "eic_ci_95": [0.73, 0.77], "cluster_bootstrap_ci_95": {"risk": [0.73, 0.77]}, "risk_difference": 0.0, "risk_ratio": 1.0},
+                },
+            }
+            with mock.patch("emulatrx_tte.ltmle.read_ltmle_cohort", return_value=[]), \
+                 mock.patch("emulatrx_tte.ltmle.analyze_ltmle", return_value=mock_lt):
+                run_ltmle(lt_p, lt_c, root / "lt24_out")
+            assert_all_polylines_in_bounds((root / "lt24_out" / "ltmle_vs_gformula_cif.svg").read_text(encoding="utf-8"), 24)
+
+            # L2 sequential trials K=24
+            sq_proto = copy.deepcopy(SEQUENTIAL)
+            sq_proto["trial_followup_periods"] = 24
+            sq_p = root / "sq24.json"
+            sq_c = root / "sq24.csv"
+            sq_p.write_text(json.dumps(sq_proto), encoding="utf-8")
+            sq_c.write_text("subject_id,period,treatment,event,censored,baseline_risk\nSYN-000001,0,0,0,0,0\n", encoding="utf-8")
+            mock_sq = {
+                "cif_by_arm": {"0": curve_24, "1": [max(0.0, v - 0.01) for v in curve_24]},
+                "risk_difference": -0.01, "risk_ratio": 0.98, "risk_difference_ci95": [-0.05, 0.03],
+                "unclustered_person_trial_se_rd": 0.01, "clustered_sandwich_se_rd": 0.02,
+                "n_unique_subjects": 500, "n_person_trials": 1000,
+                "surveillance_diagnostics": {"warning": False},
+                "comparison_tiers": {
+                    "tier_1": {"naive_ever_vs_never_primary_event_risk": {"0": 0.5, "1": 0.48}, "single_origin_m0": {"risk_difference": -0.01}},
+                    "tier_2": {}, "tier_3": {},
+                },
+            }
+            with mock.patch("emulatrx_tte.sequential_trials.read_person_period", return_value=[]), \
+                 mock.patch("emulatrx_tte.sequential_trials._estimate", return_value=mock_sq):
+                run_sequential(sq_p, sq_c, root / "sq24_out")
+            assert_all_polylines_in_bounds((root / "sq24_out" / "sequential_cif_comparison.svg").read_text(encoding="utf-8"), 24)
 
 
 if __name__ == "__main__":

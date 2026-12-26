@@ -3362,6 +3362,7 @@ class TTERunner:
             error_msg: str,
             *,
             exc_to_raise: BaseException | None = None,
+            clear_cancel_registry: bool = True,
         ) -> None:
             nonlocal finalized, terminal_result, terminal_error
             with self._tenant_lock(ns, shared=False):
@@ -3381,8 +3382,9 @@ class TTERunner:
                             finished_utc=self._monotonic_terminal_utc_iso(status),
                         )
                         self._write_status(dest, failed_status)
-                        self._synthetic_cancel_events.pop(run_id, None)
-                        self._synthetic_cancel_namespaces.pop(run_id, None)
+                        if clear_cancel_registry:
+                            self._synthetic_cancel_events.pop(run_id, None)
+                            self._synthetic_cancel_namespaces.pop(run_id, None)
                         terminal_result = failed_status
                         if exc_to_raise is not None:
                             terminal_error = exc_to_raise
@@ -3458,18 +3460,27 @@ class TTERunner:
                 if cancel_event.is_set():
                     done_event.wait(timeout=0.15)
                     if not done_event.is_set():
-                        _mark_failed("cancelled", "RUN_CANCELLED", "运行已取消。")
-                        release_slot_once()
+                        # Mark terminal cancelled status promptly while keeping the slot
+                        # and cancel registry occupied until worker() truly exits in finally.
+                        _mark_failed(
+                            "cancelled",
+                            "RUN_CANCELLED",
+                            "运行已取消。",
+                            clear_cancel_registry=False,
+                        )
                     return
                 if time.monotonic() >= deadline:
+                    cancel_event.set()
                     done_event.wait(timeout=0.15)
                     if not done_event.is_set():
+                        # Mark terminal timeout status promptly while keeping the slot
+                        # and cancel registry occupied until worker() truly exits in finally.
                         _mark_failed(
                             "timed_out",
                             "RUN_TIMEOUT",
                             f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
+                            clear_cancel_registry=False,
                         )
-                        release_slot_once()
                     return
 
         ctx_worker = contextvars.copy_context()
@@ -4835,20 +4846,24 @@ class TTERunner:
                 status = verify_synthetic_run_dir(path)
             else:
                 status = self._status(path)
-        if str(status.get("user_namespace") or "default") != ns:
-            raise ContractError("RUN_NOT_FOUND", "run not found")
-        effective_mode = status.get("source_mode") or status.get("project_mode")
-        if effective_mode != SOURCE_MODE_SYNTHETIC_ONLY:
-            raise ContractError("RUN_CANCEL_UNSUPPORTED", "only synthetic_only runs can be cancelled")
-        with self._synthetic_cancel_lock:
-            event = self._synthetic_cancel_events.get(run_id)
-            event_ns = self._synthetic_cancel_namespaces.get(run_id)
-            if event is not None and event_ns not in (None, ns):
+            if str(status.get("user_namespace") or "default") != ns:
                 raise ContractError("RUN_NOT_FOUND", "run not found")
-            if event is not None:
-                event.set()
-        state = status.get("state")
-        in_flight = state in ("queued", "running", "adopting")
+            effective_mode = status.get("source_mode") or status.get("project_mode")
+            if effective_mode != SOURCE_MODE_SYNTHETIC_ONLY:
+                raise ContractError("RUN_CANCEL_UNSUPPORTED", "only synthetic_only runs can be cancelled")
+            with self._synthetic_cancel_lock:
+                event = self._synthetic_cancel_events.get(run_id)
+                event_ns = self._synthetic_cancel_namespaces.get(run_id)
+                if event is not None and event_ns not in (None, ns):
+                    raise ContractError("RUN_NOT_FOUND", "run not found")
+                if event is not None:
+                    event.set()
+            state = status.get("state")
+            in_flight = state in ("queued", "running", "adopting")
+            if event is None and in_flight:
+                status = verify_synthetic_run_dir(path) if is_synthetic_instance_only() else self._status(path)
+                state = status.get("state")
+                in_flight = state in ("queued", "running", "adopting")
         if event is None and in_flight:
             raise ContractError("RUN_CANCEL_UNAVAILABLE", "run is not active in this process")
         already_cancelled = (state == "failed" and status.get("error_code") == "RUN_CANCELLED")

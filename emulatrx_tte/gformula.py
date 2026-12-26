@@ -449,8 +449,9 @@ def run_gformula(protocol_path,cohort_path,out):
         paths=[]
         palette=['#167d9d','#d66a39','#7265a7','#34835d']
         for i,(name,item) in enumerate(result['estimates'].items()):
-            coords=' '.join(f'{40+80*j},{180-140*v:.3f}' for j,v in enumerate(item['cif_curve']))
-            paths.append(f'<polyline fill="none" stroke="{palette[i]}" stroke-width="2" points="{coords}"/>')
+            vals=item['cif_curve'];denom=max(1,len(vals)-1)
+            coords=' '.join(f'{40.0+320.0*j/denom:.3f},{180.0-140.0*v:.3f}' for j,v in enumerate(vals))
+            paths.append(f'<polyline fill="none" stroke="{palette[i%len(palette)]}" stroke-width="2" points="{coords}"/>')
         svg=_safe_public('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" height="auto" style="max-width:100%;height:auto;display:block">'+''.join(paths)+'</svg>')
     report=_render_gformula_report(result,svg if result['estimates'] is not None else None)
     def _populate(stage: Path) -> None:
