@@ -529,7 +529,7 @@ class SecurityAndCIP02Tests(unittest.TestCase):
 
                 with TestClient(service.app) as client:
                     missing_id = "0" * 32
-                    # Cross-scheme (https://testserver on http://testserver), cross-port, cross-host, null Origin, cross-scheme Referer -> 403 ORIGIN_MISMATCH
+                    # Cross-scheme, cross-port, cross-host, null Origin, malformed Origin/Referer (http://[), and cross-scheme Referer -> 403 ORIGIN_MISMATCH
                     for bad_hdrs in (
                         {"Origin": "https://testserver"},
                         {"Origin": "https://testserver:80"},
@@ -537,7 +537,9 @@ class SecurityAndCIP02Tests(unittest.TestCase):
                         {"Origin": "http://evil.example"},
                         {"Origin": "https://evil.example"},
                         {"Origin": "null"},
+                        {"Origin": "http://["},
                         {"Referer": "https://testserver/dual"},
+                        {"Referer": "http://["},
                     ):
                         with self.subTest(bad_hdrs=bad_hdrs):
                             resp = client.post(
@@ -644,10 +646,47 @@ class SecurityAndCIP02Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"TTE_CI_ORPHAN_TEST_DETECTED.*test_orphan_probe\.py"):
                 tte_ci_shards.assert_no_orphan_test_files(tests_dir=fake_tests, workflows_dir=fake_wf)
 
-            # 2. Non-executing workflow `name:` text, multiline `name: |`, shell comments, and `if: false` MUST NOT satisfy coverage!
-            spoof_wf = fake_wf / "spoof-non-exec.yml"
-            spoof_wf.write_text(
-                """
+            # 2. Each non-executing spoof pattern individually MUST fail closed (step trailing if:false, job trailing if:false, echo-only, heredoc, name/comment)
+            spoof_cases = {
+                "step_trailing_if_false": """
+on: [pull_request]
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          python -m unittest discover -s tests -p test_orphan_probe.py
+        if: false
+""",
+                "job_trailing_if_false": """
+on: [pull_request]
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: python -m unittest discover -s tests -p test_orphan_probe.py
+    if: false
+""",
+                "echo_only_step": """
+on: [pull_request]
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo python -m unittest discover -s tests -p test_orphan_probe.py
+""",
+                "heredoc_body_only": """
+on: [pull_request]
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cat <<'EOF'
+          python -m unittest discover -s tests -p test_orphan_probe.py
+          EOF
+""",
+                "name_comment_and_leading_if_false": """
 name: "unittest discover -s tests -p 'test_orphan_probe.py'"
 on: [pull_request]
 jobs:
@@ -661,19 +700,23 @@ jobs:
         run: |
           # python -m unittest discover -s tests -p 'test_orphan_probe.py'
           echo "commented out"
-      - name: disabled step
+      - name: disabled step before run
         if: false
         run: python -m unittest discover -s tests -p 'test_orphan_probe.py'
-  disabled_job:
+  disabled_job_before_steps:
     if: ${{ false }}
     runs-on: ubuntu-latest
     steps:
       - run: python -m unittest discover -s tests -p 'test_orphan_probe.py'
 """,
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ValueError, r"TTE_CI_ORPHAN_TEST_DETECTED.*test_orphan_probe\.py"):
-                tte_ci_shards.assert_no_orphan_test_files(tests_dir=fake_tests, workflows_dir=fake_wf)
+            }
+            spoof_wf = fake_wf / "spoof-non-exec.yml"
+            for case_name, wf_body in spoof_cases.items():
+                with self.subTest(spoof_case=case_name):
+                    spoof_wf.write_text(wf_body, encoding="utf-8")
+                    self.assertNotIn(("tests", "test_orphan_probe.py"), tte_ci_shards.workflow_test_targets(fake_wf))
+                    with self.assertRaisesRegex(ValueError, r"TTE_CI_ORPHAN_TEST_DETECTED.*test_orphan_probe\.py"):
+                        tte_ci_shards.assert_no_orphan_test_files(tests_dir=fake_tests, workflows_dir=fake_wf)
             with mock.patch.object(tte_ci_shards, "ROOT", fake_root):
                 with self.assertRaisesRegex(ValueError, r"TTE_CI_ORPHAN_TEST_DETECTED.*test_orphan_probe\.py"):
                     tte_ci_shards.discover_ids()

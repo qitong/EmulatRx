@@ -38,7 +38,12 @@ SHARD_COUNT = 4
 _IGNORED_TEST_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache"})
 _BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:(.*)$")
-_DISABLED_IF_RE = re.compile(r"^(?:\$\{\{\s*)?false(?:\s*\}\})?$", re.IGNORECASE)
+_DISABLED_IF_RE = re.compile(r"^(?:\$\{\{\s*)?(?:false|0)(?:\s*\}\})?$", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_.-]+))")
+_PYTHON_VAL_FLAGS = frozenset({"-W", "-X", "-c"})
+_PYTHON_NOARG_FLAGS = frozenset({"-u", "-B", "-E", "-s", "-S", "-O", "-OO", "-I", "-v", "-q", "-P", "-b", "-bb"})
 
 
 def _flatten(suite):
@@ -56,33 +61,34 @@ def _unquote_yaml_scalar(raw: str) -> str:
     return text
 
 
+def _is_statically_disabled_if(raw_value: str) -> bool:
+    unquoted = _unquote_yaml_scalar(raw_value).strip()
+    return unquoted == "" or bool(_DISABLED_IF_RE.match(unquoted))
+
+
 def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
     """Extract ONLY executable `jobs.<job>.steps[*].run` shell scripts from a GitHub Actions workflow YAML.
 
-    Ignores `name:`, `with:`, `env:`, non-`run` block scalars, YAML comments, and `if: false` jobs/steps.
+    Two-phase order-independent structured parser: parses every job and step completely
+    before evaluating job-level and step-level `if:` conditions, stops block scalars
+    precisely at sibling key indentation, and ignores `name:`, `with:`, `env:`, comments,
+    and statically disabled (`if: false` / `if: ${{ false }}`) jobs or steps.
     """
     lines = yaml_text.splitlines()
     n = len(lines)
     idx = 0
     in_jobs = False
     jobs_indent = -1
-    current_job_indent = -1
-    current_job_disabled = False
+    job_indent = -1
+    jobs: list[dict] = []
+    current_job: dict | None = None
     in_steps = False
     steps_indent = -1
     step_item_indent = -1
-    step_disabled = False
-    step_runs: list[str] = []
-    collected: list[str] = []
+    step_key_indent = -1
+    current_step: dict | None = None
 
-    def _flush_step() -> None:
-        nonlocal step_runs, step_disabled
-        if not current_job_disabled and not step_disabled:
-            collected.extend(step_runs)
-        step_runs = []
-        step_disabled = False
-
-    def _consume_block_scalar(start_idx: int, parent_indent: int) -> tuple[str, int]:
+    def _consume_indented_block(start_idx: int, parent_indent: int) -> tuple[str, int]:
         block_lines: list[str] = []
         cursor = start_idx
         while cursor < n:
@@ -116,35 +122,45 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
             if indent == 0 and m_top and m_top.group(1) == "jobs":
                 in_jobs = True
                 jobs_indent = indent
+                job_indent = -1
             elif m_top and _BLOCK_SCALAR_HEADER_RE.match(m_top.group(2).strip()):
-                _, idx = _consume_block_scalar(idx + 1, indent)
+                _, idx = _consume_indented_block(idx + 1, indent)
                 continue
             idx += 1
             continue
 
         if indent <= jobs_indent:
-            _flush_step()
             in_jobs = False
             in_steps = False
-            current_job_indent = -1
-            current_job_disabled = False
+            current_job = None
+            current_step = None
+            step_item_indent = -1
+            step_key_indent = -1
             continue
 
-        if current_job_indent == -1 or indent <= current_job_indent:
-            _flush_step()
+        if job_indent == -1 or indent <= job_indent:
             in_steps = False
+            current_step = None
             step_item_indent = -1
+            step_key_indent = -1
             m_job = _YAML_KEY_RE.match(stripped)
             if m_job:
-                current_job_indent = indent
-                current_job_disabled = False
+                job_indent = indent
+                current_job = {"name": m_job.group(1), "disabled": False, "steps": []}
+                jobs.append(current_job)
             idx += 1
             continue
 
-        if in_steps and indent <= steps_indent and not (indent == steps_indent and stripped.startswith("- ")):
-            _flush_step()
+        if current_job is None:
+            idx += 1
+            continue
+
+        # Leaving `steps:` back to a sibling job-level key (e.g. job-level `if: false` placed AFTER `steps:`)
+        if in_steps and indent <= steps_indent and not (indent == steps_indent and (stripped.startswith("- ") or stripped == "-")):
             in_steps = False
+            current_step = None
             step_item_indent = -1
+            step_key_indent = -1
 
         if not in_steps:
             m_key = _YAML_KEY_RE.match(stripped)
@@ -154,74 +170,160 @@ def _extract_workflow_run_scripts(yaml_text: str) -> list[str]:
                     in_steps = True
                     steps_indent = indent
                     step_item_indent = -1
-                elif key == "if" and _DISABLED_IF_RE.match(_unquote_yaml_scalar(rest)):
-                    current_job_disabled = True
-                elif _BLOCK_SCALAR_HEADER_RE.match(rest):
-                    _, idx = _consume_block_scalar(idx + 1, indent)
+                    step_key_indent = -1
+                    current_step = None
+                elif key == "if":
+                    if _is_statically_disabled_if(rest):
+                        current_job["disabled"] = True
+                elif _BLOCK_SCALAR_HEADER_RE.match(rest) or rest == "":
+                    # Consume block scalars or nested job mappings (env/strategy/defaults/permissions) safely
+                    _, idx = _consume_indented_block(idx + 1, indent)
                     continue
             idx += 1
             continue
 
-        # Inside a job's `steps:` list
-        is_new_step = stripped.startswith("- ") or stripped == "-"
-        if is_new_step and (step_item_indent == -1 or indent == step_item_indent):
-            _flush_step()
+        # Inside `steps:` sequence
+        is_dash = stripped.startswith("- ") or stripped == "-"
+        if is_dash and (step_item_indent == -1 or indent == step_item_indent):
             step_item_indent = indent
+            current_step = {"disabled": False, "runs": []}
+            current_job["steps"].append(current_step)
+            if stripped == "-":
+                step_key_indent = -1
+                idx += 1
+                continue
             after_dash = stripped[1:].lstrip(" ")
-            key_indent = indent + (len(stripped) - len(after_dash)) if after_dash else indent + 2
+            step_key_indent = indent + (len(stripped) - len(after_dash))
             m_step_key = _YAML_KEY_RE.match(after_dash)
             if m_step_key:
                 skey, srest = m_step_key.group(1), m_step_key.group(2).strip()
                 if _BLOCK_SCALAR_HEADER_RE.match(srest):
-                    block_text, idx = _consume_block_scalar(idx + 1, step_item_indent)
+                    # Stop precisely at `step_key_indent` so a trailing sibling `if: false` is NEVER swallowed!
+                    block_text, idx = _consume_indented_block(idx + 1, step_key_indent)
                     if skey == "run":
-                        step_runs.append(block_text)
+                        current_step["runs"].append(block_text)
                     continue
                 if skey == "run" and srest:
-                    step_runs.append(_unquote_yaml_scalar(srest))
-                elif skey == "if" and _DISABLED_IF_RE.match(_unquote_yaml_scalar(srest)):
-                    step_disabled = True
+                    current_step["runs"].append(_unquote_yaml_scalar(srest))
+                elif skey == "if":
+                    if _is_statically_disabled_if(srest):
+                        current_step["disabled"] = True
+                elif srest == "":
+                    _, idx = _consume_indented_block(idx + 1, step_key_indent)
+                    continue
             idx += 1
             continue
 
-        if step_item_indent != -1 and indent > step_item_indent:
-            # Only direct keys of the step mapping (not nested `with:` / `env:` keys)
-            m_sub = _YAML_KEY_RE.match(stripped)
-            if m_sub:
-                skey, srest = m_sub.group(1), m_sub.group(2).strip()
-                is_direct_step_key = indent <= step_item_indent + 4
-                if _BLOCK_SCALAR_HEADER_RE.match(srest):
-                    block_text, idx = _consume_block_scalar(idx + 1, indent)
-                    if is_direct_step_key and skey == "run":
-                        step_runs.append(block_text)
-                    continue
-                if is_direct_step_key and skey == "run" and srest:
-                    step_runs.append(_unquote_yaml_scalar(srest))
-                elif is_direct_step_key and skey == "if" and _DISABLED_IF_RE.match(_unquote_yaml_scalar(srest)):
-                    step_disabled = True
-                elif is_direct_step_key and skey in ("with", "env"):
-                    # Consume nested mapping so nested keys named `run:` inside `with:`/`env:` are ignored
-                    _, idx = _consume_block_scalar(idx + 1, indent)
-                    continue
+        if current_step is not None and step_item_indent != -1 and indent > step_item_indent:
+            if step_key_indent == -1:
+                step_key_indent = indent
+            if indent == step_key_indent:
+                m_sub = _YAML_KEY_RE.match(stripped)
+                if m_sub:
+                    skey, srest = m_sub.group(1), m_sub.group(2).strip()
+                    if _BLOCK_SCALAR_HEADER_RE.match(srest):
+                        block_text, idx = _consume_indented_block(idx + 1, step_key_indent)
+                        if skey == "run":
+                            current_step["runs"].append(block_text)
+                        continue
+                    if skey == "run" and srest:
+                        current_step["runs"].append(_unquote_yaml_scalar(srest))
+                    elif skey == "if":
+                        if _is_statically_disabled_if(srest):
+                            current_step["disabled"] = True
+                    elif srest == "":
+                        _, idx = _consume_indented_block(idx + 1, step_key_indent)
+                        continue
             idx += 1
             continue
 
         idx += 1
 
-    _flush_step()
+    # Phase 2: emit `run` scripts ONLY for enabled jobs and enabled steps (independent of YAML key order)
+    collected: list[str] = []
+    for job in jobs:
+        if job["disabled"]:
+            continue
+        for step in job["steps"]:
+            if step["disabled"]:
+                continue
+            collected.extend(step["runs"])
     return collected
+
+
+def _strip_heredoc_bodies(script: str) -> list[str]:
+    """Return non-heredoc lines from a shell script, skipping embedded heredoc bodies."""
+    out: list[str] = []
+    heredoc_delim: str | None = None
+    strip_tabs = False
+    for raw_line in script.splitlines():
+        if heredoc_delim is not None:
+            candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
+            if candidate.strip() == heredoc_delim:
+                heredoc_delim = None
+                strip_tabs = False
+            continue
+        out.append(raw_line)
+        m_hd = _HEREDOC_START_RE.search(raw_line)
+        if m_hd and not raw_line.lstrip().startswith("#"):
+            heredoc_delim = m_hd.group(1) or m_hd.group(2) or m_hd.group(3)
+            strip_tabs = "<<-" in raw_line
+    return out
+
+
+def _extract_python_unittest_args(tokens: list[str]) -> list[str] | None:
+    """Return tokens after `-m unittest` ONLY if the command actually executes Python `-m unittest`."""
+    pos = 0
+    n = len(tokens)
+    while pos < n and _ENV_ASSIGN_RE.match(tokens[pos]):
+        pos += 1
+    if pos < n and Path(tokens[pos]).name == "env":
+        pos += 1
+        while pos < n and (tokens[pos].startswith("-") or _ENV_ASSIGN_RE.match(tokens[pos])):
+            pos += 1
+    if pos >= n:
+        return None
+    cmd = Path(tokens[pos]).name
+    if cmd == "uv" and pos + 1 < n and tokens[pos + 1] == "run":
+        pos += 2
+        while pos < n and tokens[pos].startswith("-"):
+            flag = tokens[pos]
+            pos += 2 if flag in ("--python", "-p", "--with", "--directory", "-C") else 1
+        if pos >= n:
+            return None
+        cmd = Path(tokens[pos]).name
+    if not _PYTHON_BIN_RE.fullmatch(cmd):
+        return None
+    pos += 1
+    while pos < n:
+        tok = tokens[pos]
+        if tok == "-m":
+            if pos + 1 < n and tokens[pos + 1] == "unittest":
+                return tokens[pos + 2 :]
+            return None
+        if tok in _PYTHON_VAL_FLAGS:
+            if tok == "-c":
+                return None
+            pos += 2
+            continue
+        if tok in _PYTHON_NOARG_FLAGS or (tok.startswith("-") and not tok.startswith("--") and len(tok) > 1 and all(f"-{ch}" in _PYTHON_NOARG_FLAGS for ch in tok[1:])):
+            pos += 1
+            continue
+        return None
+    return None
 
 
 def _parse_unittest_targets_from_script(script: str) -> list[tuple[str, str]]:
     """Extract executable unittest coverage specs ``(kind_or_start_dir, pattern_or_relpath)`` from a shell script."""
     targets: list[tuple[str, str]] = []
-    # Join backslash-continued lines, then split on newlines and shell command separators (`&&`, `||`, `;`)
-    joined = re.sub(r"\\\n", " ", script)
+    # Strip heredoc bodies, then join backslash-continued lines and split on shell command separators
+    clean_text = "\n".join(_strip_heredoc_bodies(script))
+    joined = re.sub(r"\\\n", " ", clean_text)
     for raw_line in joined.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        for segment in re.split(r"\s*(?:&&|\|\||;)\s*", line):
+        for segment in re.split(r"\s*(?:&&|\|\||;|\|)\s*", line):
             seg = segment.strip()
             if not seg or seg.startswith("#") or "unittest" not in seg:
                 continue
@@ -229,13 +331,7 @@ def _parse_unittest_targets_from_script(script: str) -> list[tuple[str, str]]:
                 tokens = shlex.split(seg, comments=True)
             except ValueError:
                 continue
-            try:
-                u_idx = tokens.index("unittest")
-            except ValueError:
-                continue
-            if u_idx == 0 or tokens[u_idx - 1] != "-m":
-                continue
-            rest = tokens[u_idx + 1 :]
+            rest = _extract_python_unittest_args(tokens)
             if not rest:
                 continue
             if rest[0] == "discover":
@@ -268,7 +364,6 @@ def _parse_unittest_targets_from_script(script: str) -> list[tuple[str, str]]:
                         targets.append(("exact", tok[len("tests/") :]))
                     elif tok.startswith("tests."):
                         parts = tok.split(".")[1:]
-                        # Strip class/method suffix if present (module segments are lowercase test_*)
                         mod_parts = []
                         for part in parts:
                             mod_parts.append(part)
