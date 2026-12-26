@@ -523,6 +523,9 @@ def inspect_synthetic_run_dir(
         allowed_partial_roots = {
             "status.json",
             "protocol.json",
+            "normalized_protocol.json",
+            "frozen_design.json",
+            "time_zero.svg",
             "dgp_params.json",
             "target_rct.json",
             "pico.json",
@@ -867,6 +870,38 @@ def verify_volume_blank_or_synthetic(raw_root: str | Path) -> None:
                 )
 
     for entry in root.iterdir():
+        if entry.name == "_design_freeze":
+            if not entry.is_dir() or entry.is_symlink():
+                raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: design freeze store is not a directory")
+            for child in entry.rglob("*"):
+                parts = child.relative_to(entry).parts
+                if child.is_symlink() or (not child.is_dir() and not child.is_file()):
+                    raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: invalid design freeze store entry")
+                if child.is_dir():
+                    valid_dir = (len(parts) == 1 or
+                                 (len(parts) == 2 and parts[1] in ("preflights", "designs", "effects")) or
+                                 (len(parts) == 3 and parts[1] in ("designs", "effects")))
+                    if not valid_dir:
+                        raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: unexpected design freeze directory")
+                if child.is_file():
+                    valid_file = ((len(parts) == 3 and parts[1] == "preflights") or
+                                  (len(parts) == 4 and parts[1] in ("designs", "effects")))
+                    if not valid_file or child.suffix != ".json" or child.stat().st_size > 65536:
+                        raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: invalid design freeze receipt")
+                    try:
+                        value = json.loads(child.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, ValueError) as exc:
+                        raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: unreadable design freeze receipt") from exc
+                    if not isinstance(value, dict):
+                        raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: design freeze receipt must be an object")
+                    if parts[1] == "effects":
+                        if set(value) != {"run_id", "frozen_protocol_sha256", "requested_utc"}:
+                            raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: invalid design effect marker")
+                    else:
+                        proto = value.get("normalized_protocol")
+                        if not isinstance(proto, dict) or proto.get("source_mode", proto.get("project_mode", "synthetic_only")) != "synthetic_only":
+                            raise RuntimeError("SYNTHETIC_VOLUME_CONTAMINATION: non-synthetic design protocol")
+            continue
         if entry.name == "_audit":
             ok_aud, aud_detail = _inspect_zero_pii_audit_dir(entry)
             if not ok_aud:

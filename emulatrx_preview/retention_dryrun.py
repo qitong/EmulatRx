@@ -131,7 +131,7 @@ HARD_PROTECTED_MAX_RUNS_PER_USER = 120
 HARD_PROTECTED_MAX_SESSIONS_PER_USER = 80
 MAX_CLOCK_SKEW_SECONDS = 60
 
-RESERVED_ROOT_NAMES = frozenset({"users", "sessions", "upload_tickets", "_audit"})
+RESERVED_ROOT_NAMES = frozenset({"users", "sessions", "upload_tickets", "_audit", "_design_freeze"})
 RUN_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 SESSION_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 TICKET_STEM_RE = re.compile(r"\A[A-Za-z0-9_-]{8,128}\Z")

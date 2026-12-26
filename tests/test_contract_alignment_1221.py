@@ -41,7 +41,7 @@ def _documented_tools(document: str, html: bool) -> tuple[set[str], set[str]]:
         aliases = section.split("。兼容别名：", 1)[1].split("。</p>", 1)[0]
         return set(re.findall(r"<code>(\w+)</code>", canonical)), set(re.findall(r"<code>(\w+)</code>", aliases))
     section = document.split("## EmulatRx-1221-CONTRACT", 1)[1]
-    canonical = section.split("23 个规范 MCP 工具：", 1)[1].split("。六个兼容别名为", 1)[0]
+    canonical = re.split(r"\d+ 个规范 MCP 工具：", section, maxsplit=1)[1].split("。六个兼容别名为", 1)[0]
     aliases = section.split("。六个兼容别名为", 1)[1].split("。", 1)[0]
     return set(re.findall(r"`(\w+)`", canonical)), set(re.findall(r"`(\w+)`", aliases))
 
@@ -91,7 +91,7 @@ class ContractAlignment1221(unittest.TestCase):
         actual = {tool["name"]: tool for tool in self._mcp("tools/list", {})["result"]["tools"]}
         md_canonical, md_aliases = _documented_tools(MD, False)
         html_canonical, html_aliases = _documented_tools(HTML, True)
-        self.assertEqual((len(md_canonical), len(md_aliases)), (23, 6))
+        self.assertEqual((len(md_canonical), len(md_aliases)), (26, 6))
         self.assertEqual((md_canonical, md_aliases), (html_canonical, html_aliases))
         self.assertEqual(set(actual), md_canonical | md_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}

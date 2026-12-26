@@ -2445,7 +2445,7 @@ def render_executive_dossier_from_run_dir(
     curves = _load_curves_from_run_dir(run_dir, schema=schema_tmp, normalized_protocol=norm_proto_tmp)
 
     artifact_shas: dict[str, str] = {}
-    for rel_cand in _AGGREGATE_AUDIT_ARTIFACTS:
+    for rel_cand in (*_AGGREGATE_AUDIT_ARTIFACTS, "frozen_design.json", "time_zero.svg"):
         f_cand = _first_existing_file(run_dir, (rel_cand,))
         if f_cand is not None:
             artifact_shas[rel_cand] = sha256_file(f_cand)
@@ -2466,7 +2466,7 @@ def render_executive_dossier_from_run_dir(
     code_dirty = man_obj.get("code_dirty") if isinstance(man_obj.get("code_dirty"), bool) else None
     dep_versions = man_obj.get("dependency_versions") if isinstance(man_obj.get("dependency_versions"), dict) else None
 
-    return render_executive_dossier(
+    rendered = render_executive_dossier(
         proto_obj,
         run_id=run_id_val,
         gate_status=gate_status or None,
@@ -2489,6 +2489,19 @@ def render_executive_dossier_from_run_dir(
         confirm_protocol_mismatch=eff_confirm_proto,
         tipping_contour=tip_contour_obj,
     )
+    freeze_file = _first_existing_file(run_dir, ("frozen_design.json",))
+    if freeze_file is not None:
+        from .design_freeze import design_note_html, frozen_digest
+
+        _, freeze_receipt = read_strict_json(freeze_file, max_bytes=65536)
+        if (not isinstance(freeze_receipt, dict) or
+                frozen_digest(freeze_receipt.get("normalized_protocol"), freeze_receipt.get("design_declarations"))
+                != freeze_receipt.get("frozen_protocol_sha256")):
+            raise ContractError("DESIGN_STORE_INVALID", "run frozen design receipt failed integrity check")
+        rendered["html"] = rendered["html"].replace(
+            "</body>", design_note_html(freeze_receipt) + "\n</body>"
+        )
+    return rendered
 
 
 def _atomic_write_file(dest: Path, raw_bytes: bytes) -> None:
