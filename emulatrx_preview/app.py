@@ -46,6 +46,7 @@ from emulatrx_tte.executive_dossier import (
 from emulatrx_tte.cohort_ingest import apply_timeline_window
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from .dualmode_views import render_dualmode_run_view, workbench_home_view
+from .design_freeze import freeze as freeze_synthetic_design, preflight as preflight_synthetic_design, run_frozen as run_frozen_synthetic_design
 from .isolation_guard import (
     is_retention_dry_run_enabled,
     is_startup_purge_disabled,
@@ -113,8 +114,12 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
         "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
         "INVALID_SUBGROUP_ROLE",
+        "POST_TIME_ZERO_ELIGIBILITY", "MISSING_DESIGN_DECLARATION", "INVALID_DESIGN_WINDOW",
+        "HUMAN_CONFIRMATION_REQUIRED", "DESIGN_FREEZE_SYNTHETIC_ONLY",
     ):
         status_http = 422
+    elif exc.code in ("DESIGN_PREFLIGHT_BLOCKED", "DESIGN_VERSION_CONFLICT", "DESIGN_NOT_FROZEN"):
+        status_http = 409
     elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED"):
         status_http = 503
     elif exc.code == "COHORT_FILE_TOO_LARGE":
@@ -895,6 +900,32 @@ async def api_diagnose_preflight(request):
         return _contract_error_json(exc)
 
 
+async def api_design_preflight(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=128 * 1024)
+        return JSONResponse(preflight_synthetic_design(runner, payload), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_design_freeze(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=4096)
+        return JSONResponse(freeze_synthetic_design(runner, payload), headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_design_run(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=4096)
+        result = run_frozen_synthetic_design(runner, payload)
+        return JSONResponse(result, status_code=202 if result["state"] in ("queued", "running") else 200,
+                            headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
 async def api_start_dual_run(request):
     try:
         payload = await _read_json_body(request, max_bytes=128 * 1024)
@@ -1591,6 +1622,9 @@ inner = Starlette(
         Route("/api/rcts/search", api_search_rcts, methods=["POST"]),
         Route("/api/rcts/draft", api_draft_mapping_or_protocol, methods=["POST"]),
         Route("/api/v1/tte/diagnose-preflight", api_diagnose_preflight, methods=["POST"]),
+        Route("/api/v1/tte/designs/preflight", api_design_preflight, methods=["POST"]),
+        Route("/api/v1/tte/designs/freeze", api_design_freeze, methods=["POST"]),
+        Route("/api/v1/tte/designs/run", api_design_run, methods=["POST"]),
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),

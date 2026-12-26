@@ -3800,7 +3800,74 @@ class TTERunner:
             raise ContractError("UNSUPPORTED_PREVIEW_DESIGN", "preview requires RD, RR_CIF, sHR, and csHR")
         return normalized
 
-    def start(self, protocol, *, cases=2000, seed=42, bootstrap_iterations=100, weight_method="overlap"):
+    def _write_frozen_design_artifacts(self, path: Path, receipt: dict) -> None:
+        """Copy the server-owned immutable version into one run, never from a client body."""
+        from emulatrx_tte._common import json_bytes
+        from emulatrx_tte.design_freeze import frozen_digest, sha256_json, timeline_svg
+
+        normalized = receipt["normalized_protocol"]
+        declarations = receipt["design_declarations"]
+        if frozen_digest(normalized, declarations) != receipt["frozen_protocol_sha256"]:
+            raise ContractError("DESIGN_STORE_INVALID", "frozen design digest mismatch")
+        if sha256_json(normalized) != receipt["normalized_protocol_sha256"]:
+            raise ContractError("DESIGN_STORE_INVALID", "normalized protocol digest mismatch")
+        _atomic_write_bytes(path / "normalized_protocol.json", json_bytes(normalized))
+        _atomic_write_bytes(path / "frozen_design.json", json_bytes(receipt))
+        _atomic_write_bytes(path / "time_zero.svg", timeline_svg(normalized, declarations).encode("utf-8"))
+
+    def _append_frozen_design_to_docs(self, path: Path) -> None:
+        from emulatrx_tte.design_freeze import design_note_html, design_note_markdown
+
+        receipt = json.loads((path / "frozen_design.json").read_text(encoding="utf-8"))
+        md = path / "protocol_document.md"
+        page = path / "protocol_document.html"
+        if md.is_file():
+            body = md.read_text(encoding="utf-8")
+            if "## 方案冻结与版本引用" not in body:
+                _atomic_write_bytes(md, (body.rstrip() + "\n\n" + design_note_markdown(receipt)).encode("utf-8"))
+        if page.is_file():
+            body = page.read_text(encoding="utf-8")
+            if 'id="design-freeze"' not in body:
+                note = design_note_html(receipt)
+                body = body.replace("</body>", note + "\n</body>")
+                _atomic_write_bytes(page, body.encode("utf-8"))
+
+    def attach_frozen_design(self, run_id: str, receipt: dict) -> None:
+        """Bind a completed CCW run to the version frozen before its effect request."""
+        ns = self._namespace()
+        with self._tenant_lock(ns, shared=False):
+            path = self._path(run_id)
+            status = self._status(path)
+            if status.get("kind") != "grace_period_ccw" or status.get("state") not in ("completed", "blocked"):
+                raise ContractError("DESIGN_RUN_NOT_READY", "only completed synthetic CCW runs accept a frozen design")
+            if (path / "frozen_design.json").exists():
+                raise ContractError("DESIGN_VERSION_EXISTS", "run already has a frozen design")
+            self._write_frozen_design_artifacts(path, receipt)
+            self._append_frozen_design_to_docs(path)
+            status.update({
+                "frozen_protocol_sha256": receipt["frozen_protocol_sha256"],
+                "design_version": receipt["version"],
+                "post_hoc_amendment": receipt["post_hoc_amendment"],
+            })
+            self._write_status(path, status)
+            attach_executive_dossier_to_bundle_dir(path, status_override=status)
+            man_path = path / "run_manifest.json"
+            manifest = json.loads(man_path.read_text(encoding="utf-8"))
+            tracked = dict(manifest.get("output_sha256") or {})
+            for name in ("normalized_protocol.json", "frozen_design.json", "time_zero.svg",
+                         "protocol_document.md", "protocol_document.html", "clinician_executive_dossier.html"):
+                target = path / name
+                if target.is_file():
+                    tracked[name] = _sha256(target)
+            manifest.update({
+                "frozen_protocol_sha256": receipt["frozen_protocol_sha256"],
+                "design_version": receipt["version"],
+                "post_hoc_amendment": receipt["post_hoc_amendment"],
+                "output_paths": sorted(tracked), "output_sha256": {k: tracked[k] for k in sorted(tracked)},
+            })
+            _atomic_write_bytes(man_path, _bytes(manifest))
+
+    def start(self, protocol, *, cases=2000, seed=42, bootstrap_iterations=100, weight_method="overlap", design_freeze=None):
         normalized = self.validate(protocol)
         if type(cases) is not int or not 100 <= cases <= MAX_CASES:
             raise ContractError("INVALID_CASE_COUNT", "preview cases must be 100..5000")
@@ -3832,10 +3899,15 @@ class TTERunner:
                     "stage": "queued",
                     "queued_utc": started_utc,
                     "started_utc": started_utc,
+                    **({"frozen_protocol_sha256": design_freeze["frozen_protocol_sha256"],
+                        "design_version": design_freeze["version"],
+                        "post_hoc_amendment": design_freeze["post_hoc_amendment"]} if design_freeze else {}),
                 }
 
             run_id, path, status = self._allocate_published_run(ns, _queued)
             (path / "protocol.json").write_bytes(_bytes(protocol))
+            if design_freeze is not None:
+                self._write_frozen_design_artifacts(path, design_freeze)
             cancel_event = threading.Event()
             with self._synthetic_cancel_lock:
                 self._synthetic_cancel_events[run_id] = cancel_event
@@ -4539,6 +4611,8 @@ class TTERunner:
                         _atomic_write_bytes(path / "subgroup_hte.svg", hte_svg.encode("utf-8"))
             advance("artifact_audit")
             write_protocol_documents_to_dir(path, protocol)
+            if (path / "frozen_design.json").is_file():
+                self._append_frozen_design_to_docs(path)
             ensure_active()
             if status["gate_status"] == "passed":
                 if (path / "estimates" / "audit_report.md").is_file():
@@ -4564,6 +4638,10 @@ class TTERunner:
                 "eligible_rows": screen["eligible_rows"],
                 "dependency_versions": protocol_manifest["dependency_versions"],
                 "output_sha256": {},
+                **({"frozen_protocol_sha256": status["frozen_protocol_sha256"],
+                    "design_version": status["design_version"],
+                    "post_hoc_amendment": status["post_hoc_amendment"]}
+                   if status.get("frozen_protocol_sha256") else {}),
             }
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(base_manifest))
             if status["gate_status"] == "passed":
@@ -5160,6 +5238,8 @@ class TTERunner:
             names = [
                 "status.json",
                 "normalized_protocol.json",
+                "frozen_design.json",
+                "time_zero.svg",
                 "protocol_document.md",
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
@@ -5189,6 +5269,9 @@ class TTERunner:
         if kind == "synthetic_tte":
             names = [
                 "protocol.json",
+                "normalized_protocol.json",
+                "frozen_design.json",
+                "time_zero.svg",
                 "protocol_document.md",
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
@@ -5328,6 +5411,10 @@ class TTERunner:
                 "state": state,
                 "gate_status": status.get("gate_status"),
                 "artifacts": [{key: item[key] for key in ("name", "size_bytes", "sha256")} for item in entries],
+                **({"frozen_protocol_sha256": status["frozen_protocol_sha256"],
+                    "design_version": status["design_version"],
+                    "post_hoc_amendment": status["post_hoc_amendment"]}
+                   if status.get("frozen_protocol_sha256") else {}),
             }
             digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
             return {
@@ -5336,6 +5423,10 @@ class TTERunner:
                 "artifact_count": len(entries),
                 "total_bytes": sum(item["size_bytes"] for item in entries),
                 "manifest_sha256": digest,
+                **({"frozen_protocol_sha256": status["frozen_protocol_sha256"],
+                    "design_version": status["design_version"],
+                    "post_hoc_amendment": status["post_hoc_amendment"]}
+                   if status.get("frozen_protocol_sha256") else {}),
                 "evidence_note": "Bytes and SHA-256 are verifiable evidence; ACK is the Agent's declaration of saved artifacts.",
             }
 

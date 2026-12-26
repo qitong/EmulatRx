@@ -62,6 +62,7 @@ from emulatrx_tte.tipping_point import (
     is_tipping_contour_enabled,
 )
 from .isolation_guard import is_synthetic_instance_only, verify_synthetic_run_dir
+from .design_freeze import freeze as _freeze_synthetic_design, preflight as _preflight_synthetic_design, run_frozen as _run_frozen_synthetic_design
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_TEXT_LIMIT = 512 * 1024
@@ -76,6 +77,9 @@ CANONICAL_TOOLS = (
     "validate_tte_protocol",
     "validate_ccw_protocol",
     "diagnose_tte_feasibility",
+    "diagnose_synthetic_design_preflight",
+    "freeze_synthetic_design",
+    "run_frozen_synthetic_design",
     "run_static_or_landmark_tte",
     "run_grace_period_ccw",
     "run_sequential_target_trials",
@@ -1270,6 +1274,26 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "remediation_hints": _remediation(summary.get("gate_failures") or []),
             "diagnostics": summary,
         }
+
+    @mcp.tool(description="Diagnostic-only preflight for a built-in SYN design; returns a server receipt without effect estimates.")
+    def diagnose_synthetic_design_preflight(
+        protocol: dict, design_declarations: dict, design_id: str = "", seed: int = 42, cases: int = 800,
+    ) -> dict:
+        payload = {"protocol": protocol, "design_declarations": design_declarations, "seed": seed, "cases": cases}
+        if design_id:
+            payload["design_id"] = design_id
+        return _preflight_synthetic_design(runner, payload)
+
+    @mcp.tool(description="Human-confirm a passed SYN preflight and append an immutable frozen design version.")
+    def freeze_synthetic_design(preflight_id: str, human_confirmed: bool) -> dict:
+        return _freeze_synthetic_design(runner, {"preflight_id": preflight_id, "human_confirmed": human_confirmed})
+
+    @mcp.tool(description="Start a SYN effect run from a server-owned frozen design digest only.")
+    def run_frozen_synthetic_design(design_id: str, frozen_protocol_sha256: str, bootstrap_iterations: int = 20) -> dict:
+        return _run_frozen_synthetic_design(runner, {
+            "design_id": design_id, "frozen_protocol_sha256": frozen_protocol_sha256,
+            "bootstrap_iterations": bootstrap_iterations,
+        })
 
     @mcp.tool(description="Run static or landmark TTE for a user cohort, a simulated cohort, or the synthetic benchmark.")
     def run_static_or_landmark_tte(
