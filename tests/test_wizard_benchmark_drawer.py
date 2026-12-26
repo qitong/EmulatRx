@@ -32,6 +32,17 @@ ECOLOGICAL_DISCLAIMER = (
 GREYED_BADGE_TEXT = "因阴性对照检出残余混杂，一致性徽章已失效置灰"
 NO_RESULTS_TEXT = "该注册试验无公开结构化结果摘要，不可直接对标"
 
+
+def _nco_window_fields(time_col: str) -> dict:
+    return {
+        "negative_control_time_col": time_col,
+        "negative_control_t0_day": 0,
+        "negative_control_risk_windows": [
+            {"label": "short", "start_day": 1, "end_day": 14},
+            {"label": "long", "start_day": 15, "end_day": 90},
+        ],
+    }
+
 FROZEN_SHA256 = {
     "v1-codebase.ipynb": "eecb5a577512e21dd099f4710815008abb9c705f343746cd4eab199fcedce773",
     "environment.yml": "22f7c435f9858d907d292826c24eeb5b04aa6500d9afe149a4d26d667d307b2e",
@@ -218,6 +229,156 @@ process.stdout.write(JSON.stringify({ html }));
         finished = self._wait_dual_run(started.json()["run_id"])
         return up_data, preflight.json(), finished
 
+    def test_syn_nco_time_rest_receipt_and_fail_closed_without_artifacts(self):
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+        before = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+        missing = self.client.post(
+            BENCHMARK_ENDPOINT, headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424",
+                  "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                  "negative_control_time_col": "nco_frailty_time_days",
+                  "negative_control_t0_day": 0},
+        )
+        self.assertEqual(missing.status_code, 400, missing.text)
+        self.assertEqual(missing.json()["code"], "NCO_RISK_WINDOWS_REQUIRED")
+        after_missing = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+        self.assertEqual(before["manifest_sha256"], after_missing["manifest_sha256"])
+
+        for extra, expected_code in (
+            ({"negative_control_time_col": None}, "NCO_TIME_COLUMN_REQUIRED"),
+            ({"negative_control_t0_day": 1}, "NCO_T0_MISMATCH"),
+            ({"negative_control_risk_windows": [{"label": "late", "start_day": 15, "end_day": 9999}]}, "NCO_WINDOW_OUTSIDE_FOLLOWUP"),
+        ):
+            invalid = self.client.post(
+                BENCHMARK_ENDPOINT, headers=self.auth,
+                json={"run_id": rid, "nct_id": "NCT01243424",
+                      "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                      **_nco_window_fields("nco_frailty_time_days"), **extra},
+            )
+            self.assertEqual(invalid.status_code, 400, invalid.text)
+            self.assertEqual(invalid.json()["code"], expected_code)
+            self.assertEqual(before["manifest_sha256"],
+                             self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"])
+
+        payload = {
+            "run_id": rid, "nct_id": "NCT01243424",
+            "negative_control_outcome_col": "nco_frailty_fall_fracture",
+            "negative_control_time_col": "nco_frailty_time_days",
+            "negative_control_t0_day": 0,
+            "negative_control_risk_windows": [
+                {"label": "short", "start_day": 1, "end_day": 14},
+                {"label": "long", "start_day": 15, "end_day": 90},
+            ],
+        }
+        response = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=payload)
+        self.assertEqual(response.status_code, 200, response.text[:600])
+        report = response.json()
+        self.assertEqual(len(report["negative_control_windows"]), 2)
+        self.assertEqual(report["negative_control_time_receipt"]["t0_day"], 0)
+        self.assertEqual(report["negative_control_time_receipt"]["treatment_col"], "initiated_drug")
+        self.assertEqual(report["negative_control_window_comparability"], "incomparable")
+        self.assertFalse(report["consistency_conclusion_allowed"])
+        html = self._render_report_in_vm(report, selected_nco="nco_frailty_fall_fracture")
+        self.assertIn("时间窗不可比", html)
+        self.assertNotIn("bm-badge-ok", html)
+        dossier = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier.status_code, 200)
+        self.assertIn("nco_frailty_time_days", dossier.text)
+        self.assertIn(report["negative_control_time_receipt"]["run_sha256"], dossier.text)
+        self.assertNotIn('class="badge badge-proximity"', dossier.text)
+
+        repeated = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=payload)
+        self.assertEqual(repeated.status_code, 200, repeated.text[:600])
+        self.assertEqual(repeated.json()["negative_control_windows"], report["negative_control_windows"])
+        self.assertEqual(repeated.json()["negative_control_time_receipt"], report["negative_control_time_receipt"])
+
+        spoof = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json={**payload, "treatment_col": "female"})
+        self.assertEqual(spoof.status_code, 400)
+        self.assertEqual(spoof.json()["code"], "RUN_ROLE_OVERRIDE_PROHIBITED")
+
+    def test_syn_nco_time_mcp_run_id_uses_same_window_gate_and_receipt(self):
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+        run_dir = self.service.runner._path(rid)
+        benchmark_path = run_dir / "benchmark_result.json"
+        dossier_path = run_dir / "clinician_executive_dossier.html"
+        before_manifest = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"]
+        before_dossier = dossier_path.read_bytes()
+        self.assertFalse(benchmark_path.exists())
+
+        def mcp_call(arguments):
+            response = self.client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer " + "m" * 40,
+                         "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 516, "method": "tools/call",
+                      "params": {"name": "benchmark_rct_and_negative_control", "arguments": arguments}},
+            )
+            self.assertEqual(response.status_code, 200, response.text[:600])
+            return response.json()["result"]
+
+        base = {"run_id": rid, "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                "negative_control_time_col": "nco_frailty_time_days",
+                "negative_control_t0_day": 0}
+        for arguments, code in (
+            (base, "NCO_RISK_WINDOWS_REQUIRED"),
+            ({**base, **_nco_window_fields("nco_frailty_time_days"),
+              "negative_control_time_col": ""}, "NCO_TIME_COLUMN_REQUIRED"),
+            ({**base, **_nco_window_fields("missing_nco_time")}, "NCO_TIME_COLUMN_INVALID"),
+            ({**base, **_nco_window_fields("initiated_drug")}, "NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE"),
+            ({**base, **_nco_window_fields("nco_frailty_time_days"), "treatment_col": "female"},
+             "RUN_ROLE_OVERRIDE_PROHIBITED"),
+            ({**base, **_nco_window_fields("nco_frailty_time_days"), "negative_control_t0_day": 1}, "NCO_T0_MISMATCH"),
+            ({**base, **_nco_window_fields("nco_frailty_time_days"),
+              "negative_control_risk_windows": [{"label": "late", "start_day": 15, "end_day": 9999}]}, "NCO_WINDOW_OUTSIDE_FOLLOWUP"),
+        ):
+            result = mcp_call(arguments)
+            self.assertTrue(result.get("isError"), result)
+            self.assertIn(code, result["content"][0]["text"])
+            self.assertFalse(benchmark_path.exists())
+            self.assertEqual(dossier_path.read_bytes(), before_dossier)
+            self.assertEqual(self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"],
+                             before_manifest)
+
+        clean_args = {**base, "negative_control_outcome_col": "nco_clean_dental_visit",
+                      **_nco_window_fields("nco_clean_time_days")}
+        valid = mcp_call(clean_args)
+        self.assertFalse(valid.get("isError"), valid)
+        report = json.loads(valid["content"][0]["text"])
+        self.assertEqual(report["negative_control_window_comparability"], "incomparable")
+        self.assertFalse(report["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(report["consistency_conclusion_allowed"])
+        self.assertEqual(report["overall_validity_flag"], "nco_time_window_incomparable")
+        self.assertEqual(report["negative_control_time_receipt"]["treatment_col"], "initiated_drug")
+        self.assertEqual(len(report["negative_control_windows"]), 2)
+        self.assertTrue(benchmark_path.exists())
+        self.assertIn(report["negative_control_time_receipt"]["run_sha256"], dossier_path.read_text())
+
+        # An older red alert on the locked run must survive an NCO switch.
+        red = mcp_call({**base, **_nco_window_fields("nco_frailty_time_days")})
+        self.assertFalse(red.get("isError"), red)
+        self.assertTrue(json.loads(red["content"][0]["text"])["negative_control"]["residual_confounding_alert"])
+        switched = mcp_call(clean_args)
+        self.assertFalse(switched.get("isError"), switched)
+        switched_report = json.loads(switched["content"][0]["text"])
+        self.assertTrue(switched_report["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(switched_report["consistency_conclusion_allowed"])
+
+        # The established run_id call without NCO and the unbound SYN demo remain valid.
+        for arguments in ({"run_id": rid, "nct_id": "NCT01243424"},
+                          {"synthetic_demo": "clean_null", "n": 400}):
+            legacy = mcp_call(arguments)
+            self.assertFalse(legacy.get("isError"), legacy)
+            self.assertEqual(json.loads(legacy["content"][0]["text"])["status"], "benchmarked")
+
     def test_positive_1_carolina_public_results_receipt_smd_bars_and_rct_duplicate(self):
         home = self.client.get("/", headers=self.auth)
         self.assertEqual(home.status_code, 200)
@@ -309,6 +470,7 @@ process.stdout.write(JSON.stringify({ cols }));
                 "run_id": finished["run_id"],
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "nco_clean_dental_visit",
+                **_nco_window_fields("nco_clean_time_days"),
             },
         )
         self.assertEqual(clean_resp.status_code, 200, clean_resp.text[:600])
@@ -366,6 +528,7 @@ process.stdout.write(JSON.stringify({ cols }));
                 "run_id": finished_carolina["run_id"],
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
             },
         )
         self.assertEqual(nco_resp.status_code, 200, nco_resp.text[:600])
@@ -394,6 +557,7 @@ process.stdout.write(JSON.stringify({ cols }));
         df["initiated_drug"] = df["treatment"].map({1: "Linagliptin", 0: "Glimepiride"})
         df["followup_years"] = df["outcome_time"].round(4)
         df["mace_status"] = df["outcome_event"].map({1: "MACE_CV_Event", 0: "Alive_Censored"})
+        df["negative_control_time_days"] = np.maximum(1, np.ceil(df["negative_control_time"] * 365)).astype(int)
         upload_df = df[
             [
                 "subject_id",
@@ -404,6 +568,7 @@ process.stdout.write(JSON.stringify({ cols }));
                 "followup_years",
                 "mace_status",
                 "negative_control_outcome",
+                "negative_control_time_days",
             ]
         ]
         csv_bytes = upload_df.to_csv(index=False, lineterminator="\n").encode("utf-8")
@@ -501,6 +666,7 @@ process.stdout.write(JSON.stringify({ cols }));
                 "run_id": finished_hidden["run_id"],
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "negative_control_outcome",
+                **_nco_window_fields("negative_control_time_days"),
             },
         )
         self.assertEqual(bm_hidden.status_code, 200, bm_hidden.text[:600])
@@ -670,6 +836,12 @@ const dom = {
   'bm-nct-display': { textContent: '', innerHTML: '' },
   'bm-nco-col': { value: '', innerHTML: '', disabled: false },
   'bm-nco-hint': { textContent: '' },
+  'bm-nco-time-col': { value: 'nco_day' },
+  'bm-nco-short-start': { value: '1' },
+  'bm-nco-short-end': { value: '14' },
+  'bm-nco-long-start': { value: '15' },
+  'bm-nco-long-end': { value: '90' },
+  'bm-nco-long-enabled': { checked: true },
   'bm-use-curated': { checked: false },
   'bm-curated-details': { open: false },
   'bm-results-host': { innerHTML: 'INITIAL' },
@@ -1132,6 +1304,7 @@ vm.runInContext(input.pageScript, context);
                             "run_id": rid,
                             "nct_id": "NCT01243424",
                             "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                            **_nco_window_fields("nco_frailty_time_days"),
                         },
                     )
                     self.assertEqual(bm.status_code, 200, bm.text[:500])
@@ -1367,6 +1540,7 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
                 "run_id": run_id,
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
             },
         )
         self.assertEqual(base_resp.status_code, 200, base_resp.text)
@@ -1451,6 +1625,7 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
                 "run_id": run_id,
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
                 "negative_control_time_col": "age_years",
             },
         )
@@ -1501,6 +1676,7 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
                 "run_id": fin_shadow["run_id"],
                 "nct_id": "NCT01243424",
                 "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
             },
         )
         self.assertEqual(bm_shadow.status_code, 200, bm_shadow.text)

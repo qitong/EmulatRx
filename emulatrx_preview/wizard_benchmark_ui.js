@@ -5,6 +5,7 @@ const BM_ECOLOGICAL_DISCLAIMER = '生态级外部参照探索（ipd_used=false�
 const BM_NO_RESULTS_TITLE = '该注册试验无公开结构化结果摘要，不可直接对标';
 const BM_GREYED_BADGE_TEXT = '因阴性对照检出残余混杂，一致性徽章已失效置灰';
 const BM_NCO_METHOD_WARNING = '仅限方案预指定、与主结局共享潜在未测混杂且不受研究治疗因果影响的二元结局变量，禁止拿普通基线特征事后充当阴性对照';
+const BM_NCO_WINDOW_INCOMPARABLE = '时间窗不可比，不宜直接外推至主结局全随访期；正向一致性徽章已抑制。';
 
 var benchmarkReqSeq = 0;
 var benchmarkAbortController = null;
@@ -281,6 +282,14 @@ function mountWizardBenchmarkDrawer(runData) {
     }
   }
 
+  const protocol = runData.normalized_protocol || {};
+  const horizonDays = ((protocol.followup || {}).horizon_days || []).map(Number).filter(Number.isFinite);
+  const landmark = Number((protocol.time_zero || {}).landmark_day || 0);
+  const mainBox = bmEl('bm-nco-main-window');
+  if (mainBox) mainBox.textContent = horizonDays.length
+    ? `t0 = 0 日 · 地标 ${landmark} 日 · 主结局 [${landmark + 1}, ${Math.max(...horizonDays)}] 日`
+    : 't0 = 0 日 · 主结局窗口由服务端锁定校验';
+
   const useCurated = bmEl('bm-use-curated');
   if (useCurated) useCurated.checked = false;
   const curatedDetails = bmEl('bm-curated-details');
@@ -394,6 +403,15 @@ function _bmGateExplanationZh(code) {
       return '效应估计区间无效或标准误非正（BENCHMARK_INVALID_EFFECT_BOUNDS）：已失败关闭。';
     case 'NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE':
       return '阴性对照列与已入模倾向得分协变量或核心角色列重叠（NEGATIVE_CONTROL_OVERLAPS_MODEL_COVARIATE）：已被权重平衡的基线协变量严禁充当阴性对照结局，系统已失败关闭。';
+    case 'NCO_RISK_WINDOWS_REQUIRED':
+    case 'NCO_RISK_WINDOW_INVALID':
+    case 'NCO_WINDOW_OUTSIDE_FOLLOWUP':
+    case 'NCO_TIME_COLUMN_REQUIRED':
+    case 'NCO_TIME_COLUMN_INVALID':
+    case 'NCO_T0_MISMATCH':
+    case 'NCO_MAIN_WINDOW_UNAVAILABLE':
+    case 'NCO_WEIGHTED_COHORT_UNAVAILABLE':
+      return '阴性对照时间窗方案未通过服务端核验：请明确预设相对 t0 的正数日时间列及闭区间，且不得越出已锁定主结局随访期；失败请求不产生正向徽章或新报告。';
     case 'RUN_ROLE_OVERRIDE_PROHIBITED':
       return '严禁覆盖已绑定运行的治疗/权重/结局等持久化角色列（RUN_ROLE_OVERRIDE_PROHIBITED）：携带 run_id 对标时角色与权重由服务端产物强锁定，已失败关闭。';
     case 'RUN_SESSION_MISMATCH':
@@ -461,6 +479,9 @@ function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllo
   const renderMetricBadge = (passed, passText, failText) => {
     if (ncoBiasDetected) {
       return `<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nco_bias">${escHtml(BM_GREYED_BADGE_TEXT)}</span>`;
+    }
+    if (report.negative_control_window_comparability === 'incomparable') {
+      return `<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nco_window">${escHtml(BM_NCO_WINDOW_INCOMPARABLE)}</span>`;
     }
     if (!consistencyAllowed) {
       return `<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nco_inconclusive">阴性对照未获充分排除结论，一致性徽章置灰保留</span>`;
@@ -556,7 +577,22 @@ function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllo
   `;
 }
 
-function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol) {
+function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, report) {
+  const receipt = report && report.negative_control_time_receipt;
+  const windows = report && Array.isArray(report.negative_control_windows) ? report.negative_control_windows : [];
+  const windowReceiptHtml = receipt ? `
+    <div data-nco-time-receipt="1" style="margin:8px 0;padding:8px;background:#f8fafc">
+      <strong>预设 NCO 风险时间窗收据</strong>
+      <p>本收据记录研究者本次显式声明的窗口，不构成结果前独立冻结证明。</p>
+      <p>治疗列 <code>${escHtml(receipt.treatment_col || '')}</code> · NCO 列 <code>${escHtml(receipt.negative_control_outcome_col || '')}</code> · 时间列 <code>${escHtml(receipt.negative_control_time_col || '')}</code></p>
+      <p>t0 = ${escHtml(receipt.t0_day)} 日 · 主结局 [${escHtml((receipt.main_outcome_window_days || [])[0])}, ${escHtml((receipt.main_outcome_window_days || [])[1])}] 日 · 运行 SHA-256 <code>${escHtml(receipt.run_sha256 || '')}</code></p>
+      <p>${escHtml(report.negative_control_window_message_zh || '')}</p>
+      ${report.prior_negative_control_alert_preserved ? '<p><strong>本运行先前的 NCO 红灯已保留；切换窗口不能撤销该告警。</strong></p>' : ''}
+      ${windows.map(w => {
+        const d = w.diagnostic || {}, span = w.window || {};
+        return `<p data-nco-window="${escHtml(span.label || '')}"><strong>${escHtml(span.label || '')} [${escHtml(span.start_day)}, ${escHtml(span.end_day)}] 日</strong> · ${escHtml(d.status || '')} · 事件数（试验/对照）${escHtml(d.events_treated ?? '—')} / ${escHtml(d.events_control ?? '—')} · ${escHtml((d.primary_estimand || '—').toUpperCase())} ${bmFmt(d.estimate)} · 95% CI [${bmFmt(d.ci_lower)}, ${bmFmt(d.ci_upper)}] · ${escHtml(d.message_zh || '')}</p>`;
+      }).join('')}
+    </div>` : '';
   if (!nco) {
     return `
       <article class="bm-card" data-benchmark-card="nco">
@@ -579,15 +615,18 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol) {
           <p style="margin:6px 0 0">${escHtml(nco.message_zh || nco.gate_code || '')}</p>
           ${nco.events_treated !== undefined ? `<p style="margin:4px 0 0;font-size:.84rem">试验臂事件数：${escHtml(nco.events_treated)} · 对照臂事件数：${escHtml(nco.events_control)}</p>` : ''}
         </div>
+        ${windowReceiptHtml}
       </article>
     `;
   }
 
   const estimand = String(nco.primary_estimand || 'rr').toUpperCase();
-  const lampClass = ncoBiasDetected ? 'bm-lamp-red' : 'bm-lamp-green';
+  const windowIncomparable = report && report.negative_control_window_comparability === 'incomparable';
+  const windowInconclusive = windows.some(w => !w.diagnostic || w.diagnostic.status !== 'evaluated');
+  const lampClass = ncoBiasDetected ? 'bm-lamp-red' : ((windowIncomparable || windowInconclusive) ? 'bm-lamp-amber' : 'bm-lamp-green');
   const lampTitle = ncoBiasDetected
     ? '🔴 红灯告警：检出显著残余未测混杂信号（NEGATIVE_CONTROL_BIAS_DETECTED）'
-    : '🟢 绿灯（探针未报警）：阴性对照加权 95% CI 覆盖无效值（不等于证明零未测混杂）';
+    : (windowInconclusive ? '🟡 至少一个预设窗口事件稀疏，NCO 无结论' : (windowIncomparable ? '🟡 时间窗不可比：探针结果不可外推至主结局全随访期' : '🟢 绿灯（探针未报警）：阴性对照加权 95% CI 覆盖无效值（不等于证明零未测混杂）'));
 
   return `
     <article class="bm-card" data-benchmark-card="nco">
@@ -603,6 +642,7 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol) {
         <p style="margin:6px 0 0">${escHtml(nco.message_zh || '')}</p>
         ${ncoBiasDetected ? `<p style="margin:6px 0 0;font-weight:700">⚡ 联动熔断已触发：上方卡片 B 的所有“一致性”徽章已强制置灰失效（<code>${escHtml(BM_GREYED_BADGE_TEXT)}</code>）。</p>` : ''}
       </div>
+      ${windowReceiptHtml}
     </article>
   `;
 }
@@ -675,7 +715,7 @@ function renderWizardBenchmarkOutcome(report, opts) {
       ${redCircuitBreakerBanner}
       ${_renderSourceReceiptCardHtml(body.source_receipt, guardZh)}
       ${_renderDuplicateAndSmdCardHtml(body, ncoBiasDetected, consistencyAllowed)}
-      ${_renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol)}
+      ${_renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, body)}
     </div>
   `;
 }
@@ -706,6 +746,35 @@ async function runWizardBenchmark() {
   const expectedMode = STATE.mode;
   const expectedSimDesign = STATE.simDesignMode;
   const selectedNcoCol = String((bmEl('bm-nco-col') && bmEl('bm-nco-col').value) || '').trim();
+  let ncoTimePlan = null;
+  if (selectedNcoCol) {
+    const timeCol = String((bmEl('bm-nco-time-col') && bmEl('bm-nco-time-col').value) || '').trim();
+    const readDay = id => {
+      const raw = String((bmEl(id) && bmEl(id).value) || '').trim();
+      const day = Number(raw);
+      return raw && Number.isSafeInteger(day) && day > 0 ? day : null;
+    };
+    const shortStart = readDay('bm-nco-short-start'), shortEnd = readDay('bm-nco-short-end');
+    const longEnabled = Boolean(bmEl('bm-nco-long-enabled') && bmEl('bm-nco-long-enabled').checked);
+    const longStart = longEnabled ? readDay('bm-nco-long-start') : null;
+    const longEnd = longEnabled ? readDay('bm-nco-long-end') : null;
+    if (!timeCol || shortStart === null || shortEnd === null || shortStart > shortEnd
+        || (longEnabled && (longStart === null || longEnd === null || longStart > longEnd || longStart <= shortEnd))) {
+      if (formErr) {
+        formErr.textContent = '请先显式预设 NCO 时间列、短窗边界及可选长窗边界（整数日、起止有序、两窗不重叠）；t0 与总随访期由服务端锁定校验。';
+        formErr.classList.remove('hidden');
+      }
+      return;
+    }
+    ncoTimePlan = {
+      negative_control_time_col: timeCol,
+      negative_control_t0_day: 0,
+      negative_control_risk_windows: [
+        { label: 'short', start_day: shortStart, end_day: shortEnd },
+        ...(longEnabled ? [{ label: 'long', start_day: longStart, end_day: longEnd }] : []),
+      ],
+    };
+  }
   const trct = targetRun.target_rct || STATE.selectedRct || {};
   const nctId = String(trct.nct_id || '').trim();
 
@@ -727,6 +796,7 @@ async function runWizardBenchmark() {
   const reqPayload = { run_id: expectedRunId };
   if (nctId) reqPayload.nct_id = nctId;
   if (selectedNcoCol) reqPayload.negative_control_outcome_col = selectedNcoCol;
+  if (ncoTimePlan) Object.assign(reqPayload, ncoTimePlan);
   if (curatedCheck.enabled && curatedCheck.summary) {
     reqPayload.curated_published_summary = curatedCheck.summary;
   }

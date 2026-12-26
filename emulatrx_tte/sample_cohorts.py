@@ -457,6 +457,7 @@ def simulate_carolina_cohort_dgp(
     u_cens_exp = np.clip(rng.uniform(size=n), 1e-12, 1.0)
     u_cens_adm = rng.uniform(24.0, 48.0, size=n)
     u_dental = rng.uniform(size=n)
+    u_dental_day = rng.uniform(size=n)
 
     lin_mace = 0.028 * (age - 64.0) - 0.012 * (egfr - 74.0) + 0.48 * prior_ascvd + 0.10 * (hba1c - 7.5) - 0.04 * is_lina
     t_mace_mo = -np.log(u_mace) / (0.0085 * np.exp(lin_mace))
@@ -467,6 +468,7 @@ def simulate_carolina_cohort_dgp(
 
     # Clean null negative-control outcome: depends ONLY on baseline age + exogenous noise (zero T term, zero U term)
     nco_clean_dental_visit = (u_dental < expit(-1.85 + 0.012 * (age - 64.0))).astype(int)
+    nco_clean_time_days = np.where(nco_clean_dental_visit == 1, 1 + np.floor(90 * u_dental_day), 90).astype(int)
 
     return {
         "age": age,
@@ -480,6 +482,7 @@ def simulate_carolina_cohort_dgp(
         "c_mo": c_mo,
         "obs_mo": obs_mo,
         "nco_clean_dental_visit": nco_clean_dental_visit,
+        "nco_clean_time_days": nco_clean_time_days,
     }
 
 
@@ -496,6 +499,7 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
     c_mo = dgp["c_mo"]
     obs_mo = dgp["obs_mo"]
     nco_clean_dental_visit = dgp["nco_clean_dental_visit"]
+    nco_clean_time_days = dgp["nco_clean_time_days"]
     n = len(age)
 
     buf = io.StringIO()
@@ -512,6 +516,7 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
             "followup_months",
             "mace_outcome",
             "nco_clean_dental_visit",
+            "nco_clean_time_days",
         ]
     )
     for i in range(n):
@@ -533,6 +538,7 @@ def _build_carolina_csv(*, syn_ids: bool = False) -> bytes:
                 f"{obs_mo[i]:.2f}",
                 ev,
                 int(nco_clean_dental_visit[i]),
+                int(nco_clean_time_days[i]),
             ]
         )
     return buf.getvalue().encode("utf-8")
@@ -574,6 +580,8 @@ def simulate_carolina_hidden_u_dgp(
     u_cens_adm = rng.uniform(24.0, 48.0, size=n)
     u_nco_fall = rng.uniform(size=n)
     u_nco_clean = rng.uniform(size=n)
+    u_nco_fall_day = rng.uniform(size=n)
+    u_nco_clean_day = rng.uniform(size=n)
 
     # U -> T (higher unmeasured frailty strongly increases preference for DPP-4i Linagliptin over SU Glimepiride)
     logit_lina = (
@@ -610,6 +618,8 @@ def simulate_carolina_hidden_u_dgp(
     ).astype(int)
     # Clean null NCO: depends ONLY on (age, u_nco_clean), ZERO treatment and ZERO hidden_u term!
     nco_clean_dental_visit = (u_nco_clean < expit(-1.85 + 0.012 * (age - 64.0))).astype(int)
+    nco_frailty_time_days = np.where(nco_frailty_fall_fracture == 1, 1 + np.floor(90 * u_nco_fall_day), 90).astype(int)
+    nco_clean_time_days = np.where(nco_clean_dental_visit == 1, 1 + np.floor(90 * u_nco_clean_day), 90).astype(int)
 
     return {
         "age": age,
@@ -625,6 +635,8 @@ def simulate_carolina_hidden_u_dgp(
         "obs_mo": obs_mo,
         "nco_frailty_fall_fracture": nco_frailty_fall_fracture,
         "nco_clean_dental_visit": nco_clean_dental_visit,
+        "nco_frailty_time_days": nco_frailty_time_days,
+        "nco_clean_time_days": nco_clean_time_days,
     }
 
 
@@ -643,6 +655,8 @@ def _build_carolina_hidden_u_csv(*, syn_ids: bool = True) -> bytes:
     obs_mo = dgp["obs_mo"]
     nco_frailty_fall_fracture = dgp["nco_frailty_fall_fracture"]
     nco_clean_dental_visit = dgp["nco_clean_dental_visit"]
+    nco_frailty_time_days = dgp["nco_frailty_time_days"]
+    nco_clean_time_days = dgp["nco_clean_time_days"]
     n = len(age)
 
     buf = io.StringIO()
@@ -660,6 +674,8 @@ def _build_carolina_hidden_u_csv(*, syn_ids: bool = True) -> bytes:
             "mace_outcome",
             "nco_frailty_fall_fracture",
             "nco_clean_dental_visit",
+            "nco_frailty_time_days",
+            "nco_clean_time_days",
         ]
     )
     for i in range(n):
@@ -682,6 +698,8 @@ def _build_carolina_hidden_u_csv(*, syn_ids: bool = True) -> bytes:
                 ev,
                 int(nco_frailty_fall_fracture[i]),
                 int(nco_clean_dental_visit[i]),
+                int(nco_frailty_time_days[i]),
+                int(nco_clean_time_days[i]),
             ]
         )
     return buf.getvalue().encode("utf-8")

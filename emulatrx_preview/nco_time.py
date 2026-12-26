@@ -1,0 +1,191 @@
+"""Prespecified, run-anchored NCO risk windows for the Step-5 interpretation layer.
+
+The existing weighted NCO estimator is called unchanged for each window. Windowed
+events are baseline-cohort event indicators; no delayed-entry Cox model is implied.
+Only aggregate diagnostics and a stable run receipt leave this module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+
+import numpy as np
+import pandas as pd
+
+from emulatrx_tte._common import ContractError
+from emulatrx_tte.benchmarking import evaluate_negative_control_outcome
+
+
+WINDOW_INCOMPARABLE_ZH = "时间窗不可比，不宜直接外推至主结局全随访期；正向一致性徽章已抑制。"
+WINDOW_NULL_WARNING_ZH = "阴性对照未告警不证明无未测残余偏倚。"
+
+
+def _whole_day(value: object, code: str) -> int:
+    if isinstance(value, bool):
+        raise ContractError(code, "时间窗边界必须是整数日。")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ContractError(code, "时间窗边界必须是整数日。") from None
+    if not math.isfinite(number) or not number.is_integer():
+        raise ContractError(code, "时间窗边界必须是整数日。")
+    return int(number)
+
+
+def _main_window(run_record: dict) -> tuple[int, int]:
+    protocol = run_record.get("normalized_protocol")
+    if not isinstance(protocol, dict):
+        raise ContractError("NCO_MAIN_WINDOW_UNAVAILABLE", "运行缺少已锁定的标准化方案，无法比对 NCO 时间窗。")
+    time_zero = protocol.get("time_zero")
+    followup = protocol.get("followup")
+    if not isinstance(time_zero, dict) or not isinstance(followup, dict):
+        raise ContractError("NCO_MAIN_WINDOW_UNAVAILABLE", "运行缺少 t0 或主结局随访期。")
+    landmark = _whole_day(time_zero.get("landmark_day", 0), "NCO_MAIN_WINDOW_UNAVAILABLE")
+    horizons = followup.get("horizon_days")
+    if not isinstance(horizons, list) or not horizons:
+        raise ContractError("NCO_MAIN_WINDOW_UNAVAILABLE", "运行缺少主结局随访终点。")
+    end_day = max(_whole_day(v, "NCO_MAIN_WINDOW_UNAVAILABLE") for v in horizons)
+    if landmark < 0 or end_day <= landmark:
+        raise ContractError("NCO_MAIN_WINDOW_UNAVAILABLE", "主结局随访期与地标日不一致。")
+    return landmark + 1, end_day
+
+
+def validate_prespecified_nco_time_request(payload: dict, run_record: dict, cohort: pd.DataFrame) -> dict:
+    """Validate an explicit t0-relative window plan before any new artifact is written."""
+    if not str(payload.get("negative_control_outcome_col") or "").strip():
+        raise ContractError("NCO_OUTCOME_COLUMN_REQUIRED", "必须预设 NCO 结局列。")
+    time_col = payload.get("negative_control_time_col")
+    if not isinstance(time_col, str) or not time_col.strip():
+        raise ContractError("NCO_TIME_COLUMN_REQUIRED", "必须预设 NCO 事件/删失时间列。")
+    time_col = time_col.strip()
+    if time_col not in cohort.columns:
+        raise ContractError("NCO_TIME_COLUMN_INVALID", "NCO 时间列不存在。")
+    times = pd.to_numeric(cohort[time_col], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(times)) or np.any(times <= 0.0):
+        raise ContractError("NCO_TIME_COLUMN_INVALID", "NCO 时间列必须为相对 t0 的有限正数日。")
+
+    t0 = payload.get("negative_control_t0_day")
+    if t0 is None or _whole_day(t0, "NCO_T0_MISMATCH") != 0:
+        raise ContractError("NCO_T0_MISMATCH", "NCO 时间列必须以已锁定运行的 t0=0 日计时。")
+
+    main_start, main_end = _main_window(run_record)
+    windows = payload.get("negative_control_risk_windows")
+    if not isinstance(windows, list) or not 1 <= len(windows) <= 4:
+        raise ContractError("NCO_RISK_WINDOWS_REQUIRED", "必须显式预设 1–4 个 NCO 风险时间窗。")
+    normalized = []
+    seen_labels: set[str] = set()
+    for item in windows:
+        if not isinstance(item, dict) or set(item) != {"label", "start_day", "end_day"}:
+            raise ContractError("NCO_RISK_WINDOW_INVALID", "每个时间窗必须且只能包含 label、start_day、end_day。")
+        label = item.get("label")
+        if not isinstance(label, str) or not label.strip() or len(label.strip()) > 40:
+            raise ContractError("NCO_RISK_WINDOW_INVALID", "时间窗标签须为不超过 40 字的非空文本。")
+        label = label.strip()
+        if label in seen_labels:
+            raise ContractError("NCO_RISK_WINDOW_INVALID", "时间窗标签不得重复。")
+        seen_labels.add(label)
+        start = _whole_day(item.get("start_day"), "NCO_RISK_WINDOW_INVALID")
+        end = _whole_day(item.get("end_day"), "NCO_RISK_WINDOW_INVALID")
+        if start < main_start or end > main_end:
+            raise ContractError("NCO_WINDOW_OUTSIDE_FOLLOWUP", "NCO 时间窗超出已锁定主结局随访期或起于 t0/地标之前。")
+        if start > end:
+            raise ContractError("NCO_RISK_WINDOW_INVALID", "时间窗起始日不得晚于结束日。")
+        normalized.append({"label": label, "start_day": start, "end_day": end})
+    ordered = sorted(normalized, key=lambda w: (w["start_day"], w["end_day"]))
+    if any(left["end_day"] >= right["start_day"] for left, right in zip(ordered, ordered[1:])):
+        raise ContractError("NCO_RISK_WINDOW_INVALID", "预设 NCO 时间窗不得重叠。")
+    return {
+        "time_col": time_col,
+        "times": times,
+        "windows": normalized,
+        "main_window": [main_start, main_end],
+    }
+
+
+def evaluate_prespecified_nco_windows(
+    payload: dict,
+    run_record: dict,
+    cohort: pd.DataFrame,
+    weights,
+    treatment_col: str,
+    outcome_col: str | None,
+    base_report: dict,
+) -> dict:
+    """Attach separate aggregate window diagnostics and suppress misleading badges."""
+    parsed = validate_prespecified_nco_time_request(payload, run_record, cohort)
+    if base_report.get("status") != "benchmarked":
+        return base_report
+    nco_col = str(payload["negative_control_outcome_col"]).strip()
+    if nco_col not in cohort.columns:
+        raise ContractError("INVALID_NEGATIVE_CONTROL_COLUMN", "预设 NCO 结局列不存在。")
+    raw_event = pd.to_numeric(cohort[nco_col], errors="coerce").to_numpy(dtype=float)
+    if not np.all(np.isfinite(raw_event)) or not np.all(np.isin(raw_event, (0.0, 1.0))):
+        raise ContractError("INVALID_NEGATIVE_CONTROL_COLUMN", "NCO 结局列必须严格为二元 {0,1}。")
+    results = []
+    for window in parsed["windows"]:
+        in_window = (parsed["times"] >= window["start_day"]) & (parsed["times"] <= window["end_day"])
+        window_cohort = cohort.copy()
+        internal_col = "__nco_time_window_event"
+        if internal_col in window_cohort.columns:
+            raise ContractError("NCO_RISK_WINDOW_INVALID", "NCO 内部事件列发生命名冲突。")
+        window_cohort[internal_col] = (raw_event.astype(bool) & in_window).astype(int)
+        diagnostic = evaluate_negative_control_outcome(
+            window_cohort,
+            treatment_col=treatment_col,
+            weights=weights,
+            negative_control_outcome_col=internal_col,
+            outcome_col=outcome_col,
+        )
+        results.append({"window": window, "diagnostic": diagnostic})
+
+    main_window = parsed["main_window"]
+    comparable = len(parsed["windows"]) == 1 and [
+        parsed["windows"][0]["start_day"], parsed["windows"][0]["end_day"]
+    ] == main_window
+    any_red = bool((base_report.get("negative_control") or {}).get("residual_confounding_alert")) or any(
+        result["diagnostic"].get("residual_confounding_alert") for result in results
+    )
+    any_inconclusive = any(result["diagnostic"].get("status") != "evaluated" for result in results)
+
+    stable_identity = {
+        "run_id": run_record.get("run_id"),
+        "input_sha256": (run_record.get("ingest_manifest") or {}).get("input_sha256"),
+        "normalized_protocol": run_record.get("normalized_protocol"),
+        "gate_status": run_record.get("gate_status"),
+    }
+    run_sha = hashlib.sha256(json.dumps(stable_identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                                        default=str).encode("utf-8")).hexdigest()
+    column_mapping = (run_record.get("ingest_manifest") or {}).get("column_mapping") or {}
+    source_treatment_col = column_mapping.get("treatment_column") if isinstance(column_mapping, dict) else None
+    receipt = {
+        "treatment_col": str(source_treatment_col or treatment_col),
+        "analysis_treatment_col": treatment_col,
+        "negative_control_outcome_col": nco_col,
+        "negative_control_time_col": parsed["time_col"],
+        "t0_day": 0,
+        "main_outcome_window_days": main_window,
+        "risk_windows": parsed["windows"],
+        "run_sha256": run_sha,
+        "ipd_used": False,
+    }
+    report = dict(base_report)
+    report["negative_control_time_receipt"] = receipt
+    report["negative_control_windows"] = results
+    report["negative_control_window_comparability"] = "comparable" if comparable else "incomparable"
+    report["negative_control_window_message_zh"] = (
+        WINDOW_NULL_WARNING_ZH if comparable else WINDOW_INCOMPARABLE_ZH + " " + WINDOW_NULL_WARNING_ZH
+    )
+    if any_red:
+        report["consistency_conclusion_allowed"] = False
+        report["overall_validity_flag"] = "high_residual_bias_risk"
+        if not (report.get("negative_control") or {}).get("residual_confounding_alert"):
+            first_red = next(r["diagnostic"] for r in results if r["diagnostic"].get("residual_confounding_alert"))
+            report["negative_control"] = first_red
+    elif not comparable or any_inconclusive:
+        report["consistency_conclusion_allowed"] = False
+        report["overall_validity_flag"] = (
+            "nco_inconclusive_underpowered" if any_inconclusive else "nco_time_window_incomparable"
+        )
+    return report

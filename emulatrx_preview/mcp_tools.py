@@ -1860,6 +1860,17 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
     cohort = None
     weights = None
     run_id = str(payload.get("run_id") or "").strip()
+    if run_id and any(payload.get(key) is not None and payload.get(key) != "" for key in (
+        "negative_control_outcome_col", "negative_control_time_col",
+        "negative_control_t0_day", "negative_control_risk_windows",
+    )):
+        if not str(payload.get("negative_control_outcome_col") or "").strip():
+            raise ContractError("NCO_OUTCOME_COLUMN_REQUIRED", "必须预设 NCO 结局列。")
+        # The MCP locked-run NCO path must share REST's role lock, window
+        # validation, receipt, red-alert preservation and artifact transaction.
+        from .wizard_benchmark import execute_rest_benchmark
+
+        return execute_rest_benchmark(payload, runner)
     if run_id:
         run_record = runner.get(run_id)
         if run_record.get("state") in ("queued", "running"):
@@ -1887,6 +1898,7 @@ def register_benchmark_tools(mcp, runner) -> None:
         description=(
             "Benchmark a completed TTE run against public study-level RCT aggregates and an optional "
             "prespecified negative control. Numerical proximity never proves causality or clinical efficacy. "
+            "For locked run_id NCO, explicitly supply the NCO time column, t0 day 0, and risk windows. "
             "ipd_used is always false. Returns BENCHMARKING_FEATURE_DISABLED when the rollback switch is off."
         )
     )
@@ -1897,6 +1909,8 @@ def register_benchmark_tools(mcp, runner) -> None:
         alignment_audit: dict | None = None,
         negative_control_outcome_col: str = "",
         negative_control_time_col: str = "",
+        negative_control_t0_day: int | None = None,
+        negative_control_risk_windows: list[dict] | None = None,
         curated_published_summary: dict | None = None,
         synthetic_demo: str = "",
         n: int = 2500,
@@ -1911,6 +1925,8 @@ def register_benchmark_tools(mcp, runner) -> None:
             "alignment_audit": alignment_audit,
             "negative_control_outcome_col": negative_control_outcome_col or None,
             "negative_control_time_col": negative_control_time_col or None,
+            "negative_control_t0_day": negative_control_t0_day,
+            "negative_control_risk_windows": negative_control_risk_windows,
             "curated_published_summary": curated_published_summary,
             "synthetic_demo": synthetic_demo or None,
             "n": n,
@@ -1919,3 +1935,29 @@ def register_benchmark_tools(mcp, runner) -> None:
             "confirm_arm_mismatch": confirm_arm_mismatch,
         }
         return benchmark_from_payload(payload, runner)
+
+    # FastMCP 1.30 silently drops undeclared arguments. Intercept role-spoof
+    # keys before its argument model discards them, without advertising unsafe
+    # role or row-level fields in the MCP tool schema.
+    from pydantic import model_validator
+
+    registered = mcp._tool_manager.get_tool("benchmark_rct_and_negative_control")  # noqa: SLF001
+    if registered is None:
+        raise RuntimeError("benchmark MCP tool registration failed")
+    argument_model = registered.fn_metadata.arg_model
+
+    class _LockedBenchmarkArguments(argument_model):
+        @model_validator(mode="before")
+        @classmethod
+        def _reject_locked_role_override(cls, values):
+            if isinstance(values, dict) and str(values.get("run_id") or "").strip():
+                forbidden = set(values) & {
+                    "treatment_col", "treatment_column", "weight_col", "weight_column", "weights",
+                    "outcome_col", "outcome_column", "time_col", "time_column", "id_col", "id_column",
+                    "weighted_cohort", "standardized_cohort", "cohort", "horizon_time",
+                }
+                if forbidden:
+                    raise ContractError("RUN_ROLE_OVERRIDE_PROHIBITED", "已锁定运行的角色不可覆盖。")
+            return values
+
+    registered.fn_metadata.arg_model = _LockedBenchmarkArguments

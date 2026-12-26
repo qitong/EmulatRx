@@ -7,6 +7,7 @@ for ``run_id``-anchored study-level benchmarking (``ipd_used=false``; zero patie
 
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -25,6 +26,7 @@ from emulatrx_tte.benchmarking import (
 )
 from emulatrx_tte.cohort_ingest import read_tabular_cohort_bytes
 from .mcp_tools import benchmark_from_payload, load_run_weights
+from .nco_time import evaluate_prespecified_nco_windows, validate_prespecified_nco_time_request
 
 
 _FORBIDDEN_IPD_KEYS_LOWER = frozenset(
@@ -93,6 +95,8 @@ _RUN_BENCHMARK_ALLOWED_KEYS = frozenset(
         "curated_published_summary",
         "negative_control_outcome_col",
         "negative_control_time_col",
+        "negative_control_t0_day",
+        "negative_control_risk_windows",
         "allow_live",
         "confirm_protocol_mismatch",
         "confirm_arm_mismatch",
@@ -533,12 +537,43 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             effective_payload["treatment_col"] = "treatment"
             effective_payload["weight_col"] = "analysis_weight"
 
+        nco_requested = bool(str(effective_payload.get("negative_control_outcome_col") or "").strip())
+        if nco_requested:
+            if cohort is None or weights is None:
+                raise ContractError("NCO_WEIGHTED_COHORT_UNAVAILABLE", "缺少已锁定加权队列，不能执行预设 NCO 时间窗诊断。")
+            validate_prespecified_nco_time_request(effective_payload, sanitized_record, cohort)
+
         result = execute_benchmark_request(
             effective_payload,
             run_record=sanitized_record,
             cohort=cohort,
             weights=weights,
         )
+        if nco_requested and result.get("status") == "benchmarked":
+            result = evaluate_prespecified_nco_windows(
+                effective_payload,
+                sanitized_record,
+                cohort,
+                weights,
+                effective_payload["treatment_col"],
+                effective_payload.get("outcome_col"),
+                result,
+            )
+
+            # A prior red NCO result for this locked run cannot be erased by
+            # narrowing or switching a later window request.
+            prior_path = runner._path(run_id) / "benchmark_result.json"  # noqa: SLF001
+            if prior_path.is_file():
+                prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
+                with prior_path.open("r", encoding="utf-8") as stream:
+                    previous = json.load(stream)
+                prior_nco = previous.get("negative_control") if isinstance(previous, dict) else None
+                if isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"):
+                    if not (result.get("negative_control") or {}).get("residual_confounding_alert"):
+                        result["negative_control"] = prior_nco
+                        result["prior_negative_control_alert_preserved"] = True
+                    result["consistency_conclusion_allowed"] = False
+                    result["overall_validity_flag"] = "high_residual_bias_risk"
 
         if (
             result.get("status") == "benchmarked"

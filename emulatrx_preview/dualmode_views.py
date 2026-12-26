@@ -546,6 +546,15 @@ def workbench_home_view(
             <small id="bm-nco-hint">自动排除主治疗列、主生存时间列、主结局事件列及主体 ID 列。</small>
           </label>
         </div>
+        <div class="field-grid" id="bm-nco-time-fields">
+          <label class="control"><span>NCO 事件/删失时间列（相对 t0 的日数）</span><input id="bm-nco-time-col" type="text" maxlength="120" placeholder="例如 nco_frailty_time_days"></label>
+          <div class="control"><span>已锁定运行时间零点与主结局窗口</span><div id="bm-nco-main-window" class="bm-readonly-field">t0 = 0 日 · 主结局窗口由服务端校验</div></div>
+          <label class="control"><span>预设短窗起始日（含）</span><input id="bm-nco-short-start" type="number" min="1" step="1" value=""></label>
+          <label class="control"><span>预设短窗终止日（含）</span><input id="bm-nco-short-end" type="number" min="1" step="1" value=""></label>
+          <label class="control"><span>预设长窗起始日（含）</span><input id="bm-nco-long-start" type="number" min="1" step="1" value=""></label>
+          <label class="control"><span>预设长窗终止日（含）</span><input id="bm-nco-long-end" type="number" min="1" step="1" value=""></label>
+          <label class="control"><span><input id="bm-nco-long-enabled" type="checkbox" checked>同时检验第二窗口</span><small>两窗不重叠；单窗与主结局窗口完全一致时仍只表示探针未告警，不证明无残余偏倚。</small></label>
+        </div>
 
         <details id="bm-curated-details" style="margin-top:10px;background:#f8fafc">
           <summary style="font-size:.88rem">📄 手工录入已公开发表文献汇总结果（当 ClinicalTrials.gov 无公开 resultsSection 时使用，需附期刊/DOI/PMID 出处引用）</summary>
