@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
@@ -14,6 +15,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+import uuid
 
 
 PROTOCOL_VERSION = "1.0"
@@ -224,16 +228,68 @@ def dependency_versions(packages: tuple[str, ...] = ("numpy", "scipy", "pandas",
     }
 
 
+class SyntheticRunCancelledError(Exception):
+    """Raised cooperatively when an in-flight synthetic run is cancelled."""
+
+
+_EXECUTION_GUARD = threading.local()
+
+
+@contextmanager
+def synthetic_execution_guard(*, cancel_event: threading.Event | None = None, deadline: float | None = None):
+    """Bind a per-thread cancellation/timeout guard for cooperative engine checkpoints."""
+    previous = getattr(_EXECUTION_GUARD, "state", None)
+    _EXECUTION_GUARD.state = (cancel_event, deadline)
+    try:
+        yield
+    finally:
+        _EXECUTION_GUARD.state = previous
+
+
+def check_synthetic_execution_guard() -> None:
+    """Abort cooperative synthetic computation promptly on cancel or timeout."""
+    state = getattr(_EXECUTION_GUARD, "state", None)
+    if state is None:
+        return
+    cancel_event, deadline = state
+    if cancel_event is not None and cancel_event.is_set():
+        raise SyntheticRunCancelledError("RUN_CANCELLED: synthetic run was cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("RUN_TIMEOUT: synthetic run exceeded timeout")
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes via a same-directory temp file and os.replace."""
+    target = Path(target)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_text(target: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    atomic_write_bytes(target, text.encode(encoding))
+
+
 def atomic_publish(out: Path, populate_stage_fn) -> None:
-    """Create a sibling staging directory, populate all files + run_manifest.json, and rename atomically."""
+    """Create a sibling staging directory, populate all files, and publish atomically via os.replace."""
+    out = Path(out)
     check_destination(out)
     stage: Path | None = None
     try:
         stage = Path(tempfile.mkdtemp(prefix=".emulatrx-tte-stage-", dir=out.parent))
         populate_stage_fn(stage)
+        check_synthetic_execution_guard()
         if os.path.lexists(out):
             raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out}")
-        stage.rename(out)
+        os.replace(stage, out)
         stage = None
     except ContractError:
         raise

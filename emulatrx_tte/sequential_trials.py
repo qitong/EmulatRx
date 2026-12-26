@@ -13,7 +13,18 @@ import re
 import numpy as np
 from scipy.special import expit
 
-from ._common import ContractError, GateBlockedError, is_sequential_trials_enabled, is_strict_number, json_bytes, read_strict_json
+from ._common import (
+    ContractError,
+    GateBlockedError,
+    atomic_publish,
+    atomic_write_bytes,
+    atomic_write_text,
+    check_synthetic_execution_guard,
+    is_sequential_trials_enabled,
+    is_strict_number,
+    json_bytes,
+    read_strict_json,
+)
 
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
@@ -257,7 +268,9 @@ def _visit_diagnostics(follow, fidx, A, u, W, protocol):
 
 
 def _estimate(data, protocol, *, inference=True, tiers=True):
+    check_synthetic_execution_guard()
     starts,follow=stack_trials(data,protocol)
+    check_synthetic_execution_guard()
     cov=sorted(protocol.get('covariates',{})); n=len(starts); N=len({s['subject_id'] for s in starts})
     partial={'n_unique_subjects':N,'n_person_trial_periods':len(follow),'gate_status':'blocked'}
     def block(code,detail):
@@ -510,15 +523,19 @@ def run_sequential(protocol_path:Path, cohort_path:Path, out:Path):
     try: result=_estimate(data,protocol)
     except GateBlockedError as exc:
         payload=_safe_public({'status':'blocked','error_code':exc.code,'detail':str(exc),**getattr(exc,'diagnostics',{})})
-        out=Path(out);out.mkdir(parents=False,exist_ok=False);(out/'sequential_diagnostics.json').write_bytes(json_bytes(payload))
         banner=f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Sequential trial gate blocked</title><main><strong style="background:#B00020;color:#FFFFFF">Analysis blocked: {exc.code}</strong><p>No effect estimate or counterfactual curve was released.</p></main></html>\n'
         _safe_public(banner)
-        (out/'sequential_report.html').write_text(banner,encoding='utf-8')
+        def _populate_blocked(stage: Path) -> None:
+            atomic_write_bytes(stage/'sequential_diagnostics.json',json_bytes(payload))
+            atomic_write_text(stage/'sequential_report.html',banner)
+        atomic_publish(out,_populate_blocked)
         raise
-    result=_safe_public(result);out=Path(out);out.mkdir(parents=False,exist_ok=False)
-    (out/'sequential_diagnostics.json').write_bytes(json_bytes({k:v for k,v in result.items() if k not in ('cif_by_arm','risk_difference','risk_ratio','risk_difference_ci95')}))
-    (out/'sequential_estimates.json').write_bytes(json_bytes(result))
-    _write_visuals(out,result)
+    result=_safe_public(result)
+    def _populate_passed(stage: Path) -> None:
+        atomic_write_bytes(stage/'sequential_diagnostics.json',json_bytes({k:v for k,v in result.items() if k not in ('cif_by_arm','risk_difference','risk_ratio','risk_difference_ci95')}))
+        atomic_write_bytes(stage/'sequential_estimates.json',json_bytes(result))
+        _write_visuals(stage,result)
+    atomic_publish(out,_populate_passed)
     return result
 
 
@@ -529,9 +546,9 @@ def _write_visuals(out:Path, result:dict):
     for a,color in (('0','#1F77B4'),('1','#D62728')):
         coords=' '.join(f'{60+j*500/max(1,k-1):.2f},{245-v/ymax*190:.2f}' for j,v in enumerate(curves[a]))
         points.append(f'<polyline fill="none" stroke="{color}" stroke-width="3" points="{coords}"/>')
-    svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><rect width="600" height="300" fill="#FFFFFF"/><path d="M60 40V245H560" stroke="#333333" fill="none"/>{"".join(points)}<text x="60" y="280" fill="#333333">Sequential trial relative follow-up period</text></svg>\n'
+    svg=f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="auto" style="max-width:100%;height:auto;display:block"><rect width="600" height="300" fill="#FFFFFF"/><path d="M60 40V245H560" stroke="#333333" fill="none"/>{"".join(points)}<text x="60" y="280" fill="#333333">Sequential trial relative follow-up period</text></svg>\n'
     _safe_public(svg)
-    (out/'sequential_cif_comparison.svg').write_text(svg,encoding='utf-8')
+    atomic_write_text(out/'sequential_cif_comparison.svg',svg)
     ci=result.get('risk_difference_ci95',[])
     badge='<strong style="background:#FFCC66;color:#663300">Surveillance intensity asymmetry</strong>' if result['surveillance_diagnostics']['warning'] else ''
     tiers=result['comparison_tiers'];naive=tiers['tier_1']['naive_ever_vs_never_primary_event_risk'];single=tiers['tier_1']['single_origin_m0']
@@ -546,7 +563,7 @@ def _write_visuals(out:Path, result:dict):
           f'<p>Unique subjects: {result["n_unique_subjects"]}; person trials: {result["n_person_trials"]}.</p>'
           f'<figure aria-label="Cumulative incidence curves">{svg}</figure></main></html>\n')
     _safe_public(body)
-    (out/'sequential_report.html').write_text(body,encoding='utf-8')
+    atomic_write_text(out/'sequential_report.html',body)
 
 
 def subject_block_bootstrap(data:list[dict],protocol:dict,*,replications:int=200,seed:int=42)->dict:
@@ -557,6 +574,7 @@ def subject_block_bootstrap(data:list[dict],protocol:dict,*,replications:int=200
     for row in data: by.setdefault(row['subject_id'],[]).append(row)
     ids=sorted(by);rng=np.random.default_rng(seed); estimates=[]
     for b in range(replications):
+        check_synthetic_execution_guard()
         sample=[]
         for j,index in enumerate(rng.integers(0,len(ids),len(ids))):
             for row in by[ids[index]]:

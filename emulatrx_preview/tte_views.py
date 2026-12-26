@@ -397,13 +397,25 @@ def report_view(result, root):
 def result_view(result, root):
     state = result["state"]
     if state in ("queued", "running"):
-        stages = {"queued": "等待开始", "protocol_validation": "核对方案", "synthetic_generation": "生成完全合成队列",
+        stages = {"queued": "等待开始", "running": "正在计算", "adopting": "原子发布产物",
+                  "protocol_validation": "核对方案", "synthetic_generation": "生成完全合成队列",
                   "eligibility_screening": "执行资格筛选", "diagnostics": "检查加权与诊断门禁",
                   "estimation": "估计目标与竞争事件", "artifact_audit": "整理报告与审计清单"}
         label = stages.get(result.get("stage"), "处理中")
+        run_id_esc = esc(result["run_id"])
+        cancel_block = ""
+        if (result.get("source_mode") or result.get("project_mode")) == "synthetic_only":
+            cancel_block = (
+                f"<div class='actions'><button type='button' id='btn-cancel-synthetic-run' "
+                f"onclick=\"fetch('/api/v1/tte/runs/{run_id_esc}/cancel',{{method:'POST'}})"
+                f".then(r=>r.json()).then(()=>{{document.getElementById('cancel-run-status').textContent='已请求取消运行，正在回收并发槽位…';}})"
+                f".catch(()=>{{document.getElementById('cancel-run-status').textContent='取消请求失败，请刷新确认状态。';}})\">"
+                f"终止预演（取消运行）</button><span id='cancel-run-status' role='status'></span></div>"
+            )
         return ("<p class='eyebrow'>步骤 3 / 3 · 正在分析</p><h2>合成 TTE 正在运行</h2>"
                 f"<p>当前阶段：<strong>{esc(label)}</strong>。页面每 2 秒自动刷新。</p>"
-                f"<p>运行编号 <code>{esc(result['run_id'])}</code>；若门禁未通过，将只显示诊断及原因。</p>")
+                f"<p>运行编号 <code>{run_id_esc}</code>；若门禁未通过，将只显示诊断及原因。</p>"
+                + cancel_block)
     if state in ("failed", "interrupted"):
         return f"<div class='error'>运行未完成：{esc(result.get('error', state))}</div><p><a href='/protocol/new'>返回方案</a></p>"
     run_id = result["run_id"]

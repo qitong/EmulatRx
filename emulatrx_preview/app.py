@@ -75,7 +75,14 @@ from .wizard_ccw import (
     render_ccw_run_or_blocked_html,
     wizard_ccw_disabled_payload,
 )
-from .wizard_longitudinal import execute_wizard_longitudinal, execute_wizard_misclassification
+from .wizard_longitudinal import (
+    execute_wizard_longitudinal,
+    execute_wizard_misclassification,
+    get_wizard_longitudinal_result,
+    get_wizard_misclassification_result,
+    start_wizard_longitudinal,
+    start_wizard_misclassification,
+)
 from emulatrx_tte._common import is_wizard_longitudinal_enabled
 
 
@@ -93,7 +100,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "RUN_CANCEL_UNSUPPORTED"):
         status_http = 403
     elif exc.code == "MISCLASSIFICATION_QBA_SYNTHETIC_ONLY":
         status_http = 403
@@ -118,8 +125,10 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "HUMAN_CONFIRMATION_REQUIRED", "DESIGN_FREEZE_SYNTHETIC_ONLY",
     ):
         status_http = 422
-    elif exc.code in ("DESIGN_PREFLIGHT_BLOCKED", "DESIGN_VERSION_CONFLICT", "DESIGN_NOT_FROZEN"):
+    elif exc.code in ("DESIGN_PREFLIGHT_BLOCKED", "DESIGN_VERSION_CONFLICT", "DESIGN_NOT_FROZEN", "RUN_CANCELLED", "RUN_CANCEL_UNAVAILABLE"):
         status_http = 409
+    elif exc.code == "RUN_TIMEOUT":
+        status_http = 504
     elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED"):
         status_http = 503
     elif exc.code == "COHORT_FILE_TOO_LARGE":
@@ -1016,6 +1025,7 @@ async def api_get_dual_run(request):
 
 async def api_cancel_synthetic_run(request):
     try:
+        _check_same_origin(request)
         return JSONResponse(runner.cancel_synthetic(request.path_params["run_id"]),
                             status_code=202, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
@@ -1197,14 +1207,24 @@ async def api_v1_tte_ltmle_run_synthetic(request):
     try:
         payload=await _read_json_body(request,max_bytes=2_100_000)
         if not isinstance(payload,dict):raise ContractError("INVALID_LTMLE_PROTOCOL","INVALID_LTMLE_PROTOCOL: object required")
-        return JSONResponse(runner.run_ltmle_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv')),headers={'Cache-Control':'no-store'})
+        async_mode = request.query_params.get("async") == "1"
+        result = runner.run_ltmle_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv'),wait=not async_mode)
+        if async_mode:
+            rid = result["run_id"]
+            return JSONResponse({**result, "status_url": f"/api/dual-runs/{rid}", "cancel_url": f"/api/v1/tte/runs/{rid}/cancel"}, status_code=202, headers={'Cache-Control':'no-store'})
+        return JSONResponse(result,headers={'Cache-Control':'no-store'})
     except ContractError as exc:return _contract_error_json(exc)
 
 async def api_v1_tte_gformula_run_synthetic(request):
     try:
         payload=await _read_json_body(request,max_bytes=2_100_000)
         if not isinstance(payload,dict):raise ContractError("INVALID_GFORMULA_PROTOCOL","INVALID_GFORMULA_PROTOCOL: object required")
-        return JSONResponse(runner.run_gformula_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv')),headers={'Cache-Control':'no-store'})
+        async_mode = request.query_params.get("async") == "1"
+        result = runner.run_gformula_synthetic(payload.get('protocol'),seed=payload.get('seed',42),cases=payload.get('cases',500),cohort_csv=payload.get('cohort_csv'),wait=not async_mode)
+        if async_mode:
+            rid = result["run_id"]
+            return JSONResponse({**result, "status_url": f"/api/dual-runs/{rid}", "cancel_url": f"/api/v1/tte/runs/{rid}/cancel"}, status_code=202, headers={'Cache-Control':'no-store'})
+        return JSONResponse(result,headers={'Cache-Control':'no-store'})
     except ContractError as exc:return _contract_error_json(exc)
 
 async def api_v1_tte_misclassification_qba(request):
@@ -1214,7 +1234,11 @@ async def api_v1_tte_misclassification_qba(request):
         _safe_public(payload)
         if set(payload) - {"protocol", "upstream_run_id"} or "protocol" not in payload:
             raise ContractError("INVALID_MISCLASSIFICATION_PROTOCOL", "request requires protocol and optional upstream_run_id only")
-        result = runner.run_outcome_misclassification_qba(payload["protocol"], upstream_run_id=payload.get("upstream_run_id"))
+        async_mode = request.query_params.get("async") == "1"
+        result = runner.run_outcome_misclassification_qba(payload["protocol"], upstream_run_id=payload.get("upstream_run_id"), wait=not async_mode)
+        if async_mode:
+            rid = result["run_id"]
+            return JSONResponse({**result, "status_url": f"/api/dual-runs/{rid}", "cancel_url": f"/api/v1/tte/runs/{rid}/cancel"}, status_code=202, headers={"Cache-Control": "no-store"})
         return JSONResponse(result, status_code=409 if result.get("gate_status") == "blocked" else 200,
                             headers={"Cache-Control": "no-store"})
     except ContractError as exc:
@@ -1232,7 +1256,11 @@ async def api_v1_tte_sequential_run_synthetic(request):
         from emulatrx_tte._common import is_sequential_trials_enabled
         if not is_sequential_trials_enabled():
             raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
-        result = runner.run_sequential_synthetic(payload.get("protocol"), seed=payload.get("seed", 42), cases=payload.get("cases", 500), cohort_csv=payload.get("cohort_csv"))
+        async_mode = request.query_params.get("async") == "1"
+        result = runner.run_sequential_synthetic(payload.get("protocol"), seed=payload.get("seed", 42), cases=payload.get("cases", 500), cohort_csv=payload.get("cohort_csv"), wait=not async_mode)
+        if async_mode:
+            rid = result["run_id"]
+            return JSONResponse({**result, "status_url": f"/api/dual-runs/{rid}", "cancel_url": f"/api/v1/tte/runs/{rid}/cancel"}, status_code=202, headers={"Cache-Control": "no-store"})
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)
@@ -1241,7 +1269,22 @@ async def api_v1_tte_sequential_run_synthetic(request):
 async def api_v1_tte_wizard_longitudinal(request):
     try:
         payload = await _read_json_body(request, max_bytes=2_100_000)
+        if request.query_params.get("async") == "1":
+            started = start_wizard_longitudinal(payload, runner, request.path_params["method"])
+            return JSONResponse(started, status_code=202, headers={"Cache-Control": "no-store"})
         result = execute_wizard_longitudinal(payload, runner, request.path_params["method"])
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_v1_tte_wizard_longitudinal_status(request):
+    try:
+        result = get_wizard_longitudinal_result(
+            request.path_params["run_id"],
+            runner,
+            request.path_params["method"],
+        )
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)
@@ -1250,6 +1293,9 @@ async def api_v1_tte_wizard_longitudinal(request):
 async def api_v1_tte_wizard_misclassification(request):
     try:
         payload = await _read_json_body(request, max_bytes=65536)
+        if request.query_params.get("async") == "1":
+            started = start_wizard_misclassification(payload, runner)
+            return JSONResponse(started, status_code=202, headers={"Cache-Control": "no-store"})
         result = execute_wizard_misclassification(payload, runner)
         return JSONResponse(result, status_code=409 if not result["gate_passed"] else 200,
                             headers={"Cache-Control": "no-store"})
@@ -1259,6 +1305,14 @@ async def api_v1_tte_wizard_misclassification(request):
         return JSONResponse({"error_code": exc.code, "gate_status": "blocked", "gate_passed": False,
                              "exit_code": 3, "benchmark_badges_enabled": False}, status_code=409,
                             headers={"Cache-Control": "no-store"})
+
+
+async def api_v1_tte_wizard_misclassification_status(request):
+    try:
+        result = get_wizard_misclassification_result(request.path_params["run_id"], runner)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
 
 
 async def api_v1_tte_benchmark(request):
@@ -1336,6 +1390,8 @@ async def show_run(request):
             if result.get("kind") == "ltmle":
                 from emulatrx_tte._common import is_ltmle_enabled
                 if not is_ltmle_enabled():return _contract_error_json(ContractError("LTMLE_DISABLED","LTMLE_DISABLED: module disabled"))
+                if is_running or result["state"] in ("failed", "interrupted"):
+                    return page(handback_banner + result_view(result, run_parent), refresh=is_running)
                 root=runner._path(run_id,user_namespace=ns)
                 report=runner._assert_run_artifact_contained(root,root/'ltmle_report.html')
                 if not report.is_file():return page("报告不存在或已过期。",status=404)
@@ -1345,6 +1401,8 @@ async def show_run(request):
             if result.get("kind") == "gformula":
                 from emulatrx_tte._common import is_gformula_enabled
                 if not is_gformula_enabled():return _contract_error_json(ContractError("GFORMULA_DISABLED","GFORMULA_DISABLED: module disabled"))
+                if is_running or result["state"] in ("failed", "interrupted"):
+                    return page(handback_banner + result_view(result, run_parent), refresh=is_running)
                 root=runner._path(run_id,user_namespace=ns)
                 report=runner._assert_run_artifact_contained(root,root/'gformula_report.html')
                 if not report.is_file():return page("报告不存在或已过期。",status=404)
@@ -1355,11 +1413,15 @@ async def show_run(request):
                 from emulatrx_tte._common import is_sequential_trials_enabled
                 if not is_sequential_trials_enabled():
                     return _contract_error_json(ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled"))
+                if is_running or result["state"] in ("failed", "interrupted"):
+                    return page(handback_banner + result_view(result, run_parent), refresh=is_running)
                 root = runner._path(run_id, user_namespace=ns)
                 report = runner._assert_run_artifact_contained(root, root / "sequential_report.html")
                 if not report.is_file(): return page("运行报告不存在。", status=404)
                 return Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
             if result.get("kind") == "outcome_misclassification_qba":
+                if is_running or result["state"] in ("failed", "interrupted"):
+                    return page(handback_banner + result_view(result, run_parent), refresh=is_running)
                 root = runner._path(run_id, user_namespace=ns)
                 report = runner._assert_run_artifact_contained(root, root / "clinician_executive_dossier.html")
                 return Response(report.read_bytes(), media_type="text/html", headers={"Cache-Control": "no-store"})
@@ -1629,6 +1691,7 @@ inner = Starlette(
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),
         Route("/api/dual-runs/{run_id}/cancel", api_cancel_synthetic_run, methods=["POST"]),
+        Route("/api/v1/tte/runs/{run_id}/cancel", api_cancel_synthetic_run, methods=["POST"]),
         Route("/api/runs/{run_id}/manifest", api_get_artifact_manifest, methods=["GET"]),
         Route("/api/runs/{run_id}/handback-ack", api_acknowledge_handback, methods=["POST"]),
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
@@ -1641,7 +1704,9 @@ inner = Starlette(
         Route("/api/v1/tte/misclassification-qba", api_v1_tte_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", api_v1_tte_wizard_longitudinal, methods=["POST"]),
+        Route("/api/v1/tte/wizard-longitudinal/{method}/runs/{run_id}", api_v1_tte_wizard_longitudinal_status, methods=["GET"]),
         Route("/api/v1/tte/wizard-misclassification/run-synthetic", api_v1_tte_wizard_misclassification, methods=["POST"]),
+        Route("/api/v1/tte/wizard-misclassification/runs/{run_id}", api_v1_tte_wizard_misclassification_status, methods=["GET"]),
         Route("/api/v1/tte/ccw/runs/{run_id}/subject-trajectories", api_v1_tte_ccw_subject_trajectories, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects/{subject_id}", api_v1_tte_ccw_subject_detail, methods=["GET"]),
         Route("/api/v1/tte/ccw/{run_id}/subjects", api_v1_tte_ccw_subjects, methods=["GET"]),

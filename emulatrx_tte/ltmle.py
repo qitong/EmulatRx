@@ -7,7 +7,19 @@ import numpy as np
 from scipy.special import expit, logit
 from scipy.optimize import brentq
 from jsonschema import Draft202012Validator
-from ._common import ContractError, GateBlockedError, check_destination, read_strict_json, json_bytes, is_strict_number, is_ltmle_enabled
+from ._common import (
+    ContractError,
+    GateBlockedError,
+    atomic_publish,
+    atomic_write_bytes,
+    atomic_write_text,
+    check_destination,
+    check_synthetic_execution_guard,
+    is_ltmle_enabled,
+    is_strict_number,
+    json_bytes,
+    read_strict_json,
+)
 from . import gformula as gf
 
 class LTMLEPositivityBlocked(GateBlockedError):
@@ -83,7 +95,16 @@ def _features(row,hist,p,*,action=None,for_g=False):
     return np.asarray(x,float)
 
 def _fit_binary(X,y):
-    return gf._fit(np.asarray(X),np.asarray(y),'binary')[0]
+    X_arr=np.asarray(X,float)
+    y_arr=np.asarray(y,float)
+    if X_arr.ndim!=2 or X_arr.shape[0]==0 or X_arr.shape[1]==0:
+        raise RuntimeError('empty design matrix in LTMLE regression')
+    if not (np.all(np.isfinite(X_arr)) and np.all(np.isfinite(y_arr))):
+        raise np.linalg.LinAlgError('non-finite design matrix or outcome in LTMLE regression')
+    coef=gf._fit(X_arr,y_arr,'binary')[0]
+    if not np.all(np.isfinite(coef)):
+        raise np.linalg.LinAlgError('non-finite regression coefficients in LTMLE fit')
+    return coef
 
 def _se(ic):
     n=len(ic)
@@ -141,8 +162,10 @@ def analyze_ltmle(data,p,*,bootstrap=False,_compare=True,_ignore_gate=False):
         return {'diagnostics':diagnostics,'estimates':None}
     estimates={}
     for regime in p['interventions']:
+        check_synthetic_execution_guard()
         curve=[];ics=[]
         for horizon in range(1,K+1):
+            check_synthetic_execution_guard()
             nextq={};residual=np.zeros(n)
             for k in range(horizon-1,-1,-1):
                 known=[];Y=[];F=[];target=[];fitweight=[];ids=[]
@@ -190,15 +213,57 @@ def analyze_ltmle(data,p,*,bootstrap=False,_compare=True,_ignore_gate=False):
         item.pop('_ic')
     if bootstrap:
         rng=np.random.default_rng(p.get('seed',42)+501);draws={name:[] for name in estimates}
-        for _ in range(p.get('bootstrap_iterations',60)):
-            picks=rng.integers(0,n,n)
-            sample=[dict(r,subject_id=f'SYN-BOOT-{j:06d}') for j,ix in enumerate(picks) for r in by[subjects[int(ix)]]]
-            draw=analyze_ltmle(sample,p,bootstrap=False,_compare=False,_ignore_gate=True)['estimates']
-            for name,item in draw.items():draws[name].append([item['risk'],item['risk_difference'],item['risk_ratio']])
+        target_boots=int(p.get('bootstrap_iterations',60))
+        valid_boots=0;failed_boots=0
+        min_valid_floor=min(5,max(2,target_boots))
+        for _ in range(target_boots):
+            check_synthetic_execution_guard()
+            try:
+                picks=rng.integers(0,n,n)
+                sample=[dict(r,subject_id=f'SYN-BOOT-{j:06d}') for j,ix in enumerate(picks) for r in by[subjects[int(ix)]]]
+                boot_res=analyze_ltmle(sample,p,bootstrap=False,_compare=False,_ignore_gate=True)
+                draw=boot_res.get('estimates')
+                if not isinstance(draw,dict):
+                    failed_boots+=1
+                    continue
+                boot_rows={}
+                valid_draw=True
+                for name in estimates:
+                    item_d=draw.get(name)
+                    if not isinstance(item_d,dict):
+                        valid_draw=False;break
+                    risk_val=item_d.get('risk');rd_val=item_d.get('risk_difference');rr_val=item_d.get('risk_ratio')
+                    if not (is_strict_number(risk_val) and is_strict_number(rd_val)):
+                        valid_draw=False;break
+                    rr_num=float(rr_val) if is_strict_number(rr_val) else float('nan')
+                    boot_rows[name]=[float(risk_val),float(rd_val),rr_num]
+                if not valid_draw:
+                    failed_boots+=1
+                    continue
+                for name,row_vals in boot_rows.items():
+                    draws[name].append(row_vals)
+                valid_boots+=1
+            except (np.linalg.LinAlgError,ValueError,ZeroDivisionError,RuntimeError,FloatingPointError,ContractError,IndexError):
+                failed_boots+=1
+                continue
+        bootstrap_sufficient=valid_boots>=min_valid_floor
+        diagnostics['bootstrap_diagnostics']={
+            'requested_iterations':target_boots,
+            'valid_iterations':valid_boots,
+            'failed_iterations':failed_boots,
+            'min_valid_iterations_floor':min_valid_floor,
+            'sufficient':bootstrap_sufficient,
+            'status':'ok' if bootstrap_sufficient else 'insufficient_valid_draws',
+        }
         for name,item in estimates.items():
-            arr=np.asarray(draws[name],float)
-            item['cluster_bootstrap_ci_95']={key:[float(np.quantile(arr[:,j],.025)),float(np.quantile(arr[:,j],.975))] for j,key in enumerate(('risk','risk_difference','risk_ratio')) if np.all(np.isfinite(arr[:,j]))}
-            bse=float(np.std(arr[:,0],ddof=1));item['se_ratio_eic_over_bootstrap']=item['eic_se']/bse if bse else None
+            if bootstrap_sufficient:
+                arr=np.asarray(draws[name],float)
+                item['cluster_bootstrap_ci_95']={key:[float(np.quantile(arr[:,j],.025)),float(np.quantile(arr[:,j],.975))] for j,key in enumerate(('risk','risk_difference','risk_ratio')) if np.all(np.isfinite(arr[:,j]))}
+                bse=float(np.std(arr[:,0],ddof=1)) if arr.shape[0]>1 else 0.0
+                item['se_ratio_eic_over_bootstrap']=float(item['eic_se']/bse) if (bse>0 and np.isfinite(bse) and np.isfinite(item['eic_se'])) else None
+            else:
+                item['cluster_bootstrap_ci_95']=None
+                item['se_ratio_eic_over_bootstrap']=None
     gp={k:v for k,v in p.items() if k not in ('positivity_gate','dgp_post_outcome_dropout_probability')};gp['model_specification']={}
     gp['time_varying_covariates']=[{k:v for k,v in c.items() if k!='assessed_period_offset'} for c in gp['time_varying_covariates']]
     comparison={}
@@ -222,16 +287,15 @@ def analyze_ltmle(data,p,*,bootstrap=False,_compare=True,_ignore_gate=False):
 def run_ltmle(protocol_path,cohort_path,out):
     _,p=read_strict_json(Path(protocol_path));validate_ltmle_protocol(p);check_destination(Path(out))
     data=read_ltmle_cohort(cohort_path,p);result=analyze_ltmle(data,p,bootstrap=True)
-    out=Path(out);out.mkdir();(out/'ltmle_diagnostics.json').write_bytes(json_bytes(result['diagnostics']))
+    svg_text=None
     if result['estimates'] is not None:
-        (out/'ltmle_estimates.json').write_bytes(json_bytes({**result['estimates'],'limitations':LIMITATIONS}))
         colors=['#167d9d','#d66a39','#7265a7','#34835d'];curves=[]
         for idx,(name,item) in enumerate(result['estimates'].items()):
             for method,values,dash in [('LTMLE',item['cif_curve'],''),('g-formula',result['diagnostics'].get('gformula_cif_curves',{}).get(name), ' stroke-dasharray="5 3"')]:
                 if values is None:continue
                 points=' '.join(f'{40+80*j},{180-140*v:.3f}' for j,v in enumerate(values))
                 curves.append(f'<polyline fill="none" stroke="{colors[idx]}" stroke-width="2"{dash} points="{points}"/>')
-        (out/'ltmle_vs_gformula_cif.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'+''.join(curves)+'</svg>')
+        svg_text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" height="auto" style="max-width:100%;height:auto;display:block">'+''.join(curves)+'</svg>'
     css='body{font-family:system-ui,sans-serif;max-width:1000px;margin:2rem auto;color:#17354b;line-height:1.5}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #d5e1e8;padding:.5rem;text-align:left}th{background:#e9f2f5}.warn{background:#fff0e8;padding:1rem}'
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>纵向 LTMLE 与 g-formula 对照</title><style>',css,'</style><main><h1>纵向 LTMLE 与 g-formula 对照</h1><p class="warn">',html.escape(NOTICE),'</p>']
     parts.append('<section><h2>动态支撑与截尾前权重门禁</h2><table><tr><th>策略</th><th>逐期遵循人数</th><th>最小 ESS</th><th>最小条件概率</th><th>最大累积逆概率权重</th></tr>')
@@ -257,7 +321,14 @@ def run_ltmle(protocol_path,cohort_path,out):
         parts.append('</table></section>')
     parts.append('</main></html>');body=''.join(parts)
     from .executive_dossier import validate_ltmle_executive_dossier_html
-    (out/'ltmle_report.html').write_text(validate_ltmle_executive_dossier_html(body),encoding='utf-8')
+    validated_report=validate_ltmle_executive_dossier_html(body)
+    def _populate(stage: Path) -> None:
+        atomic_write_bytes(stage/'ltmle_diagnostics.json',json_bytes(result['diagnostics']))
+        if result['estimates'] is not None:
+            atomic_write_bytes(stage/'ltmle_estimates.json',json_bytes({**result['estimates'],'limitations':LIMITATIONS}))
+            atomic_write_text(stage/'ltmle_vs_gformula_cif.svg',svg_text)
+        atomic_write_text(stage/'ltmle_report.html',validated_report)
+    atomic_publish(Path(out),_populate)
     if result['estimates'] is None:raise LTMLEPositivityBlocked('DYNAMIC_POSITIVITY_OR_CUMULATIVE_WEIGHT_BLOCKED','DYNAMIC_POSITIVITY_OR_CUMULATIVE_WEIGHT_BLOCKED: support gate blocked')
     return result,0
 

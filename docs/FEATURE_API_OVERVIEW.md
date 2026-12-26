@@ -335,7 +335,7 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 
 ## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（2026-12-21）
 
-下表以 `main@8ccb5554` 加本卡改动后的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **26 个规范工具、6 个兼容别名、32 个工具、10 项只读资源**。
+下表以 `main@8ccb5554` 加本卡改动后的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **27 个规范工具、6 个兼容别名、33 个工具、10 项只读资源**。
 
 | 模块 | CLI 子命令（必填选项） | REST / MCP（必填字段） | 环境开关与拒绝码 |
 | --- | --- | --- | --- |
@@ -346,7 +346,7 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 | W3 | 无独立 CLI；调用 L2/L3 引擎子命令 | `POST /api/v1/tte/wizard-longitudinal/{method}/run-synthetic` (`protocol`)；无独立 MCP 向导工具 | `EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` → `WIZARD_LONGITUDINAL_DISABLED`；`raw_records` → `422 ROW_LEVEL_DATA_PROHIBITED`；外部会话 → `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY` |
 | W4 | 无独立 CLI/MCP；调用 L4 与 S3 现有引擎 | `POST /api/v1/tte/wizard-longitudinal/ltmle/run-synthetic`、`POST /api/v1/tte/wizard-misclassification/run-synthetic`（均 `protocol`） | W3/L4/S3 各自功能开关独立 503；非合成 403、逐行 422、S3 抽样阻断 409 |
 
-26 个规范 MCP 工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`diagnose_synthetic_design_preflight`、`freeze_synthetic_design`、`run_frozen_synthetic_design`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`get_tte_run_status`、`get_tte_artifact_manifest`、`acknowledge_tte_handback`、`get_tte_result_summary`、`analyze_prespecified_subgroup_hte`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。六个兼容别名为 `profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。
+27 个规范 MCP 工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`diagnose_synthetic_design_preflight`、`freeze_synthetic_design`、`run_frozen_synthetic_design`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`cancel_synthetic_run`、`get_tte_run_status`、`get_tte_artifact_manifest`、`acknowledge_tte_handback`、`get_tte_result_summary`、`analyze_prespecified_subgroup_hte`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。六个兼容别名为 `profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。
 
 `SYN-CONTRACT-01..03` 使用 `tests/test_contract_alignment_1221.py` 核对该清单、两份概览、官方 L2/L3 纵向样例及四作业 CI。
 
