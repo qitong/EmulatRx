@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
@@ -84,8 +86,18 @@ MAX_MULTIPART_OVERHEAD_BYTES = 128 * 1024
 _UPLOAD_TICKET_PATH = re.compile(r"^/api/sessions/upload-ticket/[A-Za-z0-9_-]{16,128}\Z")
 
 
-class _UploadTooLargeError(Exception):
-    """Raised when an incoming multipart cohort upload exceeds the 25 MB limit."""
+class _UploadTooLargeError(MultiPartException):
+    """Raised when an incoming multipart cohort upload exceeds the 25 MB limit.
+
+    Inherits from ``MultiPartException`` so every Starlette version (including
+    releases whose ``MultiPartParser.parse()`` closes spooled files only inside
+    ``except MultiPartException:``) deterministically closes all created
+    ``SpooledTemporaryFile`` handles before propagating HTTP 413.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        Exception.__init__(self, message)
 
 
 def _public_interpretation(interp: dict) -> dict:
@@ -318,10 +330,79 @@ figure{{display:inline-block;vertical-align:top;max-width:48.5%;min-width:320px;
     )
 
 
+def _normalize_origin_tuple(scheme: str, host: str, port: int | None) -> tuple[str, str, int]:
+    norm_scheme = scheme.strip().lower()
+    if norm_scheme not in ("http", "https"):
+        raise ContractError("ORIGIN_MISMATCH", "request origin scheme must be http or https")
+    norm_host = host.strip().lower().rstrip(".")
+    if not norm_host:
+        raise ContractError("ORIGIN_MISMATCH", "request origin is missing host")
+    norm_port = port if port is not None else (443 if norm_scheme == "https" else 80)
+    return (norm_scheme, norm_host, norm_port)
+
+
+def _expected_request_origin(request) -> tuple[str, str, int]:
+    req_scheme = (request.scope.get("scheme") or request.url.scheme or "").strip().lower()
+    host_header = (request.headers.get("host") or "").strip()
+    if not host_header:
+        raise ContractError("ORIGIN_MISMATCH", "missing Host header for same-origin verification")
+    parsed_host = urlsplit(f"{req_scheme}://{host_header}")
+    if (
+        not parsed_host.hostname
+        or parsed_host.path
+        or parsed_host.query
+        or parsed_host.fragment
+        or parsed_host.username is not None
+        or parsed_host.password is not None
+    ):
+        raise ContractError("ORIGIN_MISMATCH", "malformed Host header for same-origin verification")
+    try:
+        host_port = parsed_host.port
+    except ValueError as exc:
+        raise ContractError("ORIGIN_MISMATCH", "malformed Host port for same-origin verification") from exc
+    return _normalize_origin_tuple(req_scheme, parsed_host.hostname, host_port)
+
+
 def _check_same_origin(request):
     origin = request.headers.get("origin")
-    if origin and urlsplit(origin).netloc != request.headers.get("host"):
-        raise ContractError("ORIGIN_MISMATCH", "request origin does not match host")
+    if origin is not None:
+        parsed_origin = urlsplit(origin.strip())
+        if (
+            parsed_origin.scheme.lower() not in ("http", "https")
+            or not parsed_origin.hostname
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+        ):
+            raise ContractError("ORIGIN_MISMATCH", "request origin does not match expected scheme, host, and port")
+        try:
+            origin_port = parsed_origin.port
+        except ValueError as exc:
+            raise ContractError("ORIGIN_MISMATCH", "request origin has invalid port") from exc
+        origin_tuple = _normalize_origin_tuple(parsed_origin.scheme, parsed_origin.hostname, origin_port)
+        if origin_tuple != _expected_request_origin(request):
+            raise ContractError("ORIGIN_MISMATCH", "request origin does not match expected scheme, host, and port")
+        return
+
+    referer = request.headers.get("referer")
+    if referer is not None:
+        parsed_ref = urlsplit(referer.strip())
+        if (
+            parsed_ref.scheme.lower() not in ("http", "https")
+            or not parsed_ref.hostname
+            or parsed_ref.username is not None
+            or parsed_ref.password is not None
+        ):
+            raise ContractError("ORIGIN_MISMATCH", "request referer does not match expected scheme, host, and port")
+        try:
+            ref_port = parsed_ref.port
+        except ValueError as exc:
+            raise ContractError("ORIGIN_MISMATCH", "request referer has invalid port") from exc
+        ref_tuple = _normalize_origin_tuple(parsed_ref.scheme, parsed_ref.hostname, ref_port)
+        if ref_tuple != _expected_request_origin(request):
+            raise ContractError("ORIGIN_MISMATCH", "request referer does not match expected scheme, host, and port")
 
 
 async def _read_json_body(request, max_bytes=256 * 1024):
@@ -414,6 +495,33 @@ def _parse_content_length(request) -> int | None:
     return int(cleaned)
 
 
+async def _parse_bounded_multipart_form(request):
+    """Parse multipart form under a 25 MB + 128 KiB wire-byte ceiling with deterministic spooled-file cleanup."""
+    seen_wire_bytes = 0
+    too_large_msg: str | None = None
+
+    async def bounded_receive():
+        nonlocal seen_wire_bytes, too_large_msg
+        message = await request.receive()
+        if message.get("type") == "http.request":
+            chunk_bytes = message.get("body", b"") or b""
+            seen_wire_bytes += len(chunk_bytes)
+            if seen_wire_bytes > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
+                too_large_msg = "流式上传数据超过 25 MB 上限，已立即中止接收。"
+                raise _UploadTooLargeError(too_large_msg)
+        return message
+
+    bounded_req = StarletteRequest(request.scope, receive=bounded_receive)
+    try:
+        return await bounded_req.form(max_files=1, max_fields=6, max_part_size=64 * 1024)
+    except (MultiPartException, StarletteHTTPException) as exc:
+        if too_large_msg is not None:
+            raise _UploadTooLargeError(too_large_msg) from exc
+        if isinstance(exc, MultiPartException):
+            raise
+        raise MultiPartException(str(exc.detail)) from exc
+
+
 async def api_upload_with_ticket(request):
     """Single-use ticket stream. Authentication is the unguessable ticket, not Web Basic."""
     try:
@@ -431,20 +539,7 @@ async def api_upload_with_ticket(request):
                 raise _UploadTooLargeError("上传请求超过 25 MB 上限（Content-Length 超限），已拒绝接收。")
         upload_name = None
         if is_multipart:
-            seen_wire_bytes = 0
-
-            async def bounded_receive():
-                nonlocal seen_wire_bytes
-                message = await request.receive()
-                if message.get("type") == "http.request":
-                    chunk_bytes = message.get("body", b"") or b""
-                    seen_wire_bytes += len(chunk_bytes)
-                    if seen_wire_bytes > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
-                        raise _UploadTooLargeError("流式上传数据超过 25 MB 上限，已立即中止接收。")
-                return message
-
-            bounded_req = StarletteRequest(request.scope, receive=bounded_receive)
-            form_data = await bounded_req.form(max_files=1, max_fields=6, max_part_size=64 * 1024)
+            form_data = await _parse_bounded_multipart_form(request)
             try:
                 upload = form_data.get("file")
                 if upload is None:
@@ -489,6 +584,12 @@ async def api_upload_with_ticket(request):
         return JSONResponse(
             {"error": f"COHORT_FILE_TOO_LARGE: {exc}", "code": "COHORT_FILE_TOO_LARGE", "error_code": "COHORT_FILE_TOO_LARGE"},
             status_code=413,
+            headers={"Cache-Control": "no-store"},
+        )
+    except MultiPartException as exc:
+        return JSONResponse(
+            {"error": f"INVALID_MULTIPART: {exc.message}", "code": "INVALID_MULTIPART", "error_code": "INVALID_MULTIPART"},
+            status_code=400,
             headers={"Cache-Control": "no-store"},
         )
     except ContractError as exc:
@@ -541,20 +642,7 @@ async def api_upload_or_load_session(request):
                 sample_id=sample_id,
             )
         elif ctype.startswith("multipart/form-data"):
-            seen_wire_bytes = 0
-
-            async def bounded_receive():
-                nonlocal seen_wire_bytes
-                message = await request.receive()
-                if message.get("type") == "http.request":
-                    chunk_bytes = message.get("body", b"") or b""
-                    seen_wire_bytes += len(chunk_bytes)
-                    if seen_wire_bytes > MAX_USER_COHORT_BYTES + MAX_MULTIPART_OVERHEAD_BYTES:
-                        raise _UploadTooLargeError("流式上传数据超过 25 MB 上限，已立即中止接收。")
-                return message
-
-            bounded_req = StarletteRequest(request.scope, receive=bounded_receive)
-            form_data = await bounded_req.form(max_files=1, max_fields=6, max_part_size=64 * 1024)
+            form_data = await _parse_bounded_multipart_form(request)
             try:
                 upload = form_data.get("file")
                 if upload is None or not hasattr(upload, "read"):
@@ -594,8 +682,14 @@ async def api_upload_or_load_session(request):
         )
     except _UploadTooLargeError as exc:
         return JSONResponse(
-            {"error": f"COHORT_FILE_TOO_LARGE: {exc}", "code": "COHORT_FILE_TOO_LARGE"},
+            {"error": f"COHORT_FILE_TOO_LARGE: {exc}", "code": "COHORT_FILE_TOO_LARGE", "error_code": "COHORT_FILE_TOO_LARGE"},
             status_code=413,
+            headers={"Cache-Control": "no-store"},
+        )
+    except MultiPartException as exc:
+        return JSONResponse(
+            {"error": f"INVALID_MULTIPART: {exc.message}", "code": "INVALID_MULTIPART", "error_code": "INVALID_MULTIPART"},
+            status_code=400,
             headers={"Cache-Control": "no-store"},
         )
     except ContractError as exc:

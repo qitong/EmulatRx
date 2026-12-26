@@ -58,6 +58,7 @@ from emulatrx_tte import (
     verify_and_enrich_target_rct,
     write_protocol_documents_to_dir,
 )
+from emulatrx_tte.cohort_ingest import assert_no_pii_columns
 from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
 from emulatrx_tte.subgroup_hte import (
     analyze_subgroup_hte, assert_subgroup_hte_enabled, is_subgroup_hte_enabled, render_subgroup_svg,
@@ -3029,6 +3030,7 @@ class TTERunner:
             raise ContractError("COHORT_FILE_TOO_LARGE", "上传数据文件超过 25 MB 限制。")
 
         df, delimiter, encoding = read_tabular_cohort_bytes(raw_bytes, filename=filename)
+        assert_no_pii_columns(df.columns)
         input_sha = hashlib.sha256(raw_bytes).hexdigest()
 
         if synth_only:

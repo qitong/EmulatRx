@@ -41,8 +41,8 @@ MIN_K_ANONYMITY_CATEGORY_COUNT = 5
 
 # Regexes matching identifier-like column names, subject IDs, person names, or numeric identifiers
 ID_COL_RE = re.compile(
-    r"(?:^|_)(?:id|pat|patient|subj|subject|case_no|case_id|mrn|hosp|record|ssn|uuid|name|phone|mobile|tel|telephone|address|email|site_id|id_card|idcard|national_id)(?:$|_)"
-    r"|姓名|患者姓名|病人姓名|患者名|身份证|证件号|手机|电话|座机|住址|地址|住院号|病案号|就诊卡号|诊疗卡号|门诊号|医保号|社保号|邮箱",
+    r"(?:^|_)(?:id|pat|patient|subj|subject|case_no|case_id|mrn|medical_record_number|hosp|record|ssn|uuid|name|phone|mobile|tel|telephone|address|email|site_id|id_card|idcard|national_id)(?:$|_)"
+    r"|姓名|患者姓名|病人姓名|受试者姓名|患者名|病人名|身份证|证件号|手机|电话|座机|联系方式|住址|地址|住院号|病案号|病案编号|病历号|病历编号|就诊卡号|就诊号|诊疗卡号|门诊号|医保号|医保卡号|社保号|社保卡号|邮箱|微信",
     re.IGNORECASE,
 )
 ID_VALUE_RE = re.compile(
@@ -527,11 +527,13 @@ def _sanitize_column_name_for_llm(col_name: str, col_idx: int) -> str:
 
 def sanitize_profile_for_llm(profile: dict, user_note: str = "") -> dict:
     """Build a strictly whitelisted aggregate schema summary with anonymous placeholders for non-whitelisted categories."""
+    from .cohort_ingest import is_pii_column_name
+
     safe_columns: list[dict] = []
     for idx, col in enumerate(profile.get("columns", [])):
         col_name = str(col.get("name", ""))
         role = str(col.get("inferred_role", ""))
-        if role == "identifier" or ID_COL_RE.search(col_name):
+        if role == "identifier" or ID_COL_RE.search(col_name) or is_pii_column_name(col_name):
             continue
         entry: dict = {
             "name": _sanitize_column_name_for_llm(col_name, idx),

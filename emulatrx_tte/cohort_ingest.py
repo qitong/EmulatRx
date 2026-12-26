@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import unicodedata
 
 import numpy as np
 import pandas as pd
@@ -243,21 +244,64 @@ def _classify_outcome_values(distinct_vals: list[str]) -> dict[str, list[str]]:
     }
 
 
-_PII_COLUMN_RE = re.compile(
+_ZERO_WIDTH_AND_SEP_RE = re.compile(r"[\s\u200b\u200c\u200d\ufeff\-_./:：()（）\[\]【】]+")
+
+_PII_ZH_COMPACT_RE = re.compile(
     r"(?:"
-    r"姓名|患者姓名|病人姓名|患者名|身份证|身份证号|证件号|"
-    r"手机|手机号|电话|联系电话|座机|"
-    r"住址|家庭住址|联系地址|居住地址|地址|"
-    r"住院号|病案号|就诊卡号|诊疗卡号|门诊号|医保号|社保号|邮箱|电子邮箱|"
-    r"(?:^|_)(?:phone|mobile|tel|telephone|patient_name|full_name|id_card|idcard|national_id|mrn|ssn|address|home_address|email|site_id)(?:$|_)"
-    r")",
+    r"姓名|患者姓名|病人姓名|受试者姓名|患者名|病人名|"
+    r"身份证|身份证号|身份证件|证件号|证件号码|"
+    r"手机|手机号|手机号码|电话|联系电话|电话号码|座机|联系方式|"
+    r"住址|家庭住址|居住地址|联系地址|通讯地址|现住址|户籍地址|详细地址|地址|"
+    r"住院号|住院流水号|病案号|病案编号|病历号|病历编号|门诊号|门诊流水号|"
+    r"就诊卡号|就诊号|诊疗卡号|医保号|医保卡号|社保号|社保卡号|医疗保险号|"
+    r"邮箱|电子邮箱|微信号|微信"
+    r")"
+)
+
+_PII_EN_TOKEN_RE = re.compile(
+    r"(?:^|[_\-\s./])(?:phone|mobile|tel|telephone|patient_name|full_name|id_card|idcard|national_id|mrn|medical_record_number|ssn|address|home_address|email|site_id)(?:$|[_\-\s./])",
     re.IGNORECASE,
 )
+
+# Backwards-compatible alias kept for any callers inspecting the module-level regex.
+_PII_COLUMN_RE = _PII_ZH_COMPACT_RE
+
+
+def normalize_column_header_for_pii(col_name: object) -> tuple[str, str]:
+    """Return ``(nfkc_stripped, compact_no_sep)`` for Unicode/whitespace-resilient PII header checks."""
+    nfkc = unicodedata.normalize("NFKC", str(col_name or "")).strip()
+    compact = _ZERO_WIDTH_AND_SEP_RE.sub("", nfkc)
+    return nfkc, compact
+
+
+def is_pii_column_name(col_name: object) -> bool:
+    """Return True if ``col_name`` matches any direct Chinese/English PII column header."""
+    nfkc, compact = normalize_column_header_for_pii(col_name)
+    if not compact:
+        return False
+    if _PII_ZH_COMPACT_RE.search(compact):
+        return True
+    if _PII_EN_TOKEN_RE.search(nfkc):
+        return True
+    en_underscored = re.sub(r"[\s\-./]+", "_", nfkc.lower()).strip("_")
+    if _PII_EN_TOKEN_RE.search(en_underscored):
+        return True
+    return False
 
 
 def detect_pii_column_names(columns: list[str] | tuple[str, ...] | pd.Index) -> list[str]:
     """Return column names matching direct Chinese/English PII headers (fail-closed)."""
-    return [str(col) for col in columns if _PII_COLUMN_RE.search(str(col))]
+    return [str(col) for col in columns if is_pii_column_name(col)]
+
+
+def assert_no_pii_columns(columns: list[str] | tuple[str, ...] | pd.Index) -> None:
+    """Fail-closed guard raising ``ContractError('PII_COLUMN_PROHIBITED', ...)`` if any PII column is present."""
+    pii_cols = detect_pii_column_names(columns)
+    if pii_cols:
+        raise ContractError(
+            "PII_COLUMN_PROHIBITED",
+            f"检测到受阻断的明文隐私/PII 字段（{', '.join(pii_cols)}），已强制 fail-closed 拦截；请先在本地彻底删除所有直接标识符列后再上传或导入。",
+        )
 
 
 def profile_cohort_dataframe(df: pd.DataFrame, *, filename: str = "cohort.csv", input_sha256: str = "") -> dict:
@@ -292,7 +336,7 @@ def profile_cohort_dataframe(df: pd.DataFrame, *, filename: str = "cohort.csv", 
         id_val_ratio = (
             sum(1 for sv in sample_strs if ID_VALUE_RE.match(sv)) / len(sample_strs) if sample_strs else 0.0
         )
-        is_pii_col = bool(_PII_COLUMN_RE.search(col))
+        is_pii_col = is_pii_column_name(col)
         is_id = bool(
             is_pii_col
             or (ID_COL_RE.search(col) and n_unique >= max(10, int(0.5 * len(non_null))))
@@ -490,7 +534,7 @@ def detect_missing_clinical_semantics(df: pd.DataFrame, profile: dict) -> dict:
     quarantined: list[str] = []
     for column in profile.get("columns") or []:
         name = str(column.get("name", ""))
-        if column.get("inferred_role") == "identifier" or _PII_COLUMN_RE.search(name):
+        if column.get("inferred_role") == "identifier" or is_pii_column_name(name):
             quarantined.append(name)
     questions: list[dict] = []
     treatment_cols = profile.get("candidate_treatment_columns") or []
@@ -589,7 +633,7 @@ def recommend_column_mapping(profile: dict, target_rct: dict | None = None) -> d
         cname = col["name"]
         if cname in excluded_roles:
             continue
-        if col["inferred_role"] in ("identifier", "constant_or_unusable") or _PII_COLUMN_RE.search(cname):
+        if col["inferred_role"] in ("identifier", "constant_or_unusable") or is_pii_column_name(cname):
             continue
         if cname.strip().lower().startswith(("nco_", "negative_control")):
             continue
@@ -794,12 +838,7 @@ def ingest_user_cohort(
     if is_synthetic_instance_only():
         assert_synthetic_builtin_cohort_bytes(raw_bytes, df_raw)
 
-    pii_cols = detect_pii_column_names(df_raw.columns)
-    if pii_cols:
-        raise ContractError(
-            "PII_COLUMN_PROHIBITED",
-            f"检测到受阻断的明文隐私/PII 字段（{', '.join(pii_cols)}），已强制 fail-closed 拦截；请删除所有直接标识符列后再导入。",
-        )
+    assert_no_pii_columns(df_raw.columns)
 
     trt_col = str(mapping.get("treatment_column", "")).strip()
     comp_val = str(mapping.get("comparator_value", "")).strip()
