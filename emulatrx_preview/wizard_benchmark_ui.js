@@ -589,8 +589,11 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, re
       <p>${escHtml(report.negative_control_window_message_zh || '')}</p>
       ${report.prior_negative_control_alert_preserved ? '<p><strong>本运行先前的 NCO 红灯已保留；切换窗口不能撤销该告警。</strong></p>' : ''}
       ${windows.map(w => {
-        const d = w.diagnostic || {}, span = w.window || {};
-        return `<p data-nco-window="${escHtml(span.label || '')}"><strong>${escHtml(span.label || '')} [${escHtml(span.start_day)}, ${escHtml(span.end_day)}] 日</strong> · ${escHtml(d.status || '')} · 事件数（试验/对照）${escHtml(d.events_treated ?? '—')} / ${escHtml(d.events_control ?? '—')} · ${escHtml((d.primary_estimand || '—').toUpperCase())} ${bmFmt(d.estimate)} · 95% CI [${bmFmt(d.ci_lower)}, ${bmFmt(d.ci_upper)}] · ${escHtml(d.message_zh || '')}</p>`;
+        const d = w.diagnostic || {}, span = w.window || {}, rs = w.risk_set || {};
+        const riskSetText = rs.n_at_risk_treated !== undefined
+          ? ` · 风险集（试验/对照）${escHtml(rs.n_at_risk_treated)} / ${escHtml(rs.n_at_risk_control)}${rs.sparse_risk_set_denominator ? '（稀疏分母警示）' : ''}`
+          : '';
+        return `<p data-nco-window="${escHtml(span.label || '')}"><strong>${escHtml(span.label || '')} [${escHtml(span.start_day)}, ${escHtml(span.end_day)}] 日</strong> · ${escHtml(d.status || '')}${riskSetText} · 事件数（试验/对照）${escHtml(d.events_treated ?? '—')} / ${escHtml(d.events_control ?? '—')} · ${escHtml((d.primary_estimand || '—').toUpperCase())} ${bmFmt(d.estimate)} · 95% CI [${bmFmt(d.ci_lower)}, ${bmFmt(d.ci_upper)}] · ${escHtml(d.message_zh || '')}</p>`;
       }).join('')}
     </div>` : '';
   if (!nco) {

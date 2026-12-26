@@ -372,12 +372,20 @@ process.stdout.write(JSON.stringify({ html }));
         self.assertTrue(switched_report["negative_control"]["residual_confounding_alert"])
         self.assertFalse(switched_report["consistency_conclusion_allowed"])
 
-        # The established run_id call without NCO and the unbound SYN demo remain valid.
-        for arguments in ({"run_id": rid, "nct_id": "NCT01243424"},
-                          {"synthetic_demo": "clean_null", "n": 400}):
-            legacy = mcp_call(arguments)
-            self.assertFalse(legacy.get("isError"), legacy)
-            self.assertEqual(json.loads(legacy["content"][0]["text"])["status"], "benchmarked")
+        # The established run_id call without NCO and the unbound SYN demo remain valid,
+        # AND the locked run without NCO must still preserve its prior red alert (no whitewashing).
+        legacy_run = mcp_call({"run_id": rid, "nct_id": "NCT01243424"})
+        self.assertFalse(legacy_run.get("isError"), legacy_run)
+        legacy_run_report = json.loads(legacy_run["content"][0]["text"])
+        self.assertEqual(legacy_run_report["status"], "benchmarked")
+        self.assertTrue(legacy_run_report["prior_negative_control_alert_preserved"])
+        self.assertTrue(legacy_run_report["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(legacy_run_report["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(legacy_run_report["consistency_conclusion_allowed"])
+
+        legacy_demo = mcp_call({"synthetic_demo": "clean_null", "n": 400})
+        self.assertFalse(legacy_demo.get("isError"), legacy_demo)
+        self.assertEqual(json.loads(legacy_demo["content"][0]["text"])["status"], "benchmarked")
 
     def test_positive_1_carolina_public_results_receipt_smd_bars_and_rct_duplicate(self):
         home = self.client.get("/", headers=self.auth)
@@ -1684,6 +1692,162 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertTrue(bm_shadow_body["negative_control"]["residual_confounding_alert"])
         self.assertEqual(bm_shadow_body["negative_control"]["alert_code"], "NEGATIVE_CONTROL_BIAS_DETECTED")
         self.assertFalse(bm_shadow_body["consistency_conclusion_allowed"])
+
+    def test_syn_p01_06_no_nco_followup_cannot_whitewash_prior_red_alert_full_or_window(self):
+        # Part A: Full-period red NCO alert on a locked run cannot be whitewashed by
+        # a subsequent REST or MCP benchmark request omitting NCO parameters (nor via a mismatched NCT bounce).
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        red_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
+            },
+        )
+        self.assertEqual(red_resp.status_code, 200, red_resp.text[:600])
+        red_report = red_resp.json()
+        self.assertTrue(red_report["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(red_report["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(red_report["consistency_conclusion_allowed"])
+
+        # Follow-up REST request WITHOUT any NCO parameters must stay fail-closed and preserve the red alert.
+        followup_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(followup_resp.status_code, 200, followup_resp.text[:600])
+        followup = followup_resp.json()
+        self.assertEqual(followup["status"], "benchmarked")
+        self.assertTrue(followup["prior_negative_control_alert_preserved"])
+        self.assertTrue(followup["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(followup["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(followup["consistency_conclusion_allowed"])
+        self.assertEqual(
+            followup["negative_control_time_receipt"]["run_sha256"],
+            red_report["negative_control_time_receipt"]["run_sha256"],
+        )
+
+        # Persisted benchmark_result.json, executive dossier, and rendered UI must all remain red/locked.
+        persisted = json.loads((self.service.runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted["prior_negative_control_alert_preserved"])
+        self.assertEqual(persisted["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted["consistency_conclusion_allowed"])
+        html = self._render_report_in_vm(followup)
+        self.assertIn('data-nco-bias-alert="1"', html)
+        self.assertNotIn("bm-badge-ok", html)
+        dossier = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier.status_code, 200)
+        self.assertNotIn('class="badge badge-proximity"', dossier.text)
+        self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", dossier.text)
+
+        # Even bouncing through a mismatched NCT (blocked) and back to a non-NCO request cannot launder the red alert.
+        mismatch = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT02578680"},
+        )
+        self.assertEqual(mismatch.status_code, 200, mismatch.text[:600])
+        self.assertEqual(mismatch.json()["status"], "blocked_protocol_mismatch")
+        after_bounce = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(after_bounce.status_code, 200, after_bounce.text[:600])
+        after_bounce_body = after_bounce.json()
+        self.assertTrue(after_bounce_body["prior_negative_control_alert_preserved"])
+        self.assertEqual(after_bounce_body["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(after_bounce_body["consistency_conclusion_allowed"])
+
+        # Part B: Window-only red alert (full-period NCO is green, short window is red) must neither
+        # overwrite full-period status nor be whitewashed by a follow-up non-NCO request.
+        import pandas as pd
+        from emulatrx_tte.sample_cohorts import generate_sample_cohort_csv_bytes
+
+        _fname, raw_csv = generate_sample_cohort_csv_bytes("t2dm_cv_carolina")
+        df = pd.read_csv(io.BytesIO(raw_csv))
+        # Equal full-period NCO rates across arms (green), but timing strongly differs by arm (red short/long windows).
+        df["nco_window_only"] = 0
+        df["nco_window_time_days"] = 90
+        for arm_val, early_count in (("Linagliptin", 40), ("Glimepiride", 10)):
+            arm_idx = df.index[df["initiated_drug"] == arm_val].tolist()
+            event_idx = arm_idx[:50]
+            df.loc[event_idx, "nco_window_only"] = 1
+            df.loc[event_idx[:early_count], "nco_window_time_days"] = 10
+            df.loc[event_idx[early_count:], "nco_window_time_days"] = 45
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up_win = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_window_only_red.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up_win.status_code, 200, up_win.text)
+        sid_win = up_win.json()["session_id"]
+        sr_win = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid_win, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr_win.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        win_map = dict(up_win.json()["default_mapping"])
+        win_map["treatment_column"] = "initiated_drug"
+        win_map["covariate_columns"] = ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"]
+        win_map["bootstrap_iterations"] = 20
+        run_win = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid_win, "mapping": win_map, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_win.status_code, 202, run_win.text)
+        fin_win = self._wait_dual_run(run_win.json()["run_id"])
+        self.assertEqual(fin_win["state"], "completed")
+        win_rid = fin_win["run_id"]
+
+        win_red_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": win_rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_window_only",
+                **_nco_window_fields("nco_window_time_days"),
+            },
+        )
+        self.assertEqual(win_red_resp.status_code, 200, win_red_resp.text[:600])
+        win_red = win_red_resp.json()
+        self.assertFalse(win_red["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(win_red["negative_control_full_period"]["residual_confounding_alert"])
+        self.assertIs(win_red["primary_nco_overwritten_by_window"], False)
+        self.assertTrue(win_red["window_level_residual_confounding_alert"])
+        self.assertTrue(win_red["negative_control_window_alerts"])
+        self.assertEqual(win_red["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(win_red["consistency_conclusion_allowed"])
+
+        # Follow-up non-NCO request on the window-only-red run must preserve the window red alert!
+        win_followup_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": win_rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(win_followup_resp.status_code, 200, win_followup_resp.text[:600])
+        win_followup = win_followup_resp.json()
+        self.assertTrue(win_followup["prior_negative_control_alert_preserved"])
+        self.assertTrue(win_followup["window_level_residual_confounding_alert"])
+        self.assertTrue(win_followup["negative_control_window_alerts"])
+        self.assertFalse(win_followup["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(win_followup["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(win_followup["consistency_conclusion_allowed"])
 
 
 if __name__ == "__main__":

@@ -433,6 +433,122 @@ def _lock_persisted_run_roles_on_cohort(
     return enriched, locked_treatment_col, locked_outcome_col, locked_weight_col
 
 
+def _extract_red_window_alerts(report: dict) -> list[dict]:
+    alerts = report.get("negative_control_window_alerts")
+    if isinstance(alerts, list) and alerts:
+        return [dict(item) for item in alerts if isinstance(item, dict)]
+    windows = report.get("negative_control_windows")
+    if not isinstance(windows, list):
+        return []
+    extracted: list[dict] = []
+    for item in windows:
+        if not isinstance(item, dict):
+            continue
+        diag = item.get("diagnostic")
+        win = item.get("window")
+        if isinstance(diag, dict) and diag.get("residual_confounding_alert"):
+            extracted.append(
+                {
+                    "label": win.get("label") if isinstance(win, dict) else None,
+                    "start_day": win.get("start_day") if isinstance(win, dict) else None,
+                    "end_day": win.get("end_day") if isinstance(win, dict) else None,
+                    "alert_code": diag.get("alert_code") or diag.get("gate_code"),
+                    "estimate": diag.get("estimate"),
+                    "p_nco": diag.get("p_nco"),
+                }
+            )
+    return extracted
+
+
+def _has_red_nco_alert(report: object) -> bool:
+    if not isinstance(report, dict):
+        return False
+    nco = report.get("negative_control")
+    if isinstance(nco, dict) and nco.get("residual_confounding_alert"):
+        return True
+    full_nco = report.get("negative_control_full_period")
+    if isinstance(full_nco, dict) and full_nco.get("residual_confounding_alert"):
+        return True
+    if report.get("window_level_residual_confounding_alert") or report.get("negative_control_any_alert"):
+        return True
+    if report.get("overall_validity_flag") == "high_residual_bias_risk":
+        return True
+    return bool(_extract_red_window_alerts(report))
+
+
+def _load_prior_benchmark_report(runner, run_id: str) -> dict | None:
+    prior_path = runner._path(run_id) / "benchmark_result.json"  # noqa: SLF001
+    if not prior_path.is_file():
+        return None
+    prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
+    with prior_path.open("r", encoding="utf-8") as stream:
+        previous = json.load(stream)
+    return previous if isinstance(previous, dict) else None
+
+
+def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_requested: bool) -> dict:
+    """Fail-closed guard: a prior red NCO alert (full-period or window) can never be whitewashed."""
+    if not isinstance(previous, dict) or not _has_red_nco_alert(previous):
+        return result
+
+    prior_nco = previous.get("negative_control")
+    prior_full_nco = previous.get("negative_control_full_period")
+    prior_full_red = bool(
+        (isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"))
+        or (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert"))
+    )
+    prior_window_alerts = _extract_red_window_alerts(previous)
+    prior_window_red = bool(previous.get("window_level_residual_confounding_alert") or prior_window_alerts)
+
+    current_nco = result.get("negative_control")
+    current_full_red = bool(isinstance(current_nco, dict) and current_nco.get("residual_confounding_alert"))
+    current_window_alerts = _extract_red_window_alerts(result)
+    current_window_red = bool(result.get("window_level_residual_confounding_alert") or current_window_alerts)
+
+    preserved = False
+    if prior_full_red and not current_full_red:
+        source_full_red = prior_full_nco if (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert")) else prior_nco
+        if isinstance(source_full_red, dict):
+            result["negative_control"] = dict(source_full_red)
+            result["negative_control_full_period"] = dict(source_full_red)
+            preserved = True
+    elif not nco_requested and isinstance(prior_nco, dict) and result.get("negative_control") is None:
+        result["negative_control"] = dict(prior_nco)
+        if isinstance(prior_full_nco, dict):
+            result["negative_control_full_period"] = dict(prior_full_nco)
+        preserved = True
+
+    if prior_window_red and not current_window_red:
+        result["window_level_residual_confounding_alert"] = True
+        if prior_window_alerts:
+            result["negative_control_window_alerts"] = prior_window_alerts
+        preserved = True
+
+    if not nco_requested:
+        for key in (
+            "negative_control_time_receipt",
+            "negative_control_windows",
+            "negative_control_window_comparability",
+            "negative_control_window_message_zh",
+        ):
+            if key not in result and key in previous:
+                result[key] = previous[key]
+                preserved = True
+
+    effective_full_red = bool((result.get("negative_control") or {}).get("residual_confounding_alert"))
+    effective_window_red = bool(result.get("window_level_residual_confounding_alert") or _extract_red_window_alerts(result))
+    result["negative_control_any_alert"] = True
+    result["negative_control_alert_sources"] = [
+        src for src, active in (("full_period", effective_full_red), ("window", effective_window_red)) if active
+    ] or list(previous.get("negative_control_alert_sources") or ["prior_red_alert"])
+    if preserved or not nco_requested or not (current_full_red or current_window_red):
+        result["prior_negative_control_alert_preserved"] = True
+    result["consistency_conclusion_allowed"] = False
+    if result.get("status") == "benchmarked":
+        result["overall_validity_flag"] = "high_residual_bias_risk"
+    return result
+
+
 def execute_rest_benchmark(payload: dict, runner) -> dict:
     """Execute ``POST /api/v1/tte/benchmark`` preserving authoritative persisted run state."""
     if not is_benchmarking_enabled():
@@ -510,6 +626,8 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             if key in payload
         }
 
+        previous = _load_prior_benchmark_report(runner, run_id)
+
         # Strict persisted NCT parity guard: a run already bound to a specific NCT######## cannot swap to another NCT########
         persisted_nct = _extract_persisted_target_nct(sanitized_record)
         if persisted_nct:
@@ -518,7 +636,11 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             if (_NCT_ID_RE.fullmatch(req_nct_token) and req_nct_token != persisted_nct) or (
                 study_nct_token and study_nct_token != persisted_nct
             ):
-                blocked_nct_report = _build_locked_nct_mismatch_report()
+                blocked_nct_report = _preserve_prior_red_nco_alert(
+                    _build_locked_nct_mismatch_report(),
+                    previous,
+                    nco_requested=False,
+                )
                 runner.record_benchmark_artifact(run_id, blocked_nct_report)
                 return blocked_nct_report
 
@@ -560,20 +682,14 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
                 result,
             )
 
-            # A prior red NCO result for this locked run cannot be erased by
-            # narrowing or switching a later window request.
-            prior_path = runner._path(run_id) / "benchmark_result.json"  # noqa: SLF001
-            if prior_path.is_file():
-                prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
-                with prior_path.open("r", encoding="utf-8") as stream:
-                    previous = json.load(stream)
-                prior_nco = previous.get("negative_control") if isinstance(previous, dict) else None
-                if isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"):
-                    if not (result.get("negative_control") or {}).get("residual_confounding_alert"):
-                        result["negative_control"] = prior_nco
-                        result["prior_negative_control_alert_preserved"] = True
-                    result["consistency_conclusion_allowed"] = False
-                    result["overall_validity_flag"] = "high_residual_bias_risk"
+        # A prior red NCO alert (full-period or window-level) for this locked run
+        # cannot be whitewashed by narrowing/switching windows OR by a follow-up
+        # benchmark request that omits NCO parameters.
+        result = _preserve_prior_red_nco_alert(
+            result,
+            previous,
+            nco_requested=nco_requested,
+        )
 
         if (
             result.get("status") == "benchmarked"

@@ -143,6 +143,65 @@ class NcoTimeWindowTests(unittest.TestCase):
         self.assertEqual(preserved["overall_validity_flag"], "high_residual_bias_risk")
         self.assertFalse(preserved["consistency_conclusion_allowed"])
 
+    def test_syn_p01_04_window_red_alert_does_not_overwrite_full_period_nco(self):
+        # Full-period NCO has equal totals (24 vs 24, green), while short [1,14] (6 vs 18)
+        # and long [15,90] (18 vs 6) both trigger window-level red alerts.
+        report = self._evaluate()
+        self.assertFalse(report["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(report["negative_control_full_period"]["residual_confounding_alert"])
+        self.assertIs(report["primary_nco_overwritten_by_window"], False)
+        self.assertTrue(report["window_level_residual_confounding_alert"])
+        self.assertTrue(report["negative_control_any_alert"])
+        self.assertEqual(report["negative_control_alert_sources"], ["window"])
+        self.assertEqual([a["label"] for a in report["negative_control_window_alerts"]], ["short", "long"])
+        self.assertEqual(report["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(report["consistency_conclusion_allowed"])
+
+    def test_syn_p01_05_late_window_exposes_effective_risk_set_and_sparse_denominator(self):
+        # Construct cohort where 52/60 per arm exit before day 60, leaving only 8/arm at risk in late [60, 90].
+        rows = []
+        for arm in (0, 1):
+            for i in range(60):
+                if i < 52:
+                    event = int(i < 10)
+                    day = 10
+                else:
+                    event = int(i < 57)  # 5 events in [60, 90] out of 8 at risk
+                    day = 75 if event else 90
+                rows.append({
+                    "synthetic_case_id": f"SYN-LATE-{arm}-{i:03d}",
+                    "treatment": arm,
+                    "nco": event,
+                    "nco_day": day,
+                })
+        cohort = pd.DataFrame(rows)
+        report = self._evaluate(
+            payload=_request([
+                {"label": "early", "start_day": 1, "end_day": 14},
+                {"label": "late", "start_day": 60, "end_day": 90},
+            ]),
+            cohort=cohort,
+        )
+        early, late = report["negative_control_windows"]
+        self.assertFalse(early["risk_set"]["is_late_window"])
+        self.assertEqual(early["risk_set"]["n_at_risk"], 120)
+        self.assertEqual(early["risk_set"]["n_at_risk_treated"], 60)
+        self.assertEqual(early["risk_set"]["n_at_risk_control"], 60)
+        self.assertFalse(early["risk_set"]["sparse_risk_set_denominator"])
+
+        self.assertTrue(late["risk_set"]["is_late_window"])
+        self.assertEqual(late["risk_set"]["n_at_risk"], 16)
+        self.assertEqual(late["risk_set"]["n_at_risk_treated"], 8)
+        self.assertEqual(late["risk_set"]["n_at_risk_control"], 8)
+        self.assertEqual(late["risk_set"]["n_baseline_total"], 120)
+        self.assertEqual(late["risk_set"]["events"], 10)
+        self.assertEqual(late["risk_set"]["events_treated"], 5)
+        self.assertEqual(late["risk_set"]["events_control"], 5)
+        self.assertLess(late["risk_set"]["at_risk_fraction_treated"], 0.20)
+        self.assertTrue(late["risk_set"]["sparse_risk_set_denominator"])
+        self.assertEqual(late["diagnostic"]["n_at_risk"], 16)
+        self.assertTrue(late["diagnostic"]["sparse_risk_set_denominator"])
+
 
 if __name__ == "__main__":
     unittest.main()

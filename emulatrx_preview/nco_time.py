@@ -123,30 +123,107 @@ def evaluate_prespecified_nco_windows(
     raw_event = pd.to_numeric(cohort[nco_col], errors="coerce").to_numpy(dtype=float)
     if not np.all(np.isfinite(raw_event)) or not np.all(np.isin(raw_event, (0.0, 1.0))):
         raise ContractError("INVALID_NEGATIVE_CONTROL_COLUMN", "NCO 结局列必须严格为二元 {0,1}。")
+    main_window = parsed["main_window"]
+    main_start = main_window[0]
+    trt = pd.to_numeric(cohort[treatment_col], errors="coerce").to_numpy(dtype=float) if treatment_col in cohort.columns else np.full(len(cohort), np.nan)
+    weight_arr = np.asarray(weights, dtype=float)
+    n_baseline_total = int(len(cohort))
+    n_baseline_treated = int(np.sum(trt == 1.0))
+    n_baseline_control = int(np.sum(trt == 0.0))
+
+    def _weighted_ess(mask: np.ndarray) -> float:
+        if len(weight_arr) != len(cohort) or not np.any(mask):
+            return 0.0
+        w = weight_arr[mask]
+        w = w[np.isfinite(w) & (w > 0.0)]
+        if w.size == 0:
+            return 0.0
+        denom = float(np.sum(w * w))
+        return round(float(np.sum(w) ** 2 / denom), 3) if denom > 0.0 else 0.0
+
     results = []
     for window in parsed["windows"]:
         in_window = (parsed["times"] >= window["start_day"]) & (parsed["times"] <= window["end_day"])
+        at_risk = parsed["times"] >= window["start_day"]
+        window_event = raw_event.astype(bool) & in_window
         window_cohort = cohort.copy()
         internal_col = "__nco_time_window_event"
         if internal_col in window_cohort.columns:
             raise ContractError("NCO_RISK_WINDOW_INVALID", "NCO 内部事件列发生命名冲突。")
-        window_cohort[internal_col] = (raw_event.astype(bool) & in_window).astype(int)
-        diagnostic = evaluate_negative_control_outcome(
+        window_cohort[internal_col] = window_event.astype(int)
+        raw_diagnostic = evaluate_negative_control_outcome(
             window_cohort,
             treatment_col=treatment_col,
             weights=weights,
             negative_control_outcome_col=internal_col,
             outcome_col=outcome_col,
         )
-        results.append({"window": window, "diagnostic": diagnostic})
+        n_at_risk_total = int(np.sum(at_risk))
+        n_at_risk_treated = int(np.sum(at_risk & (trt == 1.0)))
+        n_at_risk_control = int(np.sum(at_risk & (trt == 0.0)))
+        events_total = int(np.sum(window_event))
+        events_treated = int(np.sum(window_event & (trt == 1.0)))
+        events_control = int(np.sum(window_event & (trt == 0.0)))
+        frac_treated = round(n_at_risk_treated / n_baseline_treated, 4) if n_baseline_treated else 0.0
+        frac_control = round(n_at_risk_control / n_baseline_control, 4) if n_baseline_control else 0.0
+        sparse_risk_set = bool(
+            n_at_risk_treated < 10
+            or n_at_risk_control < 10
+            or (n_baseline_treated > 0 and frac_treated < 0.20)
+            or (n_baseline_control > 0 and frac_control < 0.20)
+        )
+        risk_set = {
+            "denominator_basis": "baseline_cohort_event_indicator",
+            "is_late_window": bool(window["start_day"] > main_start),
+            "n_at_risk": n_at_risk_total,
+            "n_at_risk_treated": n_at_risk_treated,
+            "n_at_risk_control": n_at_risk_control,
+            "n_baseline_total": n_baseline_total,
+            "n_baseline_treated": n_baseline_treated,
+            "n_baseline_control": n_baseline_control,
+            "at_risk_fraction_treated": frac_treated,
+            "at_risk_fraction_control": frac_control,
+            "weighted_at_risk_ess_treated": _weighted_ess(at_risk & (trt == 1.0)),
+            "weighted_at_risk_ess_control": _weighted_ess(at_risk & (trt == 0.0)),
+            "events": events_total,
+            "events_total": events_total,
+            "events_treated": events_treated,
+            "events_control": events_control,
+            "sparse_risk_set_denominator": sparse_risk_set,
+        }
+        diagnostic = dict(raw_diagnostic)
+        diagnostic["n_at_risk"] = n_at_risk_total
+        diagnostic["n_at_risk_treated"] = n_at_risk_treated
+        diagnostic["n_at_risk_control"] = n_at_risk_control
+        diagnostic["events"] = events_total
+        diagnostic["events_total"] = events_total
+        diagnostic.setdefault("events_treated", events_treated)
+        diagnostic.setdefault("events_control", events_control)
+        diagnostic["sparse_risk_set_denominator"] = sparse_risk_set
+        results.append({"window": window, "risk_set": risk_set, "diagnostic": diagnostic})
 
-    main_window = parsed["main_window"]
     comparable = len(parsed["windows"]) == 1 and [
         parsed["windows"][0]["start_day"], parsed["windows"][0]["end_day"]
     ] == main_window
-    any_red = bool((base_report.get("negative_control") or {}).get("residual_confounding_alert")) or any(
-        result["diagnostic"].get("residual_confounding_alert") for result in results
-    )
+    full_period_nco = base_report.get("negative_control")
+    full_period_red = bool((full_period_nco or {}).get("residual_confounding_alert"))
+    window_alerts = [
+        {
+            "label": result["window"]["label"],
+            "start_day": result["window"]["start_day"],
+            "end_day": result["window"]["end_day"],
+            "alert_code": result["diagnostic"].get("alert_code") or result["diagnostic"].get("gate_code"),
+            "estimate": result["diagnostic"].get("estimate"),
+            "p_nco": result["diagnostic"].get("p_nco"),
+            "n_at_risk": result["risk_set"]["n_at_risk"],
+            "events": result["risk_set"]["events"],
+            "sparse_risk_set_denominator": result["risk_set"]["sparse_risk_set_denominator"],
+        }
+        for result in results
+        if result["diagnostic"].get("residual_confounding_alert")
+    ]
+    window_red = bool(window_alerts)
+    any_red = full_period_red or window_red
     any_inconclusive = any(result["diagnostic"].get("status") != "evaluated" for result in results)
 
     stable_identity = {
@@ -177,12 +254,21 @@ def evaluate_prespecified_nco_windows(
     report["negative_control_window_message_zh"] = (
         WINDOW_NULL_WARNING_ZH if comparable else WINDOW_INCOMPARABLE_ZH + " " + WINDOW_NULL_WARNING_ZH
     )
+    # Keep full-period NCO status strictly separated from window-level alerts;
+    # never overwrite report["negative_control"] with a sub-window diagnostic.
+    report["negative_control_full_period"] = (
+        dict(full_period_nco) if isinstance(full_period_nco, dict) else full_period_nco
+    )
+    report["negative_control_window_alerts"] = window_alerts
+    report["window_level_residual_confounding_alert"] = window_red
+    report["negative_control_any_alert"] = any_red
+    report["negative_control_alert_sources"] = [
+        source for source, active in (("full_period", full_period_red), ("window", window_red)) if active
+    ]
+    report["primary_nco_overwritten_by_window"] = False
     if any_red:
         report["consistency_conclusion_allowed"] = False
         report["overall_validity_flag"] = "high_residual_bias_risk"
-        if not (report.get("negative_control") or {}).get("residual_confounding_alert"):
-            first_red = next(r["diagnostic"] for r in results if r["diagnostic"].get("residual_confounding_alert"))
-            report["negative_control"] = first_red
     elif not comparable or any_inconclusive:
         report["consistency_conclusion_allowed"] = False
         report["overall_validity_flag"] = (

@@ -1282,11 +1282,18 @@ def _render_chapter3_benchmark_html(
             if not isinstance(entry, dict):
                 continue
             window = entry.get("window") if isinstance(entry.get("window"), dict) else {}
+            risk_set = entry.get("risk_set") if isinstance(entry.get("risk_set"), dict) else {}
             diagnostic = entry.get("diagnostic") if isinstance(entry.get("diagnostic"), dict) else {}
+            risk_set_frag = (
+                f"风险集（试验/对照）{_esc(risk_set.get('n_at_risk_treated', '—'))}/{_esc(risk_set.get('n_at_risk_control', '—'))}"
+                f"{'（稀疏分母警示）' if risk_set.get('sparse_risk_set_denominator') else ''}；"
+                if risk_set
+                else ""
+            )
             window_lines.append(
                 f"<li><strong>{_esc(window.get('label', '—'))} "
                 f"[{_esc(window.get('start_day', '—'))}, {_esc(window.get('end_day', '—'))}] 日</strong>："
-                f"{_esc(diagnostic.get('status', '—'))}；事件数（试验/对照）"
+                f"{_esc(diagnostic.get('status', '—'))}；{risk_set_frag}事件数（试验/对照）"
                 f"{_esc(diagnostic.get('events_treated', '—'))}/{_esc(diagnostic.get('events_control', '—'))}；"
                 f"{_esc(diagnostic.get('primary_estimand', '—'))} = {_esc(_fmt_f(diagnostic.get('estimate')))}；"
                 f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；"
