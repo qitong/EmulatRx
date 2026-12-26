@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import sys
@@ -24,8 +26,24 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 try:
-    from emulatrx_preview.isolation_guard import forbidden_legacy_roots
+    from emulatrx_preview.isolation_guard import (
+        DEFAULT_CONTAINER_DATA_DIR,
+        DEFAULT_CONTAINER_RUNS_DIR,
+        DEFAULT_OFFLINE_RCT_CATALOG,
+        DEFAULT_SYNTH_ISOLATED_DATA_DIR,
+        DEFAULT_SYNTH_ISOLATED_ROOT,
+        DEFAULT_SYNTH_ISOLATED_SECRETS_DIR,
+        forbidden_legacy_roots,
+        verify_volume_blank_or_synthetic,
+    )
 except Exception:  # pragma: no cover - standalone fallback with identical semantics
+    DEFAULT_SYNTH_ISOLATED_ROOT = "/opt/emulatrx-synth-preview-8614"
+    DEFAULT_SYNTH_ISOLATED_DATA_DIR = "/opt/emulatrx-synth-preview-8614/data"
+    DEFAULT_SYNTH_ISOLATED_SECRETS_DIR = "/opt/emulatrx-synth-preview-8614/secrets"
+    DEFAULT_CONTAINER_DATA_DIR = "/data"
+    DEFAULT_CONTAINER_RUNS_DIR = "/data/tte"
+    DEFAULT_OFFLINE_RCT_CATALOG = "0"
+
     def forbidden_legacy_roots(env: dict[str, str] | None = None) -> list[str]:
         src = env if env is not None else os.environ
         ordered: list[str] = ["/opt/emulatrx-preview"]
@@ -36,10 +54,15 @@ except Exception:  # pragma: no cover - standalone fallback with identical seman
                 ordered.append(cleaned)
         return ordered
 
+    verify_volume_blank_or_synthetic = None  # type: ignore[assignment]
+
 
 FORBIDDEN_PORTS = frozenset({8600, 8601, 8602})
 ALWAYS_FORBIDDEN_LEGACY = Path("/opt/emulatrx-preview")
 ROLLBACK_COMMAND = "docker compose -p emulatrx-synth-8614 -f compose.synthetic-isolated.yaml down --remove-orphans"
+_SHA40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+_SHA64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_PINNED_COMPOSE_IMAGE_RE = re.compile(r"\Aemulatrx-preview:\$\{EMULATRX_CODE_COMMIT:\?[^}]+\}\Z")
 _OS_ROOT_ANCESTOR_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
 _LEGACY_SECRET_FILENAMES = (
     "web_password",
@@ -379,6 +402,306 @@ def _check_allowed_hosts(raw_hosts: str) -> list[str]:
     return errors
 
 
+def _validate_sha40(raw: str | None, *, field_name: str, error_code: str) -> tuple[str | None, str | None]:
+    if not isinstance(raw, str):
+        return None, f"{error_code}: {field_name} must be a 40-character lowercase hex commit SHA"
+    cleaned = raw.strip()
+    if not _SHA40_RE.fullmatch(cleaned):
+        return None, f"{error_code}: {field_name} ({raw!r}) must be a 40-character lowercase hex commit SHA"
+    return cleaned, None
+
+
+def build_rollback_switch_command(target_sha: str, compose_filename: str = "compose.synthetic-isolated.yaml") -> str:
+    return (
+        f"EMULATRX_CODE_COMMIT={target_sha} "
+        f"docker compose -p emulatrx-synth-8614 -f {compose_filename} "
+        "up -d --no-build --pull never --force-recreate"
+    )
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        return cleaned[1:-1]
+    return cleaned
+
+
+def _parse_synthetic_compose_contract(compose_text: str) -> dict:
+    """Parse key structural fields of ``compose.synthetic-isolated.yaml`` using stdlib only."""
+    has_build = False
+    image_ref: str | None = None
+    pull_policy: str | None = None
+    env_map: dict[str, str] = {}
+    volumes: list[str] = []
+    secret_files: dict[str, str] = {}
+
+    top_section: str | None = None
+    service_name: str | None = None
+    service_subsection: str | None = None
+    secret_name: str | None = None
+
+    for raw_line in compose_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            service_name = None
+            service_subsection = None
+            secret_name = None
+            if stripped.endswith(":"):
+                top_section = stripped[:-1].strip()
+            else:
+                top_section = None
+            continue
+
+        if top_section == "services":
+            if indent == 2 and stripped.endswith(":"):
+                service_name = stripped[:-1].strip()
+                service_subsection = None
+                continue
+            if indent == 4 and (stripped == "build:" or stripped.startswith("build:")):
+                has_build = True
+            if service_name != "synth-preview":
+                continue
+            if indent == 4:
+                service_subsection = None
+                if stripped == "build:" or stripped.startswith("build:"):
+                    has_build = True
+                    service_subsection = "build"
+                elif stripped.startswith("image:"):
+                    image_ref = _strip_yaml_quotes(stripped.split(":", 1)[1])
+                elif stripped.startswith("pull_policy:"):
+                    pull_policy = _strip_yaml_quotes(stripped.split(":", 1)[1])
+                elif stripped.endswith(":"):
+                    service_subsection = stripped[:-1].strip()
+                continue
+            if indent >= 6:
+                if service_subsection == "environment" and ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    env_map[k.strip()] = _strip_yaml_quotes(v)
+                elif service_subsection == "volumes" and stripped.startswith("- "):
+                    volumes.append(_strip_yaml_quotes(stripped[2:]))
+        elif top_section == "secrets":
+            if indent == 2 and stripped.endswith(":"):
+                secret_name = stripped[:-1].strip()
+                continue
+            if indent == 4 and secret_name and stripped.startswith("file:"):
+                secret_files[secret_name] = _strip_yaml_quotes(stripped.split(":", 1)[1])
+
+    return {
+        "has_build": has_build,
+        "image": image_ref,
+        "pull_policy": pull_policy,
+        "environment": env_map,
+        "volumes": volumes,
+        "secret_files": secret_files,
+    }
+
+
+def check_immutable_compose_and_path_contract(
+    compose_path: Path,
+    dockerfile_path: Path | None = None,
+    *,
+    expected_synth_root: str = DEFAULT_SYNTH_ISOLATED_ROOT,
+    expected_container_data_dir: str = DEFAULT_CONTAINER_DATA_DIR,
+    expected_container_runs_dir: str = DEFAULT_CONTAINER_RUNS_DIR,
+    expected_offline_catalog_default: str = DEFAULT_OFFLINE_RCT_CATALOG,
+) -> list[str]:
+    """Verify immutable compose (no ``build:``, pinned image) and default path consistency across compose/Dockerfile/preflight."""
+    violations: list[str] = []
+    if os.path.islink(compose_path) or not compose_path.is_file():
+        return [f"COMPOSE_FILE_INVALID: compose file {compose_path} is missing or a symlink"]
+    try:
+        compose_text = compose_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return [f"COMPOSE_FILE_INVALID: failed to read {compose_path}: {exc}"]
+
+    parsed = _parse_synthetic_compose_contract(compose_text)
+    if parsed["has_build"]:
+        violations.append(
+            f"COMPOSE_IMPLICIT_BUILD_PROHIBITED: {compose_path} must not define a 'build:' section; deploy prebuilt immutable image only"
+        )
+    image_ref = parsed["image"] or ""
+    if not _PINNED_COMPOSE_IMAGE_RE.fullmatch(image_ref):
+        violations.append(
+            f"COMPOSE_UNPINNED_IMAGE: {compose_path} image ({image_ref!r}) must pin emulatrx-preview:${{EMULATRX_CODE_COMMIT:?...}}"
+        )
+    if parsed["pull_policy"] != "never":
+        violations.append(
+            f"COMPOSE_PULL_POLICY_NOT_NEVER: {compose_path} must set pull_policy: never to consume local loaded artifact only"
+        )
+
+    expected_data_mount = f"{expected_synth_root.rstrip('/')}/data:{expected_container_data_dir}"
+    if expected_data_mount not in parsed["volumes"]:
+        violations.append(
+            f"COMPOSE_PATH_MISMATCH: {compose_path} volumes {parsed['volumes']!r} must mount {expected_data_mount!r}"
+        )
+
+    expected_secrets = {
+        "synth_web_password": f"{expected_synth_root.rstrip('/')}/secrets/web_password",
+        "synth_mcp_token": f"{expected_synth_root.rstrip('/')}/secrets/mcp_token",
+    }
+    for sec_key, sec_path in expected_secrets.items():
+        actual_sec = parsed["secret_files"].get(sec_key)
+        if actual_sec != sec_path:
+            violations.append(
+                f"COMPOSE_PATH_MISMATCH: {compose_path} secret {sec_key!r} is {actual_sec!r}, expected {sec_path!r}"
+            )
+
+    env_map = parsed["environment"]
+    compose_runs_dir = env_map.get("EMULATRX_RUNS_DIR")
+    if compose_runs_dir != expected_container_runs_dir:
+        violations.append(
+            f"COMPOSE_PATH_MISMATCH: {compose_path} EMULATRX_RUNS_DIR is {compose_runs_dir!r}, expected {expected_container_runs_dir!r}"
+        )
+
+    expected_offline_expr = f"${{EMULATRX_OFFLINE_RCT_CATALOG:-{expected_offline_catalog_default}}}"
+    actual_offline = env_map.get("EMULATRX_OFFLINE_RCT_CATALOG")
+    if actual_offline != expected_offline_expr:
+        violations.append(
+            f"COMPOSE_PATH_MISMATCH: {compose_path} EMULATRX_OFFLINE_RCT_CATALOG is {actual_offline!r}, expected {expected_offline_expr!r}"
+        )
+
+    if dockerfile_path is not None:
+        if os.path.islink(dockerfile_path) or not dockerfile_path.is_file():
+            violations.append(f"DOCKERFILE_INVALID: {dockerfile_path} is missing or a symlink")
+        else:
+            try:
+                docker_text = dockerfile_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                violations.append(f"DOCKERFILE_INVALID: failed to read {dockerfile_path}: {exc}")
+            else:
+                if f"EMULATRX_RUNS_DIR={expected_container_runs_dir}" not in docker_text:
+                    violations.append(
+                        f"DOCKERFILE_PATH_MISMATCH: {dockerfile_path} must define EMULATRX_RUNS_DIR={expected_container_runs_dir}"
+                    )
+                for required_token in (
+                    "ARG CODE_COMMIT",
+                    "ARG TTE_DEPENDENCY_COMMIT",
+                    "EMULATRX_CODE_COMMIT=$CODE_COMMIT",
+                    "EMULATRX_TTE_DEPENDENCY_COMMIT=$TTE_DEPENDENCY_COMMIT",
+                ):
+                    if required_token not in docker_text:
+                        violations.append(
+                            f"DOCKERFILE_COMMIT_CONTRACT_MISSING: {dockerfile_path} is missing {required_token!r}"
+                        )
+    return violations
+
+
+def _check_rollback_port(port: int) -> str | None:
+    if port in FORBIDDEN_PORTS:
+        return f"port {port} is in forbidden reserved set {sorted(FORBIDDEN_PORTS)}"
+    if not (1024 <= port <= 65535):
+        return f"port {port} must be an unprivileged TCP port in 1024..65535"
+    return None
+
+
+def _check_synth_data_for_rollback(synth_data_dir: Path) -> list[str]:
+    """Read-only verification of an existing synthetic data directory before old-SHA rollback switchover."""
+    expanded = Path(os.path.abspath(os.path.expanduser(str(synth_data_dir))))
+    if os.path.islink(expanded):
+        return [f"synth_data_dir {synth_data_dir} must not be a symlink"]
+    if not os.path.lexists(expanded):
+        return []
+    if not expanded.is_dir():
+        return [f"synth_data_dir {synth_data_dir} exists and is not a directory"]
+
+    try:
+        entries = list(expanded.iterdir())
+    except OSError as exc:
+        return [f"unable to inspect synth_data_dir {synth_data_dir}: {exc}"]
+    if not entries:
+        return []
+
+    if verify_volume_blank_or_synthetic is None:  # pragma: no cover - fallback without package
+        return ["ROLLBACK_VOLUME_CHECK_UNAVAILABLE: isolation_guard.verify_volume_blank_or_synthetic unavailable"]
+
+    tte_sub = expanded / "tte"
+    if os.path.lexists(tte_sub):
+        if os.path.islink(tte_sub) or not tte_sub.is_dir():
+            return [f"SYNTHETIC_VOLUME_CONTAMINATION: {tte_sub} must be a regular directory"]
+        extra_entries = [item.name for item in entries if item.name != "tte"]
+        if extra_entries:
+            return [
+                f"SYNTHETIC_VOLUME_CONTAMINATION: unexpected sibling entries {sorted(extra_entries)} alongside 'tte' under {synth_data_dir}"
+            ]
+        target_runs = tte_sub
+    else:
+        target_runs = expanded
+
+    try:
+        verify_volume_blank_or_synthetic(target_runs)
+    except RuntimeError as exc:
+        return [str(exc)]
+    return []
+
+
+def _check_rollback_image_archive(
+    archive_path: Path,
+    sha256_file: Path | None,
+    forbidden_paths: list[Path],
+) -> list[str]:
+    errors: list[str] = []
+    expanded = Path(os.path.abspath(os.path.expanduser(str(archive_path))))
+    if _find_symlink_component(expanded) is not None:
+        errors.append(f"ROLLBACK_ARCHIVE_SYMLINK: image archive {archive_path} contains a symlink component")
+    errors.extend(_check_disjoint(expanded, forbidden_paths))
+    if not os.path.lexists(expanded) or os.path.islink(expanded) or not expanded.is_file():
+        errors.append(f"ROLLBACK_ARCHIVE_INVALID: image archive {archive_path} does not exist or is not a regular file")
+        return errors
+
+    sidecar = sha256_file
+    if sidecar is None:
+        candidate = Path(str(expanded) + ".sha256")
+        if os.path.lexists(candidate):
+            sidecar = candidate
+
+    if sidecar is not None:
+        sidecar_exp = Path(os.path.abspath(os.path.expanduser(str(sidecar))))
+        if _find_symlink_component(sidecar_exp) is not None:
+            errors.append(f"ROLLBACK_ARCHIVE_SYMLINK: sha256 file {sidecar} contains a symlink component")
+            return errors
+        errors.extend(_check_disjoint(sidecar_exp, forbidden_paths))
+        if not sidecar_exp.is_file():
+            errors.append(f"ROLLBACK_ARCHIVE_INVALID: sha256 file {sidecar} does not exist or is not a regular file")
+            return errors
+        try:
+            raw_line = sidecar_exp.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            expected_digest = raw_line.split()[0].lower()
+        except (OSError, UnicodeError, IndexError) as exc:
+            errors.append(f"ROLLBACK_ARCHIVE_INVALID: unable to read sha256 file {sidecar}: {exc}")
+            return errors
+        if not _SHA64_RE.fullmatch(expected_digest):
+            errors.append(f"ROLLBACK_ARCHIVE_INVALID: sha256 file {sidecar} does not start with a 64-hex digest")
+            return errors
+        digest = hashlib.sha256()
+        with expanded.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        actual_digest = digest.hexdigest()
+        if actual_digest != expected_digest:
+            errors.append(
+                f"ROLLBACK_ARCHIVE_SHA256_MISMATCH: expected {expected_digest}, got {actual_digest}"
+            )
+    return errors
+
+
+def _default_compose_and_dockerfile(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
+    compose_file = args.compose_file
+    if compose_file is None:
+        candidate = _REPO_ROOT / "compose.synthetic-isolated.yaml"
+        if candidate.is_file():
+            compose_file = candidate
+    dockerfile = args.dockerfile
+    if dockerfile is None:
+        candidate_df = _REPO_ROOT / "Dockerfile.preview"
+        if candidate_df.is_file():
+            dockerfile = candidate_df
+    return compose_file, dockerfile
+
+
 def _check_synth_data_blank(synth_data_dir: Path) -> list[str]:
     expanded = Path(os.path.abspath(os.path.expanduser(str(synth_data_dir))))
     if os.path.islink(expanded):
@@ -468,6 +791,9 @@ def run_preflight(args: argparse.Namespace) -> int:
     violations.extend(_validate_synth_secrets(synth_secrets_dir, forb_legacy, legacy_sec_dirs))
     violations.extend(_check_allowed_hosts(args.allowed_hosts))
     violations.extend(_check_synth_data_blank(synth_data_dir))
+    compose_file, dockerfile = _default_compose_and_dockerfile(args)
+    if compose_file is not None:
+        violations.extend(check_immutable_compose_and_path_contract(compose_file, dockerfile))
 
     if violations:
         payload = {
@@ -511,8 +837,171 @@ def run_preflight(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fetch_json_url(url: str) -> tuple[int, dict | None, str]:
-    req = urllib.request.Request(url, method="GET")
+def run_rollback_preflight(args: argparse.Namespace) -> int:
+    """Read-only preflight before rolling ``:8614`` back to a previously tested 40-hex commit SHA."""
+    synth_root = args.synth_root
+    synth_data_dir = args.synth_data_dir or (synth_root / "data")
+    synth_secrets_dir = args.synth_secrets_dir or (synth_root / "secrets")
+    synth_audit_dir: Path | None = args.synth_audit_dir or (
+        Path(os.environ["EMULATRX_AUDIT_DIR"]) if os.environ.get("EMULATRX_AUDIT_DIR", "").strip() else None
+    )
+    retention_lock_dir: Path | None = args.retention_lock_dir or (
+        Path(os.environ["EMULATRX_RETENTION_LOCK_DIR"])
+        if os.environ.get("EMULATRX_RETENTION_LOCK_DIR", "").strip()
+        else None
+    )
+    legacy_root = args.legacy_root
+    legacy_data_dir = args.legacy_data_dir or (legacy_root / "data")
+    legacy_secrets_dir = args.legacy_secrets_dir or (legacy_root / "secrets")
+
+    forb_legacy, legacy_sec_dirs, extra_roots = _collect_forbidden_legacy_paths(
+        legacy_root,
+        legacy_data_dir,
+        legacy_secrets_dir,
+    )
+
+    extra_snapshots: dict[str, dict] = {}
+    for er in extra_roots:
+        er_key = str(Path(os.path.abspath(os.path.expanduser(str(er)))))
+        extra_snapshots[er_key] = _lstat_snapshot(er)
+        extra_snapshots[f"{er_key}/data"] = _lstat_snapshot(er / "data")
+        extra_snapshots[f"{er_key}/secrets"] = _lstat_snapshot(er / "secrets")
+
+    violations: list[str] = []
+    target_sha, target_err = _validate_sha40(
+        args.rollback_target_sha,
+        field_name="--rollback-target-sha",
+        error_code="INVALID_ROLLBACK_TARGET_SHA",
+    )
+    if target_err:
+        violations.append(target_err)
+
+    current_sha: str | None = None
+    if args.current_sha is not None and str(args.current_sha).strip() != "":
+        current_sha, cur_err = _validate_sha40(
+            args.current_sha,
+            field_name="--current-sha",
+            error_code="INVALID_CURRENT_SHA",
+        )
+        if cur_err:
+            violations.append(cur_err)
+        elif target_sha is not None and current_sha == target_sha:
+            violations.append(
+                f"ROLLBACK_TARGET_EQUALS_CURRENT_SHA: rollback target {target_sha} matches current SHA"
+            )
+
+    port_err = _check_rollback_port(args.port)
+    if port_err:
+        violations.append(port_err)
+
+    violations.extend(_check_disjoint(synth_root, forb_legacy))
+    violations.extend(_check_disjoint(synth_data_dir, forb_legacy))
+    if synth_audit_dir is not None:
+        if _find_symlink_component(synth_audit_dir) is not None:
+            violations.append(f"synth_audit_dir {synth_audit_dir} must not contain symlink components")
+        violations.extend(_check_disjoint(synth_audit_dir, forb_legacy))
+    if retention_lock_dir is not None:
+        if _find_symlink_component(retention_lock_dir) is not None:
+            violations.append(f"retention_lock_dir {retention_lock_dir} must not contain symlink components")
+        violations.extend(_check_disjoint(retention_lock_dir, forb_legacy))
+        for lp in _expanded_paths(retention_lock_dir):
+            for dp in _expanded_paths(synth_data_dir):
+                if _overlaps(lp, dp):
+                    violations.append(
+                        f"retention_lock_dir {retention_lock_dir} must lie strictly outside synth_data_dir {synth_data_dir}"
+                    )
+    violations.extend(_validate_synth_secrets(synth_secrets_dir, forb_legacy, legacy_sec_dirs))
+    violations.extend(_check_allowed_hosts(args.allowed_hosts))
+    violations.extend(_check_synth_data_for_rollback(synth_data_dir))
+
+    compose_file, dockerfile = _default_compose_and_dockerfile(args)
+    if compose_file is None:
+        violations.append("COMPOSE_FILE_INVALID: compose.synthetic-isolated.yaml was not found")
+    else:
+        violations.extend(check_immutable_compose_and_path_contract(compose_file, dockerfile))
+
+    if args.image_archive is not None:
+        violations.extend(_check_rollback_image_archive(args.image_archive, args.image_sha256_file, forb_legacy))
+
+    if violations:
+        print(
+            json.dumps(
+                {"mode": "rollback-preflight", "status": "blocked", "violations": violations},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    assert target_sha is not None
+    baseline_doc = {
+        "schema": "emulatrx-synth-isolated-baseline-v1",
+        "captured_utc": datetime.now(timezone.utc).isoformat(),
+        "port": args.port,
+        "bind_ip": args.bind_ip,
+        "rollback_target_sha": target_sha,
+        "current_sha": current_sha,
+        "synth_root": str(Path(os.path.abspath(os.path.expanduser(str(synth_root))))),
+        "synth_data_dir": str(Path(os.path.abspath(os.path.expanduser(str(synth_data_dir))))),
+        "synth_secrets_dir": str(Path(os.path.abspath(os.path.expanduser(str(synth_secrets_dir))))),
+        "legacy_snapshots": {
+            "legacy_root": _lstat_snapshot(legacy_root),
+            "legacy_data_dir": _lstat_snapshot(legacy_data_dir),
+            "legacy_secrets_dir": _lstat_snapshot(legacy_secrets_dir),
+            "extra_forbidden_roots": extra_snapshots,
+        },
+    }
+
+    if args.out_baseline is not None:
+        out_path = Path(args.out_baseline).expanduser()
+        if _check_disjoint(out_path, forb_legacy):
+            print(
+                json.dumps(
+                    {
+                        "mode": "rollback-preflight",
+                        "status": "blocked",
+                        "violations": [f"out_baseline {out_path} overlaps forbidden legacy root"],
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(baseline_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+    baseline_arg = str(args.out_baseline) if args.out_baseline else "/tmp/emulatrx-synth-8614-baseline.json"
+    post_verify_cmd = (
+        f"python3 scripts/preflight_synthetic_isolated_preview.py --mode postcheck "
+        f"--baseline {baseline_arg} "
+        f"--healthz-url http://{args.bind_ip}:{args.port}/healthz "
+        f"--version-url http://{args.bind_ip}:{args.port}/api/version "
+        f"--auth-header-env EMULATRX_POSTCHECK_AUTH_HEADER "
+        f"--expected-code-commit {target_sha}"
+    )
+    print(
+        json.dumps(
+            {
+                "mode": "rollback-preflight",
+                "status": "passed",
+                "violations": [],
+                "rollback_target_sha": target_sha,
+                "rollback_image_ref": f"emulatrx-preview:{target_sha}",
+                "rollback_switch_command": build_rollback_switch_command(target_sha),
+                "rollback_command": ROLLBACK_COMMAND,
+                "post_rollback_verify_command": post_verify_cmd,
+                "baseline": baseline_doc,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _fetch_json_url(url: str, *, headers: dict[str, str] | None = None) -> tuple[int, dict | None, str]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8")
@@ -619,6 +1108,55 @@ def run_postcheck(args: argparse.Namespace) -> int:
                 violations.append("synthetic healthz did not report synthetic_instance_only=true")
             if body_json.get("startup_purge_disabled") is not True:
                 violations.append("synthetic healthz did not report startup_purge_disabled=true")
+            for forbidden_key in ("code_commit", "tte_dependency_commit"):
+                if forbidden_key in body_json:
+                    violations.append(
+                        f"HEALTHZ_COMMIT_LEAK: unauthenticated healthz must not expose {forbidden_key!r}"
+                    )
+
+    if (args.expected_code_commit or args.expected_tte_dependency_commit) and not args.version_url:
+        violations.append(
+            "VERSION_URL_REQUIRED: --version-url is required when --expected-code-commit or --expected-tte-dependency-commit is set"
+        )
+
+    if args.version_url:
+        req_headers: dict[str, str] = {}
+        if args.auth_header_env:
+            auth_val = os.environ.get(args.auth_header_env, "").strip()
+            if not auth_val:
+                violations.append(
+                    f"MISSING_AUTH_HEADER_ENV: environment variable {args.auth_header_env!r} is unset or empty"
+                )
+            else:
+                req_headers["Authorization"] = auth_val
+        vcode, vjson, vtxt = _fetch_json_url(args.version_url, headers=req_headers)
+        if vcode != 200 or not isinstance(vjson, dict):
+            violations.append(f"VERSION_CHECK_FAILED: {args.version_url} returned status {vcode}: {vtxt[:200]}")
+        else:
+            if args.expected_code_commit:
+                exp_code, err_code = _validate_sha40(
+                    args.expected_code_commit,
+                    field_name="--expected-code-commit",
+                    error_code="INVALID_EXPECTED_COMMIT",
+                )
+                if err_code:
+                    violations.append(err_code)
+                elif vjson.get("code_commit") != exp_code:
+                    violations.append(
+                        f"VERSION_COMMIT_MISMATCH: code_commit is {vjson.get('code_commit')!r}, expected {exp_code!r}"
+                    )
+            if args.expected_tte_dependency_commit:
+                exp_dep, err_dep = _validate_sha40(
+                    args.expected_tte_dependency_commit,
+                    field_name="--expected-tte-dependency-commit",
+                    error_code="INVALID_EXPECTED_COMMIT",
+                )
+                if err_dep:
+                    violations.append(err_dep)
+                elif vjson.get("tte_dependency_commit") != exp_dep:
+                    violations.append(
+                        f"VERSION_COMMIT_MISMATCH: tte_dependency_commit is {vjson.get('tte_dependency_commit')!r}, expected {exp_dep!r}"
+                    )
 
     if args.gigatime_healthz_url:
         gcode, _gjson, gtxt = _fetch_json_url(args.gigatime_healthz_url)
@@ -645,13 +1183,34 @@ def run_postcheck(args: argparse.Namespace) -> int:
 def run_print_rollback(args: argparse.Namespace) -> int:
     baseline_arg = str(args.baseline) if args.baseline else "/tmp/emulatrx-synth-8614-baseline.json"
     post_cmd = f"python3 scripts/preflight_synthetic_isolated_preview.py --mode postcheck --baseline {baseline_arg}"
-    payload = {
+    payload: dict[str, str] = {
         "mode": "print-rollback",
         "rollback_command": ROLLBACK_COMMAND,
         "post_rollback_verify_command": post_cmd,
     }
+    if args.rollback_target_sha is not None and str(args.rollback_target_sha).strip() != "":
+        target_sha, err = _validate_sha40(
+            args.rollback_target_sha,
+            field_name="--rollback-target-sha",
+            error_code="INVALID_ROLLBACK_TARGET_SHA",
+        )
+        if err or target_sha is None:
+            print(
+                json.dumps({"mode": "print-rollback", "status": "blocked", "violations": [err]}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 2
+        switch_cmd = build_rollback_switch_command(target_sha)
+        payload["rollback_target_sha"] = target_sha
+        payload["rollback_switch_command"] = switch_cmd
+        payload["post_rollback_verify_command"] = (
+            f"{post_cmd} --healthz-url http://{args.bind_ip}:{args.port}/healthz "
+            f"--version-url http://{args.bind_ip}:{args.port}/api/version "
+            f"--auth-header-env EMULATRX_POSTCHECK_AUTH_HEADER --expected-code-commit {target_sha}"
+        )
+        print(f"# 1-command immutable old-SHA rollback switch (zero rebuild, never touches /opt/emulatrx-preview):\n{switch_cmd}")
     print(f"# 1-command isolated container teardown (never touches /opt/emulatrx-preview):\n{ROLLBACK_COMMAND}")
-    print(f"# Post-rollback zero-drift verification:\n{post_cmd}")
+    print(f"# Post-rollback zero-drift verification:\n{payload['post_rollback_verify_command']}")
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
@@ -659,21 +1218,21 @@ def run_print_rollback(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     positional_mode: str | None = None
-    if raw_argv and raw_argv[0] in ("preflight", "postcheck", "print-rollback"):
+    if raw_argv and raw_argv[0] in ("preflight", "rollback-preflight", "postcheck", "print-rollback"):
         positional_mode = raw_argv.pop(0)
 
     parser = argparse.ArgumentParser(
-        description="Read-only preflight, postcheck, and rollback tool for isolated synthetic preview (:8614)."
+        description="Read-only preflight, rollback-preflight, postcheck, and rollback tool for isolated synthetic preview (:8614)."
     )
     parser.add_argument(
         "--mode",
-        choices=("preflight", "postcheck", "print-rollback"),
+        choices=("preflight", "rollback-preflight", "postcheck", "print-rollback"),
         default=positional_mode or "preflight",
-        help="Execution mode: preflight, postcheck, or print-rollback",
+        help="Execution mode: preflight, rollback-preflight, postcheck, or print-rollback",
     )
     parser.add_argument("--port", type=int, default=8614)
     parser.add_argument("--bind-ip", default="127.0.0.1")
-    parser.add_argument("--synth-root", type=Path, default=Path("/opt/emulatrx-synth-preview-8614"))
+    parser.add_argument("--synth-root", type=Path, default=Path(DEFAULT_SYNTH_ISOLATED_ROOT))
     parser.add_argument("--synth-data-dir", type=Path, default=None)
     parser.add_argument("--synth-secrets-dir", type=Path, default=None)
     parser.add_argument("--synth-audit-dir", type=Path, default=None)
@@ -685,14 +1244,26 @@ def main(argv: list[str] | None = None) -> int:
         "--allowed-hosts",
         default=os.environ.get("EMULATRX_SYNTH_ALLOWED_HOSTS", "127.0.0.1:8614"),
     )
+    parser.add_argument("--compose-file", type=Path, default=None)
+    parser.add_argument("--dockerfile", type=Path, default=None)
+    parser.add_argument("--rollback-target-sha", default=None)
+    parser.add_argument("--current-sha", default=None)
+    parser.add_argument("--image-archive", type=Path, default=None)
+    parser.add_argument("--image-sha256-file", type=Path, default=None)
     parser.add_argument("--out-baseline", type=Path, default=None)
     parser.add_argument("--baseline", type=Path, default=None)
     parser.add_argument("--healthz-url", default="")
+    parser.add_argument("--version-url", default="")
+    parser.add_argument("--expected-code-commit", default="")
+    parser.add_argument("--expected-tte-dependency-commit", default="")
+    parser.add_argument("--auth-header-env", default="")
     parser.add_argument("--gigatime-healthz-url", default="")
 
     args = parser.parse_args(raw_argv)
     if args.mode == "preflight":
         return run_preflight(args)
+    if args.mode == "rollback-preflight":
+        return run_rollback_preflight(args)
     if args.mode == "postcheck":
         return run_postcheck(args)
     return run_print_rollback(args)

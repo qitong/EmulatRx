@@ -51,6 +51,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_protocol_doc_and_guided_mcp.py' -v
       - name: Test pure synthetic instance hard-lock, startup zero-purge, and volume isolation preflight
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_synthetic_instance_hardlock.py' -v
+      - name: Test synthetic isolated release kit, version auth, immutable compose, and rollback preflight (T142-GAP-04)
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_release_kit_gap04.py' -v
       - name: Test clinician one-page executive dossier export, benchmark refresh, and MCP handback
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_executive_dossier.py' -v
       - name: Test model-free analytical 2D Ding & VanderWeele tipping-point contour (S1-Slice 1)
@@ -89,10 +91,11 @@ jobs:
             -v "$SMOKE_SECRETS/mcp_token:/run/secrets/mcp_token:ro" \
             "emulatrx-preview:$COMMIT_SHA"
           trap 'docker rm -f emulatrx-http-smoke emulatrx-synth-hardlock-smoke >/dev/null 2>&1 || true; rm -rf "$SMOKE_SECRETS"' EXIT
-          python3 - <<'PY'
-          import base64, json, time, urllib.error, urllib.request
+          SMOKE_COMMIT_SHA="$COMMIT_SHA" python3 - <<'PY'
+          import base64, json, os, time, urllib.error, urllib.request
 
           base = "http://127.0.0.1:18602"
+          expected_sha = os.environ["SMOKE_COMMIT_SHA"]
           web_hdr = {"Authorization": "Basic " + base64.b64encode(b"preview:" + b"w" * 40).decode()}
           mcp_hdr = {
               "Authorization": "Bearer " + "m" * 40,
@@ -104,6 +107,8 @@ jobs:
               try:
                   with urllib.request.urlopen(f"{base}/healthz", timeout=2) as r:
                       if r.status == 200:
+                          hz = json.loads(r.read().decode("utf-8"))
+                          assert "code_commit" not in hz and "tte_dependency_commit" not in hz, hz
                           break
               except Exception:
                   time.sleep(0.5)
@@ -117,8 +122,20 @@ jobs:
               except urllib.error.HTTPError as exc:
                   return exc.code, exc.read().decode("utf-8")
 
-          # 1. Auth separation: unauth -> 401, Web Basic -> 200, Web Basic on /mcp -> 401, MCP Bearer -> 200
+          # 1. Auth separation & authenticated version provenance: unauth -> 401, Web Basic -> 200, Web Basic on /mcp -> 401, MCP Bearer -> 200
           assert status_of(urllib.request.Request(f"{base}/"))[0] == 401
+          assert status_of(urllib.request.Request(f"{base}/api/version"))[0] == 401
+          assert status_of(urllib.request.Request(f"{base}/api/workbench/bootstrap"))[0] == 401
+          ver_code, ver_body = status_of(urllib.request.Request(f"{base}/api/version", headers=web_hdr))
+          assert ver_code == 200, (ver_code, ver_body)
+          ver_json = json.loads(ver_body)
+          assert ver_json["code_commit"] == expected_sha, ver_json
+          assert ver_json["tte_dependency_commit"] == expected_sha, ver_json
+          boot_code, boot_body = status_of(urllib.request.Request(f"{base}/api/workbench/bootstrap", headers=web_hdr))
+          assert boot_code == 200, (boot_code, boot_body)
+          boot_json = json.loads(boot_body)
+          assert boot_json["code_commit"] == expected_sha, boot_json
+          assert boot_json["tte_dependency_commit"] == expected_sha, boot_json
           assert status_of(urllib.request.Request(f"{base}/", headers=web_hdr))[0] == 200
           assert status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', headers={**web_hdr, "Content-Type": "application/json"}, method="POST"))[0] == 401
           mcp_code, mcp_body = status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', headers=mcp_hdr, method="POST"))
@@ -191,10 +208,11 @@ jobs:
             -v "$SMOKE_SECRETS/web_pass:/run/secrets/web_pass:ro" \
             -v "$SMOKE_SECRETS/mcp_token:/run/secrets/mcp_token:ro" \
             "emulatrx-preview:$COMMIT_SHA"
-          python3 - <<'PY'
-          import base64, json, time, urllib.error, urllib.request
+          SMOKE_COMMIT_SHA="$COMMIT_SHA" python3 - <<'PY'
+          import base64, json, os, time, urllib.error, urllib.request
 
           base = "http://127.0.0.1:18614"
+          expected_sha = os.environ["SMOKE_COMMIT_SHA"]
           web_hdr = {"Authorization": "Basic " + base64.b64encode(b"preview:" + b"w" * 40).decode()}
           mcp_hdr = {
               "Authorization": "Bearer " + "m" * 40,
@@ -216,11 +234,20 @@ jobs:
                       hz = json.loads(txt)
                       assert hz.get("synthetic_instance_only") is True, hz
                       assert hz.get("startup_purge_disabled") is True, hz
+                      assert "code_commit" not in hz and "tte_dependency_commit" not in hz, hz
                       break
               except Exception:
                   time.sleep(0.5)
           else:
               raise SystemExit("Isolated synthetic container /healthz did not become ready")
+
+          assert status_of(urllib.request.Request(f"{base}/api/version"))[0] == 401
+          sv_code, sv_txt = status_of(urllib.request.Request(f"{base}/api/version", headers=web_hdr))
+          assert sv_code == 200, (sv_code, sv_txt)
+          sv_json = json.loads(sv_txt)
+          assert sv_json["code_commit"] == expected_sha, sv_json
+          assert sv_json["tte_dependency_commit"] == expected_sha, sv_json
+          assert sv_json["synthetic_instance_only"] is True, sv_json
 
           boundary = "----EmulatRxSynthSmokeBoundary"
           mp_body = (
@@ -308,4 +335,4 @@ jobs:
           path: |
             emulatrx-preview-arm64.tar.gz
             emulatrx-preview-arm64.tar.gz.sha256
-          retention-days: 2
+          retention-days: 14

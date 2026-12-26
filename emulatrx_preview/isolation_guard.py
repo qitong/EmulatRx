@@ -28,6 +28,12 @@ from emulatrx_tte.sample_cohorts import (
 
 DEFAULT_FORBIDDEN_LEGACY_ROOTS = ("/opt/emulatrx-preview",)
 ALWAYS_FORBIDDEN_LEGACY_ROOTS = DEFAULT_FORBIDDEN_LEGACY_ROOTS
+DEFAULT_SYNTH_ISOLATED_ROOT = "/opt/emulatrx-synth-preview-8614"
+DEFAULT_SYNTH_ISOLATED_DATA_DIR = "/opt/emulatrx-synth-preview-8614/data"
+DEFAULT_SYNTH_ISOLATED_SECRETS_DIR = "/opt/emulatrx-synth-preview-8614/secrets"
+DEFAULT_CONTAINER_DATA_DIR = "/data"
+DEFAULT_CONTAINER_RUNS_DIR = "/data/tte"
+DEFAULT_OFFLINE_RCT_CATALOG = "0"
 RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 SESSION_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _ALLOWED_SESSION_TOP_FILES = frozenset(
@@ -933,7 +939,13 @@ def verify_volume_blank_or_synthetic(raw_root: str | Path) -> None:
 
 __all__ = [
     "ALWAYS_FORBIDDEN_LEGACY_ROOTS",
+    "DEFAULT_CONTAINER_DATA_DIR",
+    "DEFAULT_CONTAINER_RUNS_DIR",
     "DEFAULT_FORBIDDEN_LEGACY_ROOTS",
+    "DEFAULT_OFFLINE_RCT_CATALOG",
+    "DEFAULT_SYNTH_ISOLATED_DATA_DIR",
+    "DEFAULT_SYNTH_ISOLATED_ROOT",
+    "DEFAULT_SYNTH_ISOLATED_SECRETS_DIR",
     "assert_disjoint_from_legacy_roots",
     "forbidden_legacy_roots",
     "inspect_synthetic_run_dir",

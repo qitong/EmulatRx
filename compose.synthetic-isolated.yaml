@@ -2,13 +2,8 @@ name: emulatrx-synth-8614
 services:
   synth-preview:
     container_name: emulatrx-synth-preview-8614
-    build:
-      context: .
-      dockerfile: Dockerfile.preview
-      args:
-        CODE_COMMIT: ${EMULATRX_CODE_COMMIT:?Set tested 40-hex commit SHA}
-        TTE_DEPENDENCY_COMMIT: ${EMULATRX_TTE_DEPENDENCY_COMMIT:?Set pinned reviewed 40-hex commit SHA}
     image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?Set tested 40-hex commit SHA}
+    pull_policy: never
     init: true
     restart: unless-stopped
     read_only: true
@@ -29,6 +24,7 @@ services:
       EMULATRX_DISABLE_STARTUP_PURGE: "1"
       EMULATRX_REQUIRE_BLANK_OR_SYNTHETIC_VOLUME: "1"
       EMULATRX_FORBIDDEN_LEGACY_ROOTS: "/opt/emulatrx-preview"
+      EMULATRX_RUNS_DIR: "/data/tte"
       EMULATRX_WEB_PASSWORD_FILE: /run/secrets/synth_web_password
       EMULATRX_MCP_TOKEN_FILE: /run/secrets/synth_mcp_token
       EMULATRX_ALLOWED_HOSTS: ${EMULATRX_SYNTH_ALLOWED_HOSTS:?Set private host:8614 list without tte.medinc.cn, :8600, or :8602}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-12-21）</title>
+  <title>EmulatRx 功能、核心 API 与自动化测试矩阵概览（2026-12-26 · main@af61ab93）</title>
   <style>
     :root {
       --ink: #162e2a;
@@ -138,33 +138,33 @@
 <main>
   <header class="hero">
     <div class="badges">
-      <span class="badge badge-main">main 基线: 8bbeae3a（已合入 L2 / L3 / L4 / W3 / S3）</span>
-      <span class="badge badge-pr">EmulatRx-1221-CONTRACT · 纯合成入口契约对齐 Draft PR</span>
+      <span class="badge badge-main">main 基线: af61ab93（已合入 W4 / SYN-PERF / NCO-TIME / Design-Freeze T0）</span>
+      <span class="badge badge-pr">T142-GAP-04 · :8614 发布闭环契约 Draft PR（Issue #65 · 未合入）</span>
       <span class="badge badge-priv">零外链离线自包含文档 · 个体行记录 0 外发</span>
     </div>
     <h1>qitong/EmulatRx · 功能、核心 API 与自动化测试矩阵概览</h1>
     <p style="margin:6px 0 0;color:var(--muted)">
-      确定性目标试验模拟（Target Trial Emulation, TTE）科学计算引擎（<code>emulatrx_tte</code>）、双侧宽限期克隆–删失–加权工作台（<code>emulatrx_tte.ccw</code>）与面向临床研究者的「研究想法 / 自有数据」双入口 Web / REST / MCP 服务（<code>emulatrx_preview</code>）全景说明。
+      当前施工基线 <code>origin/main@af61ab93</code>（<code>af61ab93c44d0e1a6592094e0c7d640e38245b61</code>），涵盖确定性目标试验模拟（Target Trial Emulation, TTE）科学计算引擎（<code>emulatrx_tte</code>）、双侧宽限期克隆–删失–加权工作台（<code>emulatrx_tte.ccw</code>）与面向临床研究者的「研究想法 / 自有数据」双入口 Web / REST / MCP 服务（<code>emulatrx_preview</code>）。本 Draft PR（<code>T142-GAP-04</code> / Issue #65）及在途项（Issue #62/#63/#64、Draft PR #41）均明确标注为未合入、未部署。
     </p>
   </header>
 
   <h2>1. 仓库能力矩阵（<code>main</code> 已合入与本 PR 增量）</h2>
   <div class="grid-2">
     <div class="card card-merged">
-      <h3>✅ 已合入 <code>main</code>（<code>004508de</code>）</h3>
+      <h3>✅ 已合入 <code>main@af61ab93</code>（含 PR #58/#59/#60/#61）</h3>
       <ul>
         <li><strong>标准库合成契约与公开来源收据（<code>emulatrx_demo</code>，PR #4/#5/#6）</strong>：零第三方依赖 <code>validate</code> / <code>demo</code> 与公开 <code>ClinicalTrials.gov</code> 12 键双 SHA-256 来源收据 <code>metadata</code>。</li>
         <li><strong>七要素静态/地标竞争风险 TTE 引擎（<code>emulatrx_tte</code>，PR #10/#14）</strong>：<code>emulatrx_tte.validate-protocol</code>、<code>emulatrx_tte.synth</code>、<code>emulatrx_tte.diagnose</code>（重叠加权/IPTW 正值性·ESS·|SMD| 门禁，退出码 <code>3</code> Fail-Closed）、<code>emulatrx_tte.estimate</code> 与 <code>emulatrx_tte.run-synthetic</code>（加权 Aalen–Johansen 双 CIF、Fine–Gray <code>sHR</code>、原因特异 Cox <code>csHR_1</code>/<code>csHR_2</code>、时点 <code>RD</code>/<code>RR_CIF</code> 与 E-value 并列输出）及外部技能规范 <code>skills/emulatrx-tte/SKILL.md</code>。</li>
         <li><strong>P1 双侧宽限期治疗克隆–删失–加权模块（<code>emulatrx_tte.ccw</code>，#17 / PR #18，历史合并提交 <code>a9f98790</code>）</strong>：<code>validate-ccw</code>、<code>synth-ccw</code>、<code>run-ccw-synthetic</code>（<code>tte-ccw-v1</code> 对称双侧克隆、分臂独立稳定化 IPCW——仅基线协变量时拟合宽限期边界依从 Logistic、声明 <code>time_varying_covariates</code> <code>X_tv</code> 时在无期后治疗–混杂反馈边界下拟合逐期决策前启动风险率乘积——分位数感知截尾与截尾前极值门禁、克隆前患者主键聚类重拟合 Bootstrap 及自包含中文 SVG 报告 <code>ccw_preview_report.html</code>），并收口遗留缺陷函数 <code>emulation_utils.adjust_immortal_time_bias</code> 为显式 <code>RuntimeError</code>。</li>
-        <li><strong>私网合成预览容器基座（PR #13）</strong>：ARM64 容器构建（<code>Dockerfile.preview</code>）与 Web / MCP 双凭证分离基座。</li>
+        <li><strong>私网合成预览容器基座（PR #13）与最新已合入能力（PR #58–#61）</strong>：ARM64 容器构建（<code>Dockerfile.preview</code>）、W4 LTMLE/S3 向导面板（PR #58）、纯合成性能预算/取消生命周期与 CI 四分片精确一次校验（PR #59）、预设 NCO 短长风险窗收据（PR #60）及首次效应前设计锁版与时间零点 SVG（PR #61，<code>af61ab93</code>）。</li>
       </ul>
     </div>
     <div class="card card-inflight">
-      <h3>✅ 已合入基线：双入口五步工作台（PR #23）</h3>
+      <h3>🚧 在途未合入项（本 Draft PR 与其他待审工作流）</h3>
       <ul>
-        <li><strong>研究者双入口五步中文工作台</strong>：路径一「上传脱敏 CSV/TSV 或一键载入 4 套真实临床表头样表（心肾心衰 1,500 例、KEYNOTE-189 肺癌免疫 1,200 例、CAROLINA 糖尿病心血管 1,400 例、FLAURA EGFR 肺癌 1,200 例）」→ 🟢 真项目分析报告（<code>user_cohort</code>）；路径二「中文临床研究想法」→ 🟣 无数据模拟可行性预演报告（<code>simulated_cohort</code>，含预设 DGP 真值恢复对比表）。</li>
-        <li><strong>实时 <code>ClinicalTrials.gov</code> API v2 检索与五维 PICO-T 对齐门禁（<code>rct_matcher.py</code>）</strong>：逐候选核验研究设计与健康人/PK 排除（<code>NCT00842556</code> 硬上限 <code>0.20</code>）、目标人群适应证（严格在 <code>Exclusion Criteria</code> / <code>排除标准</code> 之前提取正向纳入人群，缺关键合并症上限 <code>0.55</code>）、双臂全方案活性药物集合严格相等、主要终点临床事件 vs 短期替代生物标志物（如 <code>NCT03959501</code> 24 周血酮变化硬上限 <code>0.48</code>）及随访时间窗充足度；在大模型重排后再次执行硬上限锁，渲染四维中文状态胶囊，并对一切非 <code>protocol_aligned</code> 试验执行 <code>422</code> 显式知情确认门禁。</li>
-        <li><strong>三层隐私安全 LLM 辅助与会话一键物理清除</strong>：<code>25 MB</code>（<code>64 KiB</code> 流式分块）上传上限保护、个体记录 0 外发隐私拦截器与无条件全盘清扫派生运行的会话物理删除。</li>
+        <li><strong>本 Draft PR（未合入；Issue #65 / <code>T142-GAP-04</code>，分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>）</strong>：<code>:8614</code> 发布闭环代码契约——ARM64 制品留存延长至 <code>14</code> 天、新增鉴权版本核证 <code>GET /api/version</code> 与 <code>bootstrap</code> <code>code_commit</code>/<code>tte_dependency_commit</code>（<code>/healthz</code> 零泄露，未配置确定性回退 <code>"unknown"</code>）、去除 <code>compose.synthetic-isolated.yaml</code> 隐式 <code>build:</code> 并固定 <code>pull_policy: never</code>、扩展 <code>scripts/preflight_synthetic_isolated_preview.py</code> 支持 <code>rollback-preflight</code> 旧 SHA 回切预检与默认路径一致性校验。<strong>仅改仓库代码，严禁操作共享主机。</strong></li>
+        <li><strong>其他在途未合入项</strong>：Issue #62（<code>EMX-FIX-20261228-P0-1</code>，序贯删失加权与 NCO 告警覆写修复）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>，票据上传流式大小上限、中文 PII 硬阻断与 CI 防漏护栏）、Issue #64（<code>T142-GAP-02</code>，纵向与错分任务统一并发槽位与三端取消）、Draft PR #41（历史留存 PRD）。</li>
+        <li><strong>已合入双入口五步工作台基座（PR #23）</strong>：研究者「脱敏队列 / 临床研究想法」双入口、4 套内置样表、实时 <code>ClinicalTrials.gov</code> 五维 PICO-T 硬上限与 <code>422</code> 确认门禁、25 MB 流式上传保护、三层隐私安全 LLM 辅助与会话一键物理清除。</li>
       </ul>
     </div>
   </div>
@@ -223,10 +223,10 @@
           <td>五步双轨工作台 HTML、四维状态徽章候选卡片、Step-After CIF / Love Plot / 倾向重叠 SVG、可打印独立 HTML 报告及受控白名单产物下载</td>
         </tr>
         <tr>
-          <td><strong>REST · 样表与会话</strong></td>
-          <td><code>GET /api/workbench/bootstrap</code> · <code>GET /api/samples/{sample_id}/download</code> · <code>POST /api/sessions/upload</code> · <code>POST /api/sessions/{id}/note</code> · <code>GET|DELETE /api/cohorts/{id}</code>（及 <code>/api/sessions/{id}</code>）</td>
-          <td><code>multipart/form-data</code> CSV/TSV（≤25 MB 流式分块）或 JSON <code>{"sample_id": "..."}</code></td>
-          <td><code>session_id</code>、脱敏表级画像 <code>profile</code>、双臂/适应证/结局线索 <code>interpretation</code>、推荐字段映射 <code>default_mapping</code> 及会话物理删除回执</td>
+          <td><strong>REST · 样表、版本核证与会话</strong></td>
+          <td><code>GET /api/workbench/bootstrap</code> · <code>GET /api/version</code>（本 Draft PR <code>T142-GAP-04</code> 新增，未合入） · <code>GET /api/samples/{sample_id}/download</code> · <code>POST /api/sessions/upload</code> · <code>POST /api/sessions/{id}/note</code> · <code>GET|DELETE /api/cohorts/{id}</code>（及 <code>/api/sessions/{id}</code>）</td>
+          <td><code>multipart/form-data</code> CSV/TSV（≤25 MB 流式分块）或 JSON <code>{"sample_id": "..."}</code>；版本端点须携带 Web Basic 或 Bearer（未鉴权返回 <code>401</code>）</td>
+          <td><code>session_id</code>、脱敏表级画像 <code>profile</code>、双臂/适应证/结局线索 <code>interpretation</code>、推荐字段映射 <code>default_mapping</code>、会话物理删除回执，以及鉴权版本字段 <code>code_commit</code> / <code>tte_dependency_commit</code>（未注入时为 <code>"unknown"</code>）</td>
         </tr>
         <tr>
           <td><strong>REST · 想法与四维检索</strong></td>
@@ -235,10 +235,10 @@
           <td>结构化中文 PICO、含 <code>dimension_audit</code> 四维胶囊与 <code>effective_score_cap</code> 硬上限的候选 RCT 列表、对齐后的映射或模拟七要素协议草稿</td>
         </tr>
         <tr>
-          <td><strong>REST · 双轨执行</strong></td>
-          <td><code>POST /api/dual-runs</code> · <code>POST /api/v1/projects/user-cohort/runs</code> · <code>POST /api/v1/projects/simulated/runs</code> · <code>GET /api/dual-runs/{run_id}</code></td>
-          <td><code>session_id</code> + <code>mapping</code>（或 <code>pico</code> + <code>sim_config</code>）+ <code>target_rct</code> + 可选 <code>condition</code>/<code>intervention</code>/<code>comparator</code>/<code>outcome</code> 覆写 + 偏离确认布尔值</td>
-          <td><code>202 Accepted</code> 异步任务句柄；完成后返回纳排瀑布、平衡诊断、双 CIF 曲线、五量并列表、模拟真值恢复表及服务端渲染 HTML</td>
+          <td><strong>REST · 双轨执行与设计锁版</strong></td>
+          <td><code>POST /api/dual-runs</code> · <code>POST /api/v1/projects/user-cohort/runs</code> · <code>POST /api/v1/projects/simulated/runs</code> · <code>GET /api/dual-runs/{run_id}</code> · <code>POST /api/dual-runs/{run_id}/cancel</code>（PR #59） · <code>POST /api/v1/tte/designs/{preflight,freeze,run}</code>（PR #61）</td>
+          <td><code>session_id</code> + <code>mapping</code>（或 <code>pico</code> + <code>sim_config</code>）+ <code>target_rct</code> + 可选覆写与偏离确认布尔值；或设计锁版 <code>design_id</code> + <code>protocol</code> + 五项 <code>design_declarations</code></td>
+          <td><code>202 Accepted</code> 异步任务句柄；完成后返回纳排瀑布、平衡诊断、双 CIF 曲线、五量并列表、模拟真值恢复表与服务端渲染 HTML；支持合成任务取消及首次效应前不可变锁版与 <code>time_zero.svg</code></td>
         </tr>
         <tr>
           <td><strong>MCP 工具（<code>POST /mcp</code>）</strong></td>
@@ -340,16 +340,16 @@
         </tr>
         <tr>
           <td><strong><code>tte-foundation</code></strong><br><small><code>synthetic-contract.yml</code></small></td>
-          <td><code>test_tte_*.py</code><br><code>test_subgroup_hte.py</code><br><code>test_outcome_misclassification_qba.py</code><br><code>test_contract_alignment_1221.py</code>（均 <code>unittest discover -s tests -p ... -v</code>）</td>
-          <td>科学计算及纯合成入口契约；包括 L2、L3、L4、S3 与 W3 官方样例验收。</td></tr>
+          <td><code>scripts/tte_ci_shards.py inventory</code> → 4 分片 <code>tte-shard[0..3]</code> → <code>verify</code>（覆盖 <code>test_tte_*.py</code>、<code>test_subgroup_hte.py</code>、<code>test_outcome_misclassification_qba.py</code>、<code>test_contract_alignment_1221.py</code>、<code>test_wizard_w4.py</code>、<code>test_nco_time_windows.py</code>；含 PR #59 <code>test_tte_perf_budget.py</code> 与本 Draft PR <code>test_tte_release_kit_gap04.py</code>）</td>
+          <td>科学计算与纯合成契约四分片精确一次校验；覆盖 L2/L3/L4/S3/W4/NCO-TIME/性能预算及本 Draft PR 发布契约核验。</td></tr>
         <tr>
           <td><strong><code>service</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>test_subgroup_hte.py</code>、<code>test_preview_service.py</code>、<code>test_dualmode_workbench.py</code>、<code>test_wizard_ccw*.py</code>、<code>test_wizard_longitudinal.py</code>、<code>test_mcp_agent_suite.py</code>、<code>test_tte_benchmarking.py</code>、<code>test_tte_gformula.py</code>、<code>test_tte_ltmle.py</code>、<code>test_tte_sequential_trials.py</code>、<code>test_outcome_misclassification_qba.py</code>、<code>test_contract_alignment_1221.py</code>、<code>test_wizard_benchmark_drawer.py</code>、<code>test_mcp_multiuser_concurrency.py</code>、<code>test_mcp_handback_scope_a.py</code>、<code>test_protocol_doc_and_guided_mcp.py</code>、<code>test_synthetic_instance_hardlock.py</code>、<code>test_executive_dossier.py</code>、<code>test_tipping_point_contour.py</code></td>
-          <td>Web/REST/MCP 入口、特性开关、L2/L3/L4/W3/S3 与专项契约回归。</td></tr>
+          <td><code>test_subgroup_hte.py</code>、<code>test_preview_service.py</code>、<code>test_dualmode_workbench.py</code>、<code>test_wizard_ccw*.py</code>、<code>test_wizard_longitudinal.py</code>、<code>test_wizard_w4.py</code>、<code>test_design_freeze.py</code>、<code>test_mcp_agent_suite.py</code>、<code>test_tte_benchmarking.py</code>、<code>test_tte_gformula.py</code>、<code>test_tte_ltmle.py</code>、<code>test_tte_sequential_trials.py</code>、<code>test_outcome_misclassification_qba.py</code>、<code>test_contract_alignment_1221.py</code>、<code>test_wizard_benchmark_drawer.py</code>、<code>test_nco_time_windows.py</code>、<code>test_mcp_multiuser_concurrency.py</code>、<code>test_mcp_handback_scope_a.py</code>、<code>test_protocol_doc_and_guided_mcp.py</code>、<code>test_synthetic_instance_hardlock.py</code>、<code>test_tte_release_kit_gap04.py</code>（本 Draft PR 新增）、<code>test_executive_dossier.py</code>、<code>test_tipping_point_contour.py</code></td>
+          <td>Web/REST/MCP 入口、特性开关、W3/W4/NCO-TIME/Design-Freeze、纯合成硬锁与本 Draft PR 发布契约回归。</td></tr>
         <tr>
           <td><strong><code>arm64-image</code></strong><br><small><code>preview-service.yml</code></small></td>
-          <td><code>docker build --platform linux/arm64 -f Dockerfile.preview ...</code> + 容器内 <code>run-synthetic</code> / <code>run-ccw-synthetic</code> / <code>synth-sequential</code> / <code>run-sequential</code> / <code>validate-misclassification-protocol</code> / <code>run-misclassification-qba</code> 冒烟 + 实启容器 <code>127.0.0.1:18602</code> HTTP/MCP 与独立纯合成 <code>127.0.0.1:18614</code> 黑盒检查</td>
-          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁，运行静态竞争风险、P1 CCW、L2 与 S3 CLI 冒烟，并在真实容器网络端口上验证 <code>/healthz</code>、Basic/Bearer 隔离、26 个已注册规范工具（包含对标工具）与 10 项只读资源、CAROLINA 离线四维匹配与会话删除 <code>404</code>，并验证纯合成硬锁拒绝外部摄入。</td>
+          <td><code>docker build --platform linux/arm64 --build-arg CODE_COMMIT=... --build-arg TTE_DEPENDENCY_COMMIT=... -f Dockerfile.preview ...</code> + 容器内 CLI 冒烟 + 实启容器 <code>127.0.0.1:18602</code> 与纯合成 <code>127.0.0.1:18614</code> 黑盒检查 + <code>emulatrx-preview-arm64</code> 制品留存 <code>retention-days: 14</code>（本 Draft PR）</td>
+          <td><strong>生产同构 ARM64 容器黑盒层</strong>：校验 OCI 镜像架构与提交溯源锁、<code>/healthz</code> 零提交泄露、鉴权 <code>GET /api/version</code> 与 <code>bootstrap</code> 精确返回 <code>COMMIT_SHA</code>、26 个已注册规范工具与 10 项只读资源、CAROLINA 离线四维匹配、会话删除 <code>404</code> 与纯合成硬锁。</td>
         </tr>
       </tbody>
     </table>
@@ -520,7 +520,7 @@
 <p><code>user_cohort</code> 或外部会话返回 <code>403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY</code>；任意层 <code>raw_records</code> 返回 <code>422 ROW_LEVEL_DATA_PROHIBITED</code>，均零新增运行目录。缺权重上限、先验或兼容率下限为 HTTP 422。L4 动态支撑/权重门禁与 S3 兼容抽样门禁为 <code>exit 3</code>，后者 HTTP 409；两者首屏红灯、抑制相应估计/区间并灰化对标徽章。S3 原因分为 <code>INSUFFICIENT_COMPATIBLE_PBA_DRAWS</code>（比例不足）及 <code>INSUFFICIENT_COMPATIBLE_PBA_DRAW_COUNT</code>（比例达标但兼容数 &lt;5）。<code>EMULATRX_ENABLE_WIZARD_LONGITUDINAL</code>、<code>EMULATRX_ENABLE_LTMLE</code>、<code>EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA</code> 各自独立回滚；不新增 MCP 工具或统计阈值。详见 <a href="EmulatRx-W4-LTMLE-S3-Wizard-PRD-2026-12-22.md">W4 PRD / Feature List</a>。</p></section>
 
 <section id="contract-1221"><h2>EmulatRx-1221-CONTRACT · 实际入口与必填字段</h2>
-<p>基于 <code>main@8ccb5554</code> 加本卡改动后的实际 CLI / REST / MCP 注册表。26 个规范工具、6 个兼容别名、32 个工具、10 项只读资源。功能开关关闭时工具仍在 <code>tools/list</code>，调用失败关闭。</p>
+<p>基于 <code>main@af61ab93</code> 加本 Draft PR（<code>T142-GAP-04</code>）后的实际 CLI / REST / MCP 注册表。26 个规范工具、6 个兼容别名、32 个工具、10 项只读资源。功能开关关闭时工具仍在 <code>tools/list</code>，调用失败关闭。</p>
 <table><thead><tr><th>模块</th><th>CLI（括号内为必填选项）</th><th>REST / MCP（括号内为必填字段）</th><th>开关与拒绝码</th></tr></thead><tbody>
 <tr><td>L2</td><td><code>validate-sequential-protocol</code>（<code>--protocol</code>）；<code>synth-sequential</code>（<code>--protocol</code>、<code>--out</code>）；<code>run-sequential</code>（<code>--protocol</code>、<code>--cohort</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/sequential/run-synthetic</code> / <code>run_sequential_target_trials</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_SEQUENTIAL_TRIALS=0</code> → <code>SEQUENTIAL_TRIALS_DISABLED</code></td></tr>
 <tr><td>L3</td><td><code>validate-gformula-protocol</code>（<code>--protocol</code>）；<code>synth-gformula</code>（<code>--protocol</code>、<code>--out</code>）；<code>run-gformula</code>（<code>--protocol</code>、<code>--cohort</code>、<code>--out</code>）</td><td><code>POST /api/v1/tte/gformula/run-synthetic</code> / <code>run_gformula_synthetic</code>（<code>protocol</code>）</td><td><code>EMULATRX_ENABLE_GFORMULA=0</code> → <code>GFORMULA_DISABLED</code></td></tr>
@@ -533,9 +533,25 @@
 <p>专项 <code>SYN-CONTRACT-01..03</code>：<code>tests/test_contract_alignment_1221.py</code>；四项 CI 为 <code>validate</code>、<code>tte-foundation</code>、<code>arm64-image</code>、<code>service</code>。</p>
 </section>
 <section id="design-freeze-t0">
-  <h2>EmulatRx-1228-DESIGN-FREEZE-T0-SVG · 首次效应前锁版</h2>
+  <h2>EmulatRx-1228-DESIGN-FREEZE-T0-SVG · 首次效应前锁版（PR #61，已合入 <code>main@af61ab93</code>）</h2>
   <p>纯合成静态 TTE 与 CCW 的新工作流先用 <code>POST /api/v1/tte/designs/preflight</code>／MCP <code>diagnose_synthetic_design_preflight</code> 做纳排、ESS 与均衡预检，再由研究者用 <code>POST /api/v1/tte/designs/freeze</code>／<code>freeze_synthetic_design</code> 显式提交 <code>human_confirmed: true</code>。目标试验选择理据及目标／模拟 ITT、PP 五项声明首版必填；缺项返回 <code>MISSING_DESIGN_DECLARATION</code> 与具体 <code>fields</code>，基线后资格沿用 <code>POST_TIME_ZERO_ELIGIBILITY</code>／HTTP 422。门禁不通过或未人工确认均无冻结记录、无效应输出。</p>
   <p><code>POST /api/v1/tte/designs/run</code>／MCP <code>run_frozen_synthetic_design</code> 只接受 <code>design_id</code> 与 <code>frozen_protocol_sha256</code>，从服务器不可变版本读取方案。并发首跑引用同一摘要；事后改方案追加 <code>post_hoc_amendment</code> 版本和字段差异，原运行与 NCO 刷新的总报告继续引用原版。根级 <code>normalized_protocol.json</code>、<code>frozen_design.json</code>、<code>time_zero.svg</code>、方案书、临床总报告与范围 A 清单共享该摘要。SVG 对未声明的回看／洗脱／资格窗不代填，无宽限期不画宽限条，无 NCT 号写“假想目标试验（未对标既有注册 RCT）”，未知原始测量时间写“研究者声明（未核原始测量时间戳）”。既有旧接口保持原契约。详见 <a href="EmulatRx-1228-Design-Freeze-T0-SVG-PRD-Feature-List-2026-12-26.md">PRD / Feature List</a>。</p>
+</section>
+<section id="syn-perf-pr59">
+  <h2>SYN-PERF · 纯合成性能预算、取消生命周期与 CI 四分片精确一次校验（PR #59，已合入 <code>main</code>）</h2>
+  <p>新增 <code>POST /api/dual-runs/{run_id}/cancel</code> 与纯合成异步运行截止预算（贯穿产物原子发布），配套 <code>scripts/tte_ci_shards.py</code>（<code>tte-inventory</code> + 4 分片 <code>tte-shard</code> + <code>tte-foundation</code> 并集核验）确保无漏测、无重测。回归：<code>tests/test_tte_perf_budget.py</code>。</p>
+</section>
+<section id="t142-gap04-release-kit">
+  <h2>T142-GAP-04 · <code>:8614</code> 发布闭环排雷契约（本 Draft PR · Issue #65 · 未合入）</h2>
+  <div class="callout">
+    <strong>未合入与零主机操作声明：</strong>本节对应待审 Draft PR（分支 <code>qitong/emulatrx-t148-gap04-release-kit</code>，Issue #65），<strong>尚未合入 <code>main</code>、未部署至共享主机</strong>。同期在途未合入工作流还包括 Issue #62（<code>EMX-FIX-20261228-P0-1</code>）、Issue #63（<code>EMX-FIX-20261228-P0-2</code>）、Issue #64（<code>T142-GAP-02</code>）及历史 Draft PR #41。
+  </div>
+  <table><thead><tr><th>契约维度</th><th>文件与入口</th><th>验收标准与边界</th></tr></thead><tbody>
+    <tr><td><strong>ARM64 制品 14 天留存</strong></td><td><code>.github/workflows/preview-service.yml</code></td><td><code>emulatrx-preview-arm64</code> 制品 <code>retention-days</code> 由 <code>2</code> 调为 <code>14</code>；构建阶段严格注入 <code>CODE_COMMIT</code> 与 <code>TTE_DEPENDENCY_COMMIT</code> 并在容器黑盒中核验。</td></tr>
+    <tr><td><strong>鉴权版本核证字段</strong></td><td><code>emulatrx_preview/app.py</code>（<code>GET /api/version</code>、<code>GET /api/workbench/bootstrap</code>）</td><td>未鉴权返回 <code>401</code>；<code>GET /healthz</code> 严格保持 4 键存活契约且 0 泄露内部 SHA；鉴权后返回确定性 <code>code_commit</code> 与 <code>tte_dependency_commit</code>，未注入或非法时确定性回退 <code>"unknown"</code>。</td></tr>
+    <tr><td><strong>不可变 Compose 与路径一致</strong></td><td><code>compose.synthetic-isolated.yaml</code>、<code>Dockerfile.preview</code>、<code>emulatrx_preview/isolation_guard.py</code></td><td>移除隐式 <code>build:</code> 块，固定 <code>image: emulatrx-preview:${EMULATRX_CODE_COMMIT:?...}</code> 与 <code>pull_policy: never</code>；宿主 <code>/opt/emulatrx-synth-preview-8614</code>、容器 <code>EMULATRX_RUNS_DIR=/data/tte</code> 与离线目录默认值三处一致。</td></tr>
+    <tr><td><strong>旧 SHA 回切预检与版本后验</strong></td><td><code>scripts/preflight_synthetic_isolated_preview.py</code></td><td>新增 <code>--mode rollback-preflight</code>、<code>print-rollback --rollback-target-sha</code> 与 <code>postcheck --version-url</code>：校验 40 位小写十六进制旧 SHA、不可变 compose、可选离线包 SHA-256、只读合成卷无污染、零旧卷漂移与 <code>/healthz</code> 零泄露。回归：<code>tests/test_tte_release_kit_gap04.py</code>。</td></tr>
+  </tbody></table>
 </section>
 </main>
 </body>
