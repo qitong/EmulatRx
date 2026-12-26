@@ -939,7 +939,7 @@ def run_rollback_preflight(args: argparse.Namespace) -> int:
         violations.append(target_err)
 
     current_sha: str | None = None
-    if args.current_sha is None or str(args.current_sha).strip() == "":
+    if args.current_sha is None:
         violations.append(
             "MISSING_CURRENT_SHA: --current-sha is required for rollback-preflight to prevent same-SHA no-op rollback"
         )
@@ -1266,7 +1266,7 @@ def run_print_rollback(args: argparse.Namespace) -> int:
     if bind_ip_err:
         violations.append(bind_ip_err)
 
-    wants_target_switch = args.rollback_target_sha is not None and str(args.rollback_target_sha).strip() != ""
+    wants_target_switch = args.rollback_target_sha is not None or args.current_sha is not None
     target_sha: str | None = None
     current_sha: str | None = None
     if wants_target_switch:
@@ -1277,7 +1277,7 @@ def run_print_rollback(args: argparse.Namespace) -> int:
         )
         if err:
             violations.append(err)
-        if args.current_sha is None or str(args.current_sha).strip() == "":
+        if args.current_sha is None:
             violations.append(
                 "MISSING_CURRENT_SHA: --current-sha is required when --rollback-target-sha is specified"
             )

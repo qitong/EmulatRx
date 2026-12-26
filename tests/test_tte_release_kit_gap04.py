@@ -519,6 +519,61 @@ class RollbackPreflightAndPostcheckTests(unittest.TestCase):
             self.assertIn("MISSING_CURRENT_SHA", err_miss_pr)
             self.assertEqual(out_miss_pr.strip(), "")
 
+            # 1c. Round-2 Blocking 1: explicitly passing empty/whitespace --rollback-target-sha or --current-sha
+            #     MUST NOT silently downgrade to plain teardown mode (must exit 2 with empty stdout)!
+            for empty_target in ("", "   "):
+                rc_et, out_et, err_et = self._run_cli(
+                    ["--mode", "print-rollback", "--rollback-target-sha", empty_target]
+                )
+                self.assertEqual(rc_et, 2, (empty_target, out_et, err_et))
+                self.assertIn("INVALID_ROLLBACK_TARGET_SHA", err_et)
+                self.assertIn("MISSING_CURRENT_SHA", err_et)
+                self.assertEqual(out_et.strip(), "")
+
+                rc_et_cur, out_et_cur, err_et_cur = self._run_cli(
+                    [
+                        "--mode",
+                        "print-rollback",
+                        "--rollback-target-sha",
+                        empty_target,
+                        "--current-sha",
+                        self.NEW_SHA,
+                    ]
+                )
+                self.assertEqual(rc_et_cur, 2, (empty_target, out_et_cur, err_et_cur))
+                self.assertIn("INVALID_ROLLBACK_TARGET_SHA", err_et_cur)
+                self.assertEqual(out_et_cur.strip(), "")
+
+            for empty_cur in ("", "   "):
+                rc_ec_pr, out_ec_pr, err_ec_pr = self._run_cli(
+                    [
+                        "--mode",
+                        "print-rollback",
+                        "--rollback-target-sha",
+                        self.OLD_SHA,
+                        "--current-sha",
+                        empty_cur,
+                    ]
+                )
+                self.assertEqual(rc_ec_pr, 2, (empty_cur, out_ec_pr, err_ec_pr))
+                self.assertIn("INVALID_CURRENT_SHA", err_ec_pr)
+                self.assertEqual(out_ec_pr.strip(), "")
+
+                rc_ec_only, out_ec_only, err_ec_only = self._run_cli(
+                    ["--mode", "print-rollback", "--current-sha", empty_cur]
+                )
+                self.assertEqual(rc_ec_only, 2, (empty_cur, out_ec_only, err_ec_only))
+                self.assertIn("INVALID_ROLLBACK_TARGET_SHA", err_ec_only)
+                self.assertIn("INVALID_CURRENT_SHA", err_ec_only)
+                self.assertEqual(out_ec_only.strip(), "")
+
+                rc_ec_rp, out_ec_rp, err_ec_rp = self._run_cli(
+                    [*base_args, "--rollback-target-sha", self.OLD_SHA, "--current-sha", empty_cur]
+                )
+                self.assertEqual(rc_ec_rp, 2, (empty_cur, out_ec_rp, err_ec_rp))
+                self.assertIn("INVALID_CURRENT_SHA", err_ec_rp)
+                self.assertEqual(out_ec_rp.strip(), "")
+
             # 2. Target SHA equals current SHA (no-op rollback rejected in BOTH rollback-preflight and print-rollback)
             rc_eq, out_eq, err_eq = self._run_cli(
                 [*base_args, "--rollback-target-sha", self.OLD_SHA, "--current-sha", self.OLD_SHA]
