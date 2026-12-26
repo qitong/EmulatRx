@@ -141,6 +141,31 @@ def evaluate_prespecified_nco_windows(
         denom = float(np.sum(w * w))
         return round(float(np.sum(w) ** 2 / denom), 3) if denom > 0.0 else 0.0
 
+    def _suppress_arm_pair(
+        c_treated: int,
+        c_control: int,
+        *,
+        baseline_treated: int | None = None,
+        baseline_control: int | None = None,
+    ) -> tuple[int | str, int | str, int | str, bool]:
+        """Apply strict <5 primary + complementary small-cell suppression to a 2-arm count pair."""
+        primary_small = c_treated < 5 or c_control < 5
+        exited_small = False
+        if baseline_treated is not None and baseline_control is not None:
+            exited_t = baseline_treated - c_treated
+            exited_c = baseline_control - c_control
+            exited_small = (0 < exited_t < 5) or (0 < exited_c < 5)
+        if not primary_small and not exited_small:
+            return c_treated, c_control, c_treated + c_control, False
+        pub_t: int | str = "<5" if c_treated < 5 else "suppressed_complementary"
+        pub_c: int | str = "<5" if c_control < 5 else "suppressed_complementary"
+        return pub_t, pub_c, "suppressed_complementary", True
+
+    pub_base_t, pub_base_c, pub_base_tot, base_suppressed = _suppress_arm_pair(
+        n_baseline_treated,
+        n_baseline_control,
+    )
+
     results = []
     for window in parsed["windows"]:
         in_window = (parsed["times"] >= window["start_day"]) & (parsed["times"] <= window["end_day"])
@@ -172,34 +197,52 @@ def evaluate_prespecified_nco_windows(
             or (n_baseline_treated > 0 and frac_treated < 0.20)
             or (n_baseline_control > 0 and frac_control < 0.20)
         )
+
+        pub_risk_t, pub_risk_c, pub_risk_tot, risk_suppressed = _suppress_arm_pair(
+            n_at_risk_treated,
+            n_at_risk_control,
+            baseline_treated=n_baseline_treated,
+            baseline_control=n_baseline_control,
+        )
+        pub_ev_t, pub_ev_c, pub_ev_tot, events_suppressed = _suppress_arm_pair(
+            events_treated,
+            events_control,
+        )
+        hide_risk_derived = risk_suppressed or base_suppressed
+        small_cell_suppressed = bool(risk_suppressed or events_suppressed or base_suppressed)
+
         risk_set = {
             "denominator_basis": "baseline_cohort_event_indicator",
             "is_late_window": bool(window["start_day"] > main_start),
-            "n_at_risk": n_at_risk_total,
-            "n_at_risk_treated": n_at_risk_treated,
-            "n_at_risk_control": n_at_risk_control,
-            "n_baseline_total": n_baseline_total,
-            "n_baseline_treated": n_baseline_treated,
-            "n_baseline_control": n_baseline_control,
-            "at_risk_fraction_treated": frac_treated,
-            "at_risk_fraction_control": frac_control,
-            "weighted_at_risk_ess_treated": _weighted_ess(at_risk & (trt == 1.0)),
-            "weighted_at_risk_ess_control": _weighted_ess(at_risk & (trt == 0.0)),
-            "events": events_total,
-            "events_total": events_total,
-            "events_treated": events_treated,
-            "events_control": events_control,
+            "n_at_risk": pub_risk_tot,
+            "n_at_risk_treated": pub_risk_t,
+            "n_at_risk_control": pub_risk_c,
+            "n_baseline_total": pub_base_tot,
+            "n_baseline_treated": pub_base_t,
+            "n_baseline_control": pub_base_c,
+            "at_risk_fraction_treated": None if hide_risk_derived else frac_treated,
+            "at_risk_fraction_control": None if hide_risk_derived else frac_control,
+            "weighted_at_risk_ess_treated": None if risk_suppressed else _weighted_ess(at_risk & (trt == 1.0)),
+            "weighted_at_risk_ess_control": None if risk_suppressed else _weighted_ess(at_risk & (trt == 0.0)),
+            "events": pub_ev_tot,
+            "events_total": pub_ev_tot,
+            "events_treated": pub_ev_t,
+            "events_control": pub_ev_c,
             "sparse_risk_set_denominator": sparse_risk_set,
+            "risk_set_small_cell_suppressed": risk_suppressed,
+            "events_small_cell_suppressed": events_suppressed,
+            "small_cell_suppressed": small_cell_suppressed,
         }
         diagnostic = dict(raw_diagnostic)
-        diagnostic["n_at_risk"] = n_at_risk_total
-        diagnostic["n_at_risk_treated"] = n_at_risk_treated
-        diagnostic["n_at_risk_control"] = n_at_risk_control
-        diagnostic["events"] = events_total
-        diagnostic["events_total"] = events_total
-        diagnostic.setdefault("events_treated", events_treated)
-        diagnostic.setdefault("events_control", events_control)
+        diagnostic["n_at_risk"] = pub_risk_tot
+        diagnostic["n_at_risk_treated"] = pub_risk_t
+        diagnostic["n_at_risk_control"] = pub_risk_c
+        diagnostic["events"] = pub_ev_tot
+        diagnostic["events_total"] = pub_ev_tot
+        diagnostic["events_treated"] = pub_ev_t
+        diagnostic["events_control"] = pub_ev_c
         diagnostic["sparse_risk_set_denominator"] = sparse_risk_set
+        diagnostic["small_cell_suppressed"] = small_cell_suppressed
         results.append({"window": window, "risk_set": risk_set, "diagnostic": diagnostic})
 
     comparable = len(parsed["windows"]) == 1 and [

@@ -5380,6 +5380,21 @@ class TTERunner:
             if not isinstance(benchmark_result, dict) or benchmark_result.get("ipd_used") is not False:
                 raise ContractError("INVALID_BENCHMARK_RESULT", "[INVALID_BENCHMARK_RESULT] only aggregate, IPD-free benchmark results may be saved")
             target = self._assert_contained(path / "benchmark_result.json")
+            if target.is_file():
+                from .wizard_benchmark import _preserve_prior_red_nco_alert
+
+                with target.open("r", encoding="utf-8") as stream:
+                    existing = json.load(stream)
+                if isinstance(existing, dict):
+                    has_nco_fields = bool(
+                        benchmark_result.get("negative_control") is not None
+                        or benchmark_result.get("negative_control_time_receipt") is not None
+                    )
+                    _preserve_prior_red_nco_alert(
+                        benchmark_result,
+                        existing,
+                        nco_requested=has_nco_fields,
+                    )
             _atomic_write_private_json(target, benchmark_result)
             attach_executive_dossier_to_bundle_dir(path, benchmark_result=benchmark_result)
 

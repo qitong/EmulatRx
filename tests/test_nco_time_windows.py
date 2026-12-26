@@ -202,6 +202,74 @@ class NcoTimeWindowTests(unittest.TestCase):
         self.assertEqual(late["diagnostic"]["n_at_risk"], 16)
         self.assertTrue(late["diagnostic"]["sparse_risk_set_denominator"])
 
+    def test_syn_p01_07_late_risk_set_and_events_small_cell_suppression_0_to_4(self):
+        # Verify strict <5 + complementary suppression across symmetric (0..4 per arm),
+        # asymmetric (1 vs 20), and small-exited (58/60 -> 2 exited) late risk sets.
+        for label, treated_late, control_late in (
+            ("zero_both", 0, 0),
+            ("one_both", 1, 1),
+            ("two_both", 2, 2),
+            ("three_both", 3, 3),
+            ("four_both", 4, 4),
+            ("asymmetric_1_vs_20", 1, 20),
+            ("small_exited_58_of_60", 58, 50),
+        ):
+            with self.subTest(case=label):
+                rows = []
+                for arm, n_late in ((1, treated_late), (0, control_late)):
+                    for i in range(60):
+                        if i < 60 - n_late:
+                            event = int(i < 8)
+                            day = 10
+                        else:
+                            event = int((i - (60 - n_late)) < min(1, n_late))
+                            day = 75 if event else 90
+                        rows.append({
+                            "synthetic_case_id": f"SYN-SMALL-{arm}-{i:03d}",
+                            "treatment": arm,
+                            "nco": event,
+                            "nco_day": day,
+                        })
+                cohort = pd.DataFrame(rows)
+                report = self._evaluate(
+                    payload=_request([
+                        {"label": "early", "start_day": 1, "end_day": 14},
+                        {"label": "late", "start_day": 60, "end_day": 90},
+                    ]),
+                    cohort=cohort,
+                )
+                late = report["negative_control_windows"][1]
+                rs = late["risk_set"]
+                diag = late["diagnostic"]
+                self.assertTrue(rs["is_late_window"])
+                self.assertTrue(rs["small_cell_suppressed"])
+                self.assertTrue(rs["risk_set_small_cell_suppressed"])
+                self.assertTrue(diag["small_cell_suppressed"])
+                # Risk-set counts, totals, fractions, and ESS must never leak exact <5 or back-calculable values.
+                if treated_late < 5:
+                    self.assertEqual(rs["n_at_risk_treated"], "<5")
+                    self.assertEqual(diag["n_at_risk_treated"], "<5")
+                else:
+                    self.assertEqual(rs["n_at_risk_treated"], "suppressed_complementary")
+                if control_late < 5:
+                    self.assertEqual(rs["n_at_risk_control"], "<5")
+                    self.assertEqual(diag["n_at_risk_control"], "<5")
+                else:
+                    self.assertEqual(rs["n_at_risk_control"], "suppressed_complementary")
+                self.assertEqual(rs["n_at_risk"], "suppressed_complementary")
+                self.assertEqual(diag["n_at_risk"], "suppressed_complementary")
+                self.assertIsNone(rs["at_risk_fraction_treated"])
+                self.assertIsNone(rs["at_risk_fraction_control"])
+                self.assertIsNone(rs["weighted_at_risk_ess_treated"])
+                self.assertIsNone(rs["weighted_at_risk_ess_control"])
+                # Event counts (<5 in this construction) must also be masked consistently.
+                self.assertEqual(rs["events_treated"], "<5")
+                self.assertEqual(rs["events_control"], "<5")
+                self.assertEqual(rs["events"], "suppressed_complementary")
+                self.assertEqual(diag["events_treated"], "<5")
+                self.assertEqual(diag["events_control"], "<5")
+                self.assertEqual(diag["events"], "suppressed_complementary")
+
 
 if __name__ == "__main__":
     unittest.main()

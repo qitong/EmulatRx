@@ -577,7 +577,31 @@ function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllo
   `;
 }
 
-function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, report) {
+function bmFmtSmallCell(val) {
+  if (val === null || val === undefined || val === '') return '—';
+  if (val === 'suppressed_complementary') return '互补遮蔽';
+  return String(val);
+}
+
+function _bmExtractWindowAlerts(report) {
+  if (!report || typeof report !== 'object') return [];
+  if (Array.isArray(report.negative_control_window_alerts) && report.negative_control_window_alerts.length) {
+    return report.negative_control_window_alerts.filter(item => item && typeof item === 'object');
+  }
+  const windows = Array.isArray(report.negative_control_windows) ? report.negative_control_windows : [];
+  return windows
+    .filter(w => w && w.diagnostic && w.diagnostic.residual_confounding_alert === true)
+    .map(w => ({
+      label: (w.window || {}).label,
+      start_day: (w.window || {}).start_day,
+      end_day: (w.window || {}).end_day,
+      alert_code: w.diagnostic.alert_code || w.diagnostic.gate_code,
+      estimate: w.diagnostic.estimate,
+      p_nco: w.diagnostic.p_nco
+    }));
+}
+
+function _renderNegativeControlCardHtml(nco, fullPeriodRed, windowRed, selectedNcoCol, report) {
   const receipt = report && report.negative_control_time_receipt;
   const windows = report && Array.isArray(report.negative_control_windows) ? report.negative_control_windows : [];
   const windowReceiptHtml = receipt ? `
@@ -590,10 +614,13 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, re
       ${report.prior_negative_control_alert_preserved ? '<p><strong>本运行先前的 NCO 红灯已保留；切换窗口不能撤销该告警。</strong></p>' : ''}
       ${windows.map(w => {
         const d = w.diagnostic || {}, span = w.window || {}, rs = w.risk_set || {};
+        const isWinRed = Boolean(d.residual_confounding_alert === true || d.alert_code === 'NEGATIVE_CONTROL_BIAS_DETECTED');
         const riskSetText = rs.n_at_risk_treated !== undefined
-          ? ` · 风险集（试验/对照）${escHtml(rs.n_at_risk_treated)} / ${escHtml(rs.n_at_risk_control)}${rs.sparse_risk_set_denominator ? '（稀疏分母警示）' : ''}`
+          ? ` · 风险集（试验/对照）${escHtml(bmFmtSmallCell(rs.n_at_risk_treated))} / ${escHtml(bmFmtSmallCell(rs.n_at_risk_control))}${rs.small_cell_suppressed ? '（小单元格已遮蔽）' : ''}${rs.sparse_risk_set_denominator ? '（稀疏分母警示）' : ''}`
           : '';
-        return `<p data-nco-window="${escHtml(span.label || '')}"><strong>${escHtml(span.label || '')} [${escHtml(span.start_day)}, ${escHtml(span.end_day)}] 日</strong> · ${escHtml(d.status || '')}${riskSetText} · 事件数（试验/对照）${escHtml(d.events_treated ?? '—')} / ${escHtml(d.events_control ?? '—')} · ${escHtml((d.primary_estimand || '—').toUpperCase())} ${bmFmt(d.estimate)} · 95% CI [${bmFmt(d.ci_lower)}, ${bmFmt(d.ci_upper)}] · ${escHtml(d.message_zh || '')}</p>`;
+        const pText = d.p_nco !== undefined && d.p_nco !== null ? ` · p = ${bmFmtP(d.p_nco)}` : '';
+        const alertTag = isWinRed ? ' · <strong>🔴 时间窗红灯（NEGATIVE_CONTROL_BIAS_DETECTED）</strong>' : '';
+        return `<p data-nco-window="${escHtml(span.label || '')}"${isWinRed ? ' data-nco-window-alert="1" class="bm-lamp-red"' : ''}><strong>${escHtml(span.label || '')} [${escHtml(span.start_day)}, ${escHtml(span.end_day)}] 日</strong> · ${escHtml(d.status || '')}${alertTag}${riskSetText} · 事件数（试验/对照）${escHtml(bmFmtSmallCell(d.events_treated))} / ${escHtml(bmFmtSmallCell(d.events_control))} · ${escHtml((d.primary_estimand || '—').toUpperCase())} ${bmFmt(d.estimate)} · 95% CI [${bmFmt(d.ci_lower)}, ${bmFmt(d.ci_upper)}]${pText} · ${escHtml(d.message_zh || '')}</p>`;
       }).join('')}
     </div>` : '';
   if (!nco) {
@@ -601,6 +628,7 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, re
       <article class="bm-card" data-benchmark-card="nco">
         <h4>卡片 C · 阴性对照结局（NCO）残余混杂体检卡</h4>
         <p style="margin:6px 0;color:var(--muted)">本次对标未指定阴性对照结局列。由于已观测协变量加权平衡（<code>|SMD| ≤ 0.10</code>）无法排除隐藏未测混杂，建议在上方下拉框中点选一个与治疗无直接因果效应的二元阴性对照列执行残余偏倚体检。</p>
+        ${windowReceiptHtml}
       </article>
     `;
   }
@@ -613,10 +641,10 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, re
     return `
       <article class="bm-card" data-benchmark-card="nco">
         <h4>卡片 C · 阴性对照结局（NCO）残余混杂体检卡 ${colLabel}</h4>
-        <div class="bm-lamp-amber" role="status">
+        <div class="bm-lamp-amber" role="status" data-full-period-nco-status="inconclusive">
           <strong>${title}</strong>
           <p style="margin:6px 0 0">${escHtml(nco.message_zh || nco.gate_code || '')}</p>
-          ${nco.events_treated !== undefined ? `<p style="margin:4px 0 0;font-size:.84rem">试验臂事件数：${escHtml(nco.events_treated)} · 对照臂事件数：${escHtml(nco.events_control)}</p>` : ''}
+          ${nco.events_treated !== undefined ? `<p style="margin:4px 0 0;font-size:.84rem">试验臂事件数：${escHtml(bmFmtSmallCell(nco.events_treated))} · 对照臂事件数：${escHtml(bmFmtSmallCell(nco.events_control))}</p>` : ''}
         </div>
         ${windowReceiptHtml}
       </article>
@@ -626,24 +654,33 @@ function _renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, re
   const estimand = String(nco.primary_estimand || 'rr').toUpperCase();
   const windowIncomparable = report && report.negative_control_window_comparability === 'incomparable';
   const windowInconclusive = windows.some(w => !w.diagnostic || w.diagnostic.status !== 'evaluated');
-  const lampClass = ncoBiasDetected ? 'bm-lamp-red' : ((windowIncomparable || windowInconclusive) ? 'bm-lamp-amber' : 'bm-lamp-green');
-  const lampTitle = ncoBiasDetected
-    ? '🔴 红灯告警：检出显著残余未测混杂信号（NEGATIVE_CONTROL_BIAS_DETECTED）'
-    : (windowInconclusive ? '🟡 至少一个预设窗口事件稀疏，NCO 无结论' : (windowIncomparable ? '🟡 时间窗不可比：探针结果不可外推至主结局全随访期' : '🟢 绿灯（探针未报警）：阴性对照加权 95% CI 覆盖无效值（不等于证明零未测混杂）'));
+  const lampClass = fullPeriodRed
+    ? 'bm-lamp-red'
+    : ((windowIncomparable || windowInconclusive) && !windowRed ? 'bm-lamp-amber' : 'bm-lamp-green');
+  const lampTitle = fullPeriodRed
+    ? '🔴 全周期红灯告警：检出显著残余未测混杂信号（NEGATIVE_CONTROL_BIAS_DETECTED）'
+    : (windowRed
+        ? '🟢 全周期探针未报警（注意：下方预设子时间窗已触发红灯告警，正向一致性徽章已熔断置灰）'
+        : (windowInconclusive
+            ? '🟡 至少一个预设窗口事件稀疏，NCO 无结论'
+            : (windowIncomparable
+                ? '🟡 时间窗不可比：探针结果不可外推至主结局全随访期'
+                : '🟢 绿灯（探针未报警）：阴性对照加权 95% CI 覆盖无效值（不等于证明零未测混杂）')));
 
   return `
     <article class="bm-card" data-benchmark-card="nco">
       <h4>卡片 C · 阴性对照结局（NCO）残余混杂体检卡 ${colLabel}</h4>
-      <div class="${lampClass}" role="${ncoBiasDetected ? 'alert' : 'status'}">
+      <div class="${lampClass}" role="${fullPeriodRed ? 'alert' : 'status'}" data-full-period-nco-status="${fullPeriodRed ? 'alerted' : 'not_alerted'}">
         <strong>${lampTitle}</strong>
         <div class="metric-pills" style="margin:8px 0">
           <span class="metric-pill">加权 ${escHtml(estimand)} = ${bmFmt(nco.estimate)}</span>
           <span class="metric-pill">95% CI [${bmFmt(nco.ci_lower)}, ${bmFmt(nco.ci_upper)}]</span>
           <span class="metric-pill">p = ${bmFmtP(nco.p_nco)}</span>
-          ${nco.events_treated !== undefined ? `<span class="metric-pill">事件数（试验/对照）：${escHtml(nco.events_treated)} / ${escHtml(nco.events_control)}</span>` : ''}
+          ${nco.events_treated !== undefined ? `<span class="metric-pill">事件数（试验/对照）：${escHtml(bmFmtSmallCell(nco.events_treated))} / ${escHtml(bmFmtSmallCell(nco.events_control))}</span>` : ''}
         </div>
         <p style="margin:6px 0 0">${escHtml(nco.message_zh || '')}</p>
-        ${ncoBiasDetected ? `<p style="margin:6px 0 0;font-weight:700">⚡ 联动熔断已触发：上方卡片 B 的所有“一致性”徽章已强制置灰失效（<code>${escHtml(BM_GREYED_BADGE_TEXT)}</code>）。</p>` : ''}
+        ${fullPeriodRed ? `<p style="margin:6px 0 0;font-weight:700">⚡ 联动熔断已触发：上方卡片 B 的所有“一致性”徽章已强制置灰失效（<code>${escHtml(BM_GREYED_BADGE_TEXT)}</code>）。</p>` : ''}
+        ${!fullPeriodRed && windowRed ? `<p style="margin:6px 0 0;font-weight:700">⚡ 子时间窗告警联动熔断：全周期 NCO 未报警，但预设子时间窗检出残余混杂告警，上方卡片 B 的一致性徽章已强制置灰失效（<code>${escHtml(BM_GREYED_BADGE_TEXT)}</code>）。</p>` : ''}
       </div>
       ${windowReceiptHtml}
     </article>
@@ -687,14 +724,23 @@ function renderWizardBenchmarkOutcome(report, opts) {
   }
 
   const nco = body.negative_control || null;
-  const ncoBiasDetected = Boolean(
-    (nco && (
-      nco.residual_confounding_alert === true
-      || nco.bias_detected === true
-      || nco.alert_code === 'NEGATIVE_CONTROL_BIAS_DETECTED'
-      || nco.gate_code === 'NEGATIVE_CONTROL_BIAS_DETECTED'
+  const fullPeriodNco = (body.negative_control_full_period && typeof body.negative_control_full_period === 'object')
+    ? body.negative_control_full_period
+    : nco;
+  const fullPeriodRed = Boolean(
+    (fullPeriodNco && (
+      fullPeriodNco.residual_confounding_alert === true
+      || fullPeriodNco.bias_detected === true
+      || fullPeriodNco.alert_code === 'NEGATIVE_CONTROL_BIAS_DETECTED'
+      || fullPeriodNco.gate_code === 'NEGATIVE_CONTROL_BIAS_DETECTED'
     ))
     || code === 'NEGATIVE_CONTROL_BIAS_DETECTED'
+  );
+  const windowAlerts = _bmExtractWindowAlerts(body);
+  const windowRed = Boolean(body.window_level_residual_confounding_alert === true || windowAlerts.length > 0);
+  const ncoBiasDetected = Boolean(
+    fullPeriodRed
+    || windowRed
     || body.overall_validity_flag === 'high_residual_bias_risk'
   );
   const ncoInconclusiveOrInvalid = Boolean(
@@ -706,19 +752,36 @@ function renderWizardBenchmarkOutcome(report, opts) {
   );
   const consistencyAllowed = Boolean(body.consistency_conclusion_allowed === true && !ncoBiasDetected && !ncoInconclusiveOrInvalid);
 
-  const redCircuitBreakerBanner = ncoBiasDetected
-    ? `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1">
+  const windowAlertDesc = windowAlerts.map(a => {
+    const spanTxt = (a.start_day !== undefined && a.end_day !== undefined) ? ` [${a.start_day}, ${a.end_day}] 日` : '';
+    const estTxt = (a.estimate !== undefined && a.estimate !== null) ? `，估计值 = ${bmFmt(a.estimate)}` : '';
+    return `${a.label || 'window'}${spanTxt}（p = ${bmFmtP(a.p_nco)}${estTxt}）`;
+  }).join('；');
+
+  let redCircuitBreakerBanner = '';
+  if (fullPeriodRed) {
+    redCircuitBreakerBanner = `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1" data-nco-alert-scope="${windowRed ? 'full_period_and_window' : 'full_period'}">
          <strong>🚨 红色残余混杂告警（<code>NEGATIVE_CONTROL_BIAS_DETECTED</code>）：预设阴性对照检出显著未测混杂偏移！</strong>
-         <p style="margin:6px 0 0">尽管第 4 步已观测基线协变量加权后 <code>|SMD|</code> 达标通过，阴性对照结局在加权后仍显著偏离无效值（<code>p = ${bmFmtP(nco && nco.p_nco)}</code>），强烈提示存在隐藏未测混杂（如未记录衰弱、健康使用者或监测偏倚）。系统已触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
-       </div>`
-    : '';
+         <p style="margin:6px 0 0">尽管第 4 步已观测基线协变量加权后 <code>|SMD|</code> 达标通过，全周期阴性对照结局在加权后仍显著偏离无效值（<code>p = ${bmFmtP(fullPeriodNco && fullPeriodNco.p_nco)}</code>），强烈提示存在隐藏未测混杂（如未记录衰弱、健康使用者或监测偏倚）。系统已触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
+       </div>`;
+  } else if (windowRed) {
+    redCircuitBreakerBanner = `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1" data-nco-alert-scope="window">
+         <strong>🚨 预设时间窗红色残余混杂告警（<code>NEGATIVE_CONTROL_BIAS_DETECTED</code>）：子时间窗检出显著未测混杂或监测时序偏移！</strong>
+         <p style="margin:6px 0 0">全周期阴性对照本身未报警，但以下预设子时间窗显著偏离无效值：<code>${escHtml(windowAlertDesc || '时间窗红灯')}</code>。系统已按失败关闭原则触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
+       </div>`;
+  } else if (ncoBiasDetected) {
+    redCircuitBreakerBanner = `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1" data-nco-alert-scope="prior_preserved">
+         <strong>🚨 红色残余混杂告警（<code>NEGATIVE_CONTROL_BIAS_DETECTED</code>）：本运行存在已保留的历史残余混杂告警！</strong>
+         <p style="margin:6px 0 0">系统已按失败关闭原则保留既有残余混杂告警并触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
+       </div>`;
+  }
 
   return `
     <div class="bm-cards-grid">
       ${redCircuitBreakerBanner}
       ${_renderSourceReceiptCardHtml(body.source_receipt, guardZh)}
       ${_renderDuplicateAndSmdCardHtml(body, ncoBiasDetected, consistencyAllowed)}
-      ${_renderNegativeControlCardHtml(nco, ncoBiasDetected, selectedNcoCol, body)}
+      ${_renderNegativeControlCardHtml(nco, fullPeriodRed, windowRed, selectedNcoCol, body)}
     </div>
   `;
 }

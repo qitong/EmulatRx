@@ -1849,6 +1849,332 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertEqual(win_followup["overall_validity_flag"], "high_residual_bias_risk")
         self.assertFalse(win_followup["consistency_conclusion_allowed"])
 
+    def test_syn_p01_08_concurrent_mcp_no_nco_cannot_whitewash_rest_red_alert(self):
+        # Blocking 1 regression: interleaved concurrent MCP (no-NCO) and REST (red NCO) requests
+        # must serialize under the tenant exclusive lock, and record_benchmark_artifact must also
+        # preserve on-disk red alerts against any stale writeback.
+        import threading
+        from emulatrx_preview.mcp_tools import benchmark_from_payload
+        from emulatrx_preview.wizard_benchmark import execute_rest_benchmark
+        from emulatrx_tte import benchmarking as bench_mod
+
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+        runner = self.service.runner
+
+        # 1. Two-thread interleaved concurrency test: REST red NCO starts first and holds lock while
+        # MCP no-NCO starts concurrently; when both finish, persisted artifact MUST keep the red alert.
+        rest_entered = threading.Event()
+        release_rest = threading.Event()
+        real_exec = bench_mod.execute_benchmark_request
+
+        def gated_exec(*args, **kwargs):
+            if args and isinstance(args[0], dict) and args[0].get("negative_control_outcome_col"):
+                rest_entered.set()
+                release_rest.wait(timeout=5.0)
+            return real_exec(*args, **kwargs)
+
+        errors = []
+        outcomes = {}
+
+        def run_rest_red():
+            try:
+                outcomes["rest"] = execute_rest_benchmark(
+                    {
+                        "run_id": rid,
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                        **_nco_window_fields("nco_frailty_time_days"),
+                    },
+                    runner,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        def run_mcp_no_nco():
+            try:
+                rest_entered.wait(timeout=5.0)
+                # Let MCP contend on the tenant lock while REST is mid-flight, then release REST.
+                threading.Timer(0.15, release_rest.set).start()
+                outcomes["mcp"] = benchmark_from_payload(
+                    {"run_id": rid, "nct_id": "NCT01243424"},
+                    runner,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch("emulatrx_preview.wizard_benchmark.execute_benchmark_request", side_effect=gated_exec):
+            t_rest = threading.Thread(target=run_rest_red)
+            t_mcp = threading.Thread(target=run_mcp_no_nco)
+            t_rest.start()
+            t_mcp.start()
+            t_rest.join(timeout=15.0)
+            t_mcp.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(outcomes["rest"]["negative_control"]["residual_confounding_alert"])
+        self.assertTrue(outcomes["mcp"]["prior_negative_control_alert_preserved"])
+        self.assertTrue(outcomes["mcp"]["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(outcomes["mcp"]["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(outcomes["mcp"]["consistency_conclusion_allowed"])
+
+        persisted = json.loads((runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(persisted["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted["consistency_conclusion_allowed"])
+
+        # 1b. Reverse interleaving (exact Codex race): MCP no-NCO enters first on a fresh run,
+        # pauses mid-flight while REST red NCO starts; exclusive tenant lock must serialize them so
+        # REST red NCO runs AFTER MCP finishes and cannot be overwritten by MCP's stale green writeback.
+        _up2, _pf2, finished2 = self._start_sample_run("t2dm_cv_carolina_hidden_u", "NCT01243424")
+        self.assertEqual(finished2["state"], "completed")
+        rid2 = finished2["run_id"]
+        mcp_entered = threading.Event()
+        release_mcp = threading.Event()
+        errors2 = []
+        outcomes2 = {}
+
+        def gated_mcp_exec(*args, **kwargs):
+            if args and isinstance(args[0], dict) and not args[0].get("negative_control_outcome_col"):
+                mcp_entered.set()
+                release_mcp.wait(timeout=5.0)
+            return real_exec(*args, **kwargs)
+
+        def run_mcp_first():
+            try:
+                outcomes2["mcp"] = benchmark_from_payload({"run_id": rid2, "nct_id": "NCT01243424"}, runner)
+            except Exception as exc:
+                errors2.append(exc)
+
+        def run_rest_second():
+            try:
+                mcp_entered.wait(timeout=5.0)
+                threading.Timer(0.15, release_mcp.set).start()
+                outcomes2["rest"] = execute_rest_benchmark(
+                    {
+                        "run_id": rid2,
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                        **_nco_window_fields("nco_frailty_time_days"),
+                    },
+                    runner,
+                )
+            except Exception as exc:
+                errors2.append(exc)
+
+        with mock.patch("emulatrx_tte.benchmarking.execute_benchmark_request", side_effect=gated_mcp_exec):
+            t1 = threading.Thread(target=run_mcp_first)
+            t2 = threading.Thread(target=run_rest_second)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15.0)
+            t2.join(timeout=15.0)
+        self.assertEqual(errors2, [])
+        self.assertTrue(outcomes2["rest"]["negative_control"]["residual_confounding_alert"])
+        persisted2 = json.loads((runner._path(rid2) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted2["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(persisted2["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted2["consistency_conclusion_allowed"])
+
+        # 2. Defense-in-depth: even if a stale green dict computed BEFORE the red alert is written
+        # directly to record_benchmark_artifact, the locked merge must preserve the on-disk red alert.
+        stale_green = {
+            "status": "benchmarked",
+            "ipd_used": False,
+            "benchmarkable": True,
+            "consistency_conclusion_allowed": True,
+            "overall_validity_flag": "numerical_proximity_only",
+            "negative_control": None,
+            "effect_comparison": persisted.get("effect_comparison"),
+            "source_receipt": persisted.get("source_receipt"),
+            "interpretive_guardrail": persisted.get("interpretive_guardrail"),
+        }
+        runner.record_benchmark_artifact(rid, stale_green)
+        self.assertTrue(stale_green["prior_negative_control_alert_preserved"])
+        self.assertEqual(stale_green["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(stale_green["consistency_conclusion_allowed"])
+        persisted_after = json.loads((runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted_after["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(persisted_after["consistency_conclusion_allowed"])
+
+    def test_syn_p01_09_window_only_red_ui_and_dossier_decouple_full_period_and_mask_small_cells(self):
+        # Blocking 2 & 3 regression: when full-period NCO is green (p=0.7000) while a sub-window
+        # triggers red (short [1, 14], p=0.0010), UI and executive dossier must keep full-period
+        # green, cite the alerting window's p=0.0010 in the red banner (never p=0.7000 or "未报警"),
+        # still grey out consistency badges, and render masked <5 small-cell risk sets safely.
+        from emulatrx_tte.executive_dossier import _detect_nco_alert, _render_chapter3_benchmark_html
+
+        synthetic_window_red_report = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "primary_nco_overwritten_by_window": False,
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["window"],
+            "negative_control_window_comparability": "incomparable",
+            "negative_control_window_message_zh": "时间窗不可比，不宜直接外推至主结局全随访期；正向一致性徽章已抑制。",
+            "interpretive_guardrail": {
+                "numerical_proximity_proves_causality": False,
+                "clinical_efficacy_claim_prohibited": True,
+                "summary_zh": "数值接近绝不证明因果效应。",
+                "summary_en": "Numerical proximity never proves causality.",
+            },
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "clinicaltrials_results_section",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "effect_comparison": {
+                "effect_scale": "hr",
+                "rwd": {"point_estimate": 0.99, "ci_lower": 0.85, "ci_upper": 1.15},
+                "rct": {"point_estimate": 0.98, "ci_lower": 0.84, "ci_upper": 1.14},
+                "prediction_interval_95": [0.78, 1.23],
+                "estimate_within_95_pi": True,
+                "standardized_difference_z": 0.09,
+                "p_difference": 0.92,
+                "standardized_difference_within_196": True,
+                "regulatory_direction_agreement": {"rwd_direction": "nonsignificant", "rct_direction": "nonsignificant", "agree": True},
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": False,
+                "alert_code": None,
+                "primary_estimand": "rr",
+                "estimate": 1.04,
+                "ci_lower": 0.85,
+                "ci_upper": 1.27,
+                "p_nco": 0.7,
+                "events_treated": 24,
+                "events_control": 24,
+                "message_zh": "阴性对照的加权 95% 区间覆盖无效值。这只说明该探针未报警，不能解释为没有残余混杂。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "residual_confounding_alert": False,
+                "alert_code": None,
+                "primary_estimand": "rr",
+                "estimate": 1.04,
+                "ci_lower": 0.85,
+                "ci_upper": 1.27,
+                "p_nco": 0.7,
+                "events_treated": 24,
+                "events_control": 24,
+                "message_zh": "阴性对照的加权 95% 区间覆盖无效值。这只说明该探针未报警，不能解释为没有残余混杂。",
+            },
+            "negative_control_window_alerts": [
+                {
+                    "label": "short",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 0.33,
+                    "p_nco": 0.001,
+                    "n_at_risk": 120,
+                    "events": 24,
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_window_only",
+                "negative_control_time_col": "nco_window_time_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 90],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "short", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": 120,
+                        "n_at_risk_treated": 60,
+                        "n_at_risk_control": 60,
+                        "sparse_risk_set_denominator": False,
+                        "small_cell_suppressed": False,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 0.33,
+                        "ci_lower": 0.16,
+                        "ci_upper": 0.68,
+                        "p_nco": 0.001,
+                        "events_treated": 6,
+                        "events_control": 18,
+                        "message_zh": "短时间窗检出显著偏移。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 60, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "suppressed_complementary",
+                        "n_at_risk_treated": "<5",
+                        "n_at_risk_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "<5",
+                        "events_control": "suppressed_complementary",
+                        "message_zh": "任一治疗组阴性对照事件数少于 5，结果无结论。",
+                    },
+                },
+            ],
+        }
+
+        # 1. Verify UI rendering via Node VM
+        html = self._render_report_in_vm(synthetic_window_red_report, selected_nco="nco_window_only")
+        banner_match = re.search(r'<div class="bm-nco-red-banner"[^>]*>.*?</div>', html, re.S)
+        self.assertIsNotNone(banner_match, html)
+        banner_html = banner_match.group(0)
+        self.assertIn('data-nco-alert-scope="window"', banner_html)
+        self.assertIn("short", banner_html)
+        self.assertIn("0.0010", banner_html)
+        self.assertNotIn("0.7000", banner_html)
+        # Card B badges must remain greyed out
+        self.assertIn("bm-badge-greyed", html)
+        self.assertNotIn("bm-badge-ok", html)
+        # Card C full-period card must stay green/not_alerted while short window is marked red
+        self.assertIn('class="bm-lamp-green" role="status" data-full-period-nco-status="not_alerted"', html)
+        self.assertIn('data-nco-window="short" data-nco-window-alert="1"', html)
+        # Late window small cells must be rendered as masked placeholders (never raw suppressed_complementary)
+        self.assertIn("&lt;5 / 互补遮蔽", html)
+        self.assertIn("小单元格已遮蔽", html)
+        self.assertNotIn("suppressed_complementary", html)
+
+        # 2. Verify Executive Dossier alert detection & HTML rendering
+        is_alert, alert_msg = _detect_nco_alert(synthetic_window_red_report)
+        self.assertTrue(is_alert)
+        self.assertIn("short [1, 14] 日", alert_msg)
+        self.assertIn("0.0010", alert_msg)
+        self.assertIn("全周期阴性对照未报警", alert_msg)
+        self.assertNotIn("加权 95% 区间覆盖无效值", alert_msg)
+
+        section_html = _render_chapter3_benchmark_html(
+            synthetic_window_red_report,
+            gate_passed=True,
+            nco_alert=is_alert,
+        )
+        self.assertNotIn("badge-proximity", section_html)
+        self.assertIn("badge-revoked", section_html)
+        self.assertIn('<div class="subcard" data-full-period-nco-status="not_alerted">', section_html)
+        self.assertIn("residual_confounding_alert = False", section_html)
+        self.assertIn('<div class="blocked-panel" data-nco-time-receipt="1">', section_html)
+        self.assertIn('data-nco-window-alert="1"', section_html)
+        self.assertIn("&lt;5/互补遮蔽", section_html)
+        self.assertNotIn("suppressed_complementary", section_html)
+
 
 if __name__ == "__main__":
     unittest.main()

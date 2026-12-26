@@ -473,11 +473,12 @@ class SequentialTrialsTest(unittest.TestCase):
                     'covariates':{'tv_risk':{'assessed_period_offset':0}},'positivity_epsilon':1e-4,
                     'max_pre_truncation_stabilized_weight':30.,'weight_truncation_cap':20.,'max_clipped_fraction':.05}
         # High differential censoring null DGP (ITT, Per-Protocol, and Competing Risk):
-        # Treated & higher-risk patients experience ~30-45% censoring while control has ~5-10% (true RD = 0).
-        for label,estimand,competing,seed in (
-            ('itt_time_varying_diff_censoring','itt',[],401),
-            ('per_protocol_time_varying_diff_censoring','per_protocol',[],402),
-            ('per_protocol_competing_diff_censoring','per_protocol',[2],404),
+        # All three regimes trigger severe bias (|RD| > 0.04) under pre-fix lagged/y=0 censoring
+        # while the fixed estimator stays within |RD| < 0.02 with 95% CI covering 0.
+        for label,estimand,competing,seed,c_int,c_a,c_al,h_int,h_l in (
+            ('itt_time_varying_diff_censoring','itt',[],401,-2.3,2.0,0.6,-1.9,1.2),
+            ('per_protocol_time_varying_diff_censoring','per_protocol',[],402,-2.7,1.4,0.7,-2.5,1.3),
+            ('per_protocol_competing_diff_censoring','per_protocol',[2],404,-2.7,1.4,0.7,-2.5,1.3),
         ):
             with self.subTest(case=label):
                 proto={**base_proto,'estimand':estimand,
@@ -490,13 +491,13 @@ class SequentialTrialsTest(unittest.TestCase):
                         if not treated: treated=int(rng.random()<expit(-1.3+0.5*sev))
                         if a0 is None: a0=treated
                         a_cens=treated if estimand=='per_protocol' else a0
-                        p_cens=expit(-2.7+1.4*a_cens+0.6*sev+0.7*a_cens*sev)
+                        p_cens=expit(c_int+c_a*a_cens+0.6*sev+c_al*a_cens*sev)
                         cens=int(rng.random()<p_cens)
                         if cens:
                             ev=0
                         else:
                             u_draw=rng.random()
-                            h1=expit(-2.5+1.3*sev)
+                            h1=expit(h_int+h_l*sev)
                             h2=expit(-3.5+0.7*sev) if competing else 0.0
                             ev=1 if u_draw<h1 else (2 if (competing and u_draw<h1+h2) else 0)
                         rows.append({'subject_id':f'SYN-{i:06d}','period':t,'treatment':treated,'event':ev,
@@ -511,8 +512,10 @@ class SequentialTrialsTest(unittest.TestCase):
 
     def test_syn_p01_03_ipcw_same_period_alignment_and_small_cluster_gate(self):
         from scipy.special import expit
-        # 1. Verify same-period IPCW alignment: when differential time-varying censoring hits at u=1
-        # on a 2-period trial (K=2), u=1 outcome rows MUST carry period-1 IPCW (not lag to u=2).
+        from emulatrx_tte.sequential_trials import _logistic_fit, stack_trials
+        # 1. Deterministic same-period IPCW alignment check on K=2 trial:
+        # Verify u=1 outcome weights equal w[j] * (cn[0]/cp[0]) * (cn[1]/cp[1]) (inclusive of u=1),
+        # NOT the lagged u=0 weight w[j] * (cn[0]/cp[0]).
         k2_proto={**BASE,'enrollment_periods':2,'trial_followup_periods':2,'estimand':'itt',
                   'covariates':{'tv_risk':{'assessed_period_offset':0}},'positivity_epsilon':1e-4,
                   'max_pre_truncation_stabilized_weight':30.,'weight_truncation_cap':20.,'max_clipped_fraction':.05}
@@ -528,8 +531,39 @@ class SequentialTrialsTest(unittest.TestCase):
                 k2_rows.append({'subject_id':f'SYN-{i:06d}','period':t,'treatment':treated,'event':ev,
                                 'censored':cens,'visit_observed':1,'tv_risk':sev})
                 if ev or cens: break
-        k2_res=_estimate(k2_rows,k2_proto,tiers=False)
+        fit_calls=[]
+        def spy_fit(X,y,w=None):
+            coef=_logistic_fit(X,y,w)
+            fit_calls.append((X.copy(),y.copy(),None if w is None else np.asarray(w,float).copy(),coef.copy()))
+            return coef
+        with mock.patch('emulatrx_tte.sequential_trials._logistic_fit',side_effect=spy_fit):
+            k2_res=_estimate(k2_rows,k2_proto,inference=False,tiers=False)
         self.assertLess(abs(k2_res['risk_difference']),0.02,k2_res)
+        # fit_calls order: [0]=propensity (X0), [1]=censor denom (CT), [2]=censor num (CNum), [3]=outcome (Z[obs], W[obs])
+        X0,A_fit,_,alpha=fit_calls[0]
+        CT,_,_,delta=fit_calls[1]
+        CNum,_,_,eta=fit_calls[2]
+        _,_,W_obs,_=fit_calls[3]
+        starts,follow=stack_trials(k2_rows,k2_proto)
+        e=expit(X0@alpha);w0=np.where(A_fit==1,1-e,e)
+        cp=expit(CT@delta);cn=expit(CNum@eta)
+        retained=np.array([1-r['censored'] for r in follow])
+        expected_w=w0[[r['start'] for r in follow]].copy()
+        lagged_w=w0[[r['start'] for r in follow]].copy()
+        run_inc=np.ones(len(starts));run_lag=np.ones(len(starts))
+        for h,r in enumerate(follow):
+            j=r['start']
+            lagged_w[h]*=run_lag[j]
+            if retained[h]:
+                run_lag[j]*=cn[h]/cp[h]
+                run_inc[j]*=cn[h]/cp[h]
+                expected_w[h]*=run_inc[j]
+            else:
+                expected_w[h]=0.0
+        obs=retained==1
+        u_obs=np.array([r['u'] for r in follow])[obs]
+        self.assertTrue(np.allclose(W_obs,expected_w[obs],rtol=1e-10,atol=1e-10))
+        self.assertGreater(float(np.max(np.abs(W_obs[u_obs==1]-lagged_w[obs][u_obs==1]))),0.05)
 
         # 2. Verify small-cluster (<30 ESS per arm) triggers GateBlockedError cleanly without unhandled exception.
         proto={**BASE,'enrollment_periods':2,'trial_followup_periods':3,'min_cluster_ess_per_arm':30.}
