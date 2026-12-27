@@ -186,12 +186,12 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                                 # Negative: unauthenticated cancel -> 401.
                                 self.assertEqual(client.post(f"/api/v1/tte/runs/{run_id}/cancel").status_code, 401)
 
-                                # Negative: cross-origin cancel -> 400 ORIGIN_MISMATCH; run still active.
+                                # Negative: cross-origin cancel -> 403 ORIGIN_MISMATCH; run still active.
                                 bad_origin = client.post(
                                     f"/api/v1/tte/runs/{run_id}/cancel",
                                     headers={**web_auth, "Origin": "https://evil.example"},
                                 )
-                                self.assertEqual(bad_origin.status_code, 400)
+                                self.assertEqual(bad_origin.status_code, 403)
                                 self.assertEqual(bad_origin.json()["code"], "ORIGIN_MISMATCH")
 
                                 # Positive: cancel via unified endpoint -> 202.
@@ -467,7 +467,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         f"/api/v1/tte/runs/{rid}/cancel",
                         headers={**web_auth, "Origin": "http://testserver"},
                     )
-                    self.assertEqual(cross_scheme.status_code, 400, cross_scheme.text)
+                    self.assertEqual(cross_scheme.status_code, 403, cross_scheme.text)
                     self.assertEqual(cross_scheme.json()["code"], "ORIGIN_MISMATCH")
 
                     # Blocking 1 (Round-2): spoofed X-Forwarded-Proto header MUST NEVER bypass scheme check,
@@ -477,22 +477,46 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                             f"/api/v1/tte/runs/{rid}/cancel",
                             headers={**web_auth, "Origin": "http://testserver", "X-Forwarded-Proto": "http"},
                         )
-                        self.assertEqual(spoofed_xfp.status_code, 400, spoofed_xfp.text)
+                        self.assertEqual(spoofed_xfp.status_code, 403, spoofed_xfp.text)
                         self.assertEqual(spoofed_xfp.json()["code"], "ORIGIN_MISMATCH")
 
-                    # Non-blocking 1 (Round-2): malformed IPv6 / port Origins MUST return deterministic 400 ORIGIN_MISMATCH (never 500).
+                    # Non-blocking 1 (Round-2): malformed IPv6 / port Origins MUST return deterministic 403 ORIGIN_MISMATCH (never 500).
                     for malformed_origin in (
                         "https://[broken",
                         "https://[::1:443",
                         "https://testserver:999999",
                         "https://testserver:abc",
+                        "",
+                        "null",
                     ):
                         malformed = https_client.post(
                             f"/api/v1/tte/runs/{rid}/cancel",
                             headers={**web_auth, "Origin": malformed_origin},
                         )
-                        self.assertEqual(malformed.status_code, 400, (malformed_origin, malformed.text))
+                        self.assertEqual(malformed.status_code, 403, (malformed_origin, malformed.text))
                         self.assertEqual(malformed.json()["code"], "ORIGIN_MISMATCH")
+
+                    # Referer fallback when Origin is absent: reject cross-scheme/host/port/malformed, allow same-origin.
+                    for bad_ref in (
+                        "http://testserver/wizard",
+                        "https://evil.example/wizard",
+                        "https://testserver:8443/wizard",
+                        "https://[broken/wizard",
+                        "",
+                        "null",
+                    ):
+                        ref_rej = https_client.post(
+                            f"/api/v1/tte/runs/{rid}/cancel",
+                            headers={**web_auth, "Referer": bad_ref},
+                        )
+                        self.assertEqual(ref_rej.status_code, 403, (bad_ref, ref_rej.text))
+                        self.assertEqual(ref_rej.json()["code"], "ORIGIN_MISMATCH")
+
+                    ok_ref = https_client.post(
+                        f"/api/v1/tte/runs/{rid}/cancel",
+                        headers={**web_auth, "Referer": "https://testserver/wizard"},
+                    )
+                    self.assertEqual(ok_ref.status_code, 202, ok_ref.text)
 
                     for valid_origin in ("https://testserver", "https://testserver:443"):
                         ok = https_client.post(
@@ -515,7 +539,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                             f"/api/v1/tte/runs/{rid}/cancel",
                             headers={**web_auth, "Origin": bad_origin},
                         )
-                        self.assertEqual(bad.status_code, 400, (bad_origin, bad.text))
+                        self.assertEqual(bad.status_code, 403, (bad_origin, bad.text))
                         self.assertEqual(bad.json()["code"], "ORIGIN_MISMATCH")
 
                     with mock.patch.dict(os.environ, {"EMULATRX_TRUST_X_FORWARDED_PROTO": "1"}):
@@ -523,7 +547,7 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                             f"/api/v1/tte/runs/{rid}/cancel",
                             headers={**web_auth, "X-Forwarded-Proto": "https", "Origin": "https://testserver"},
                         )
-                        self.assertEqual(spoofed_https.status_code, 400, spoofed_https.text)
+                        self.assertEqual(spoofed_https.status_code, 403, spoofed_https.text)
                         self.assertEqual(spoofed_https.json()["code"], "ORIGIN_MISMATCH")
 
                     for valid_origin in ("http://testserver", "http://testserver:80"):

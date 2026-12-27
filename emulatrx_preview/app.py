@@ -100,7 +100,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "RUN_CANCEL_UNSUPPORTED"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ORIGIN_MISMATCH", "RUN_CANCEL_UNSUPPORTED"):
         status_http = 403
     elif exc.code == "MISCLASSIFICATION_QBA_SYNTHETIC_ONLY":
         status_http = 403
@@ -326,55 +326,83 @@ figure{{display:inline-block;vertical-align:top;max-width:48.5%;min-width:320px;
     )
 
 
-def _origin_tuple(scheme: str, netloc: str) -> tuple[str, str, int]:
+def _normalize_origin_tuple(scheme: str, host: str, port: int | None) -> tuple[str, str, int]:
     norm_scheme = str(scheme or "").strip().lower()
     if norm_scheme not in ("http", "https"):
-        raise ContractError("ORIGIN_MISMATCH", "request origin scheme is invalid")
+        raise ContractError("ORIGIN_MISMATCH", "request origin scheme must be http or https")
+    norm_host = str(host or "").strip().lower().rstrip(".")
+    if not norm_host:
+        raise ContractError("ORIGIN_MISMATCH", "request origin is missing host")
+    norm_port = port if port is not None else (443 if norm_scheme == "https" else 80)
+    return (norm_scheme, norm_host, norm_port)
+
+
+def _expected_request_origin(request) -> tuple[str, str, int]:
+    req_scheme = (request.scope.get("scheme") or request.url.scheme or "").strip().lower()
+    host_header = (request.headers.get("host") or "").strip()
+    if not host_header:
+        raise ContractError("ORIGIN_MISMATCH", "missing Host header for same-origin verification")
     try:
-        parsed = urlsplit(f"{norm_scheme}://{netloc}")
-        hostname = parsed.hostname
-        port = parsed.port
+        parsed_host = urlsplit(f"{req_scheme}://{host_header}")
+        host_port = parsed_host.port
     except ValueError as exc:
-        raise ContractError("ORIGIN_MISMATCH", "request origin is malformed") from exc
+        raise ContractError("ORIGIN_MISMATCH", "malformed Host header for same-origin verification") from exc
     if (
-        parsed.path
-        or parsed.query
-        or parsed.fragment
-        or parsed.username is not None
-        or parsed.password is not None
-        or not hostname
+        not parsed_host.hostname
+        or parsed_host.path
+        or parsed_host.query
+        or parsed_host.fragment
+        or parsed_host.username is not None
+        or parsed_host.password is not None
     ):
-        raise ContractError("ORIGIN_MISMATCH", "request origin host is invalid")
-    if port is None:
-        port = 443 if norm_scheme == "https" else 80
-    return (norm_scheme, hostname.lower(), port)
+        raise ContractError("ORIGIN_MISMATCH", "malformed Host header for same-origin verification")
+    return _normalize_origin_tuple(req_scheme, parsed_host.hostname, host_port)
 
 
 def _check_same_origin(request):
     origin = request.headers.get("origin")
-    if origin is None:
+    if origin is not None:
+        origin_str = origin.strip()
+        if not origin_str or origin_str.lower() == "null":
+            raise ContractError("ORIGIN_MISMATCH", "request origin does not match expected scheme, host, and port")
+        try:
+            parsed_origin = urlsplit(origin_str)
+            origin_port = parsed_origin.port
+        except ValueError as exc:
+            raise ContractError("ORIGIN_MISMATCH", "request origin is malformed") from exc
+        if (
+            parsed_origin.scheme.lower() not in ("http", "https")
+            or not parsed_origin.hostname
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+        ):
+            raise ContractError("ORIGIN_MISMATCH", "request origin does not match expected scheme, host, and port")
+        if _normalize_origin_tuple(parsed_origin.scheme, parsed_origin.hostname, origin_port) != _expected_request_origin(request):
+            raise ContractError("ORIGIN_MISMATCH", "request origin does not match expected scheme, host, and port")
         return
-    origin_str = origin.strip()
-    if not origin_str or origin_str.lower() == "null":
-        raise ContractError("ORIGIN_MISMATCH", "request origin does not match host")
-    try:
-        parsed_origin = urlsplit(origin_str)
-    except ValueError as exc:
-        raise ContractError("ORIGIN_MISMATCH", "request origin is malformed") from exc
-    if (
-        parsed_origin.path not in ("", "/")
-        or parsed_origin.query
-        or parsed_origin.fragment
-        or not parsed_origin.scheme
-        or not parsed_origin.netloc
-    ):
-        raise ContractError("ORIGIN_MISMATCH", "request origin is malformed")
-    req_scheme = (request.url.scheme or request.scope.get("scheme") or "").strip().lower()
-    req_host = (request.headers.get("host") or request.url.netloc or "").strip()
-    if not req_host:
-        raise ContractError("ORIGIN_MISMATCH", "request host is missing")
-    if _origin_tuple(parsed_origin.scheme, parsed_origin.netloc) != _origin_tuple(req_scheme, req_host):
-        raise ContractError("ORIGIN_MISMATCH", "request origin does not match scheme, host, or port")
+
+    referer = request.headers.get("referer")
+    if referer is not None:
+        ref_str = referer.strip()
+        if not ref_str or ref_str.lower() == "null":
+            raise ContractError("ORIGIN_MISMATCH", "request referer does not match expected scheme, host, and port")
+        try:
+            parsed_ref = urlsplit(ref_str)
+            ref_port = parsed_ref.port
+        except ValueError as exc:
+            raise ContractError("ORIGIN_MISMATCH", "request referer is malformed") from exc
+        if (
+            parsed_ref.scheme.lower() not in ("http", "https")
+            or not parsed_ref.hostname
+            or parsed_ref.username is not None
+            or parsed_ref.password is not None
+        ):
+            raise ContractError("ORIGIN_MISMATCH", "request referer does not match expected scheme, host, and port")
+        if _normalize_origin_tuple(parsed_ref.scheme, parsed_ref.hostname, ref_port) != _expected_request_origin(request):
+            raise ContractError("ORIGIN_MISMATCH", "request referer does not match expected scheme, host, and port")
 
 
 async def _read_json_body(request, max_bytes=256 * 1024):
