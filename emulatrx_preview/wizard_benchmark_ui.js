@@ -679,6 +679,7 @@ function _renderNegativeControlCardHtml(nco, fullPeriodRed, windowRed, selectedN
           <span class="metric-pill">加权 ${escHtml(estimand)} = ${bmFmt(nco.estimate)}</span>
           <span class="metric-pill">95% CI [${bmFmt(nco.ci_lower)}, ${bmFmt(nco.ci_upper)}]</span>
           <span class="metric-pill">p = ${bmFmtP(nco.p_nco)}</span>
+          ${nco.risk_metrics_suppressed ? '<span class="metric-pill">风险与效应数值因小单元格互补遮蔽已隐去</span>' : ''}
           ${nco.events_treated !== undefined ? `<span class="metric-pill">事件数（试验/对照）：${escHtml(bmFmtSmallCell(nco.events_treated))} / ${escHtml(bmFmtSmallCell(nco.events_control))}</span>` : ''}
         </div>
         <p style="margin:6px 0 0">${escHtml(nco.message_zh || '')}</p>
@@ -757,15 +758,21 @@ function renderWizardBenchmarkOutcome(report, opts) {
 
   const windowAlertDesc = windowAlerts.map(a => {
     const spanTxt = (a.start_day !== undefined && a.end_day !== undefined) ? ` [${a.start_day}, ${a.end_day}] 日` : '';
+    if (a.risk_metrics_suppressed || ((a.p_nco === undefined || a.p_nco === null) && (a.estimate === undefined || a.estimate === null))) {
+      return `${a.label || 'window'}${spanTxt}（风险与效应数值因小单元格互补遮蔽已隐去）`;
+    }
     const estTxt = (a.estimate !== undefined && a.estimate !== null) ? `，估计值 = ${bmFmt(a.estimate)}` : '';
     return `${a.label || 'window'}${spanTxt}（p = ${bmFmtP(a.p_nco)}${estTxt}）`;
   }).join('；');
 
   let redCircuitBreakerBanner = '';
   if (fullPeriodRed) {
+    const fullPFrag = (fullPeriodNco && fullPeriodNco.p_nco !== undefined && fullPeriodNco.p_nco !== null)
+      ? `（<code>p = ${bmFmtP(fullPeriodNco.p_nco)}</code>）`
+      : '（精确风险与效应数值因小单元格互补遮蔽已隐去）';
     redCircuitBreakerBanner = `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1" data-nco-alert-scope="${windowRed ? 'full_period_and_window' : 'full_period'}">
          <strong>🚨 红色残余混杂告警（<code>NEGATIVE_CONTROL_BIAS_DETECTED</code>）：预设阴性对照检出显著未测混杂偏移！</strong>
-         <p style="margin:6px 0 0">尽管第 4 步已观测基线协变量加权后 <code>|SMD|</code> 达标通过，全周期阴性对照结局在加权后仍显著偏离无效值（<code>p = ${bmFmtP(fullPeriodNco && fullPeriodNco.p_nco)}</code>），强烈提示存在隐藏未测混杂（如未记录衰弱、健康使用者或监测偏倚）。系统已触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
+         <p style="margin:6px 0 0">尽管第 4 步已观测基线协变量加权后 <code>|SMD|</code> 达标通过，全周期阴性对照结局在加权后仍显著偏离无效值${fullPFrag}，强烈提示存在隐藏未测混杂（如未记录衰弱、健康使用者或监测偏倚）。系统已触发联动熔断：<strong>${escHtml(BM_GREYED_BADGE_TEXT)}</strong>。</p>
        </div>`;
   } else if (windowRed) {
     redCircuitBreakerBanner = `<div class="bm-nco-red-banner" role="alert" data-nco-bias-alert="1" data-nco-alert-scope="window">

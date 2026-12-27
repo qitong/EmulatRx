@@ -368,7 +368,8 @@ class NcoTimeWindowTests(unittest.TestCase):
             None,
             base_10,
         )
-        # Full-period (10) and early (6) must be complementarily suppressed so 10 - 6 = 4 cannot be recovered.
+        # Full-period (10) and early (6) must be complementarily suppressed AND all invertible
+        # risk/effect/CI/SE floats (e.g. 10/60=0.1666..., 6/60=0.1) must be nulled so 10/6/4 cannot be inverted.
         self.assertEqual(rep_two["negative_control"]["events_treated"], "suppressed_complementary")
         self.assertEqual(rep_two["negative_control"]["events_control"], "suppressed_complementary")
         self.assertEqual(rep_two["negative_control_full_period"]["events_treated"], "suppressed_complementary")
@@ -377,6 +378,25 @@ class NcoTimeWindowTests(unittest.TestCase):
         self.assertEqual(early_w["diagnostic"]["events_control"], "suppressed_complementary")
         self.assertEqual(late_w["diagnostic"]["events_treated"], "<5")
         self.assertEqual(late_w["diagnostic"]["events_control"], "<5")
+        for diag_obj in (
+            rep_two["negative_control"],
+            rep_two["negative_control_full_period"],
+            early_w["diagnostic"],
+            late_w["diagnostic"],
+        ):
+            self.assertTrue(diag_obj["risk_metrics_suppressed"])
+            for field in (
+                "weighted_risk_treated",
+                "weighted_risk_control",
+                "weighted_rd",
+                "weighted_rr",
+                "weighted_hr",
+                "estimate",
+                "ci_lower",
+                "ci_upper",
+                "p_nco",
+            ):
+                self.assertIsNone(diag_obj.get(field), f"Expected {field} to be None when suppressed")
 
         # 2. Single-window early [1,14] = 6/arm while full = 10/arm (unrequested residual = 4/arm)
         rep_one = evaluate_prespecified_nco_windows(
@@ -389,7 +409,11 @@ class NcoTimeWindowTests(unittest.TestCase):
             base_10,
         )
         self.assertEqual(rep_one["negative_control"]["events_treated"], "suppressed_complementary")
+        self.assertIsNone(rep_one["negative_control"]["weighted_risk_treated"])
+        self.assertIsNone(rep_one["negative_control"]["estimate"])
         self.assertEqual(rep_one["negative_control_windows"][0]["diagnostic"]["events_treated"], "suppressed_complementary")
+        self.assertIsNone(rep_one["negative_control_windows"][0]["diagnostic"]["weighted_risk_treated"])
+        self.assertIsNone(rep_one["negative_control_windows"][0]["diagnostic"]["estimate"])
 
         # 3. Adjacent windows with risk sets 50/arm (start=15) and 48/arm (start=30) + stateless cross-request 15d vs 30d
         rows_50_48 = []

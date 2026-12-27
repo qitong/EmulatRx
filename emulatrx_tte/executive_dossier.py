@@ -545,9 +545,12 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
             sd = item.get("start_day")
             ed = item.get("end_day")
             span = f" [{sd}, {ed}] 日" if sd is not None and ed is not None else ""
-            p_txt = _fmt_f(item.get("p_nco"), 4)
-            est_txt = _fmt_f(item.get("estimate"), 3)
-            parts.append(f"{lbl}{span}（估计值 = {est_txt}，p = {p_txt}）")
+            if item.get("risk_metrics_suppressed") or (item.get("p_nco") is None and item.get("estimate") is None):
+                parts.append(f"{lbl}{span}（风险与效应数值因小单元格互补遮蔽已隐去）")
+            else:
+                p_txt = _fmt_f(item.get("p_nco"), 4)
+                est_txt = _fmt_f(item.get("estimate"), 3)
+                parts.append(f"{lbl}{span}（估计值 = {est_txt}，p = {p_txt}）")
         detail = "；".join(parts) if parts else "预设子时间窗检出显著偏移"
         return True, (
             f"全周期阴性对照未报警，但预设风险时间窗检出显著残余未测混杂或监测时序偏移（NEGATIVE_CONTROL_BIAS_DETECTED）："
@@ -1414,7 +1417,7 @@ def _render_chapter3_benchmark_html(
           <h3>3.4 预设阴性对照结局（NCO）残余未测混杂探针详情</h3>
           <ul>
             <li><strong>检验状态与警报码</strong>：<code>status = {_esc(nco.get("status", "—"))}</code> · <code>alert_code = {_esc(nco.get("alert_code") or nco.get("gate_code") or "none")}</code> · <code>residual_confounding_alert = {_esc(full_period_flag)}</code></li>
-            <li><strong>加权阴性对照效应估计</strong>：尺度 <code>{_esc(nco.get("primary_estimand", "—"))}</code> = <code>{_esc(_fmt_f(nco.get("estimate")))}</code>，95% CI <code>{_esc(_fmt_ci(nco.get("ci_lower"), nco.get("ci_upper")))}</code>，<code>p_nco = {_esc(_fmt_f(nco.get("p_nco")))}</code>（精确值: <code>{_esc(_fmt_exact_or_dash(nco.get("estimate")))}</code>）</li>
+            <li><strong>加权阴性对照效应估计</strong>：尺度 <code>{_esc(nco.get("primary_estimand", "—"))}</code> = <code>{_esc(_fmt_f(nco.get("estimate")))}</code>，95% CI <code>{_esc(_fmt_ci(nco.get("ci_lower"), nco.get("ci_upper")))}</code>，<code>p_nco = {_esc(_fmt_f(nco.get("p_nco")))}</code>（精确值: <code>{_esc(_fmt_exact_or_dash(nco.get("estimate")))}</code>）{' · 小单元格互补遮蔽：精确风险与效应数值已隐去' if nco.get('risk_metrics_suppressed') else ''}</li>
             <li><strong>双臂阴性对照事件数</strong>：干预臂 <code>{_esc(_fmt_small_cell(nco.get("events_treated")))}</code> 例 vs 对照臂 <code>{_esc(_fmt_small_cell(nco.get("events_control")))}</code> 例</li>
             <li><strong>方法学结论</strong>：{_esc(nco.get("message_zh") or "阴性对照探针用于排查加权后仍存留的隐藏选择/健康使用者偏倚。")}</li>
             {window_note}

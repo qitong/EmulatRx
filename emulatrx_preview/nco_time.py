@@ -123,14 +123,33 @@ def _coarsen_pct_band_10(fraction: float) -> str:
     return f"{low}-{low + 9}%"
 
 
+_INVERTIBLE_NCO_METRIC_KEYS = (
+    "weighted_risk_treated",
+    "weighted_risk_control",
+    "weighted_rd",
+    "weighted_rr",
+    "weighted_hr",
+    "estimate",
+    "ci_lower",
+    "ci_upper",
+    "p_nco",
+    "risk_difference",
+    "risk_ratio",
+    "log_rr",
+    "se",
+    "se_log",
+    "ci_95",
+)
+
+
 def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = False) -> dict | None:
-    """Apply <5 primary and complementary suppression to public NCO event counts without altering estimates/alerts."""
+    """Apply <5 primary and complementary suppression to public NCO counts and invertible risk/effect metrics."""
     if not isinstance(nco, dict):
         return nco
     out = dict(nco)
     has_t = "events_treated" in out
     has_c = "events_control" in out
-    if not has_t and not has_c:
+    if not has_t and not has_c and not force_complementary:
         return out
     raw_t = out.get("events_treated")
     raw_c = out.get("events_control")
@@ -138,7 +157,12 @@ def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = Fa
     c_is_num = isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool)
     t_small = (t_is_num and raw_t < 5) or raw_t == "<5"
     c_small = (c_is_num and raw_c < 5) or raw_c == "<5"
-    already_suppressed = raw_t in ("<5", "suppressed_complementary") or raw_c in ("<5", "suppressed_complementary")
+    already_suppressed = (
+        raw_t in ("<5", "suppressed_complementary")
+        or raw_c in ("<5", "suppressed_complementary")
+        or bool(out.get("small_cell_suppressed"))
+        or bool(out.get("risk_metrics_suppressed"))
+    )
     if not (t_small or c_small or already_suppressed or force_complementary):
         return out
     if has_t:
@@ -149,7 +173,11 @@ def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = Fa
         out["events"] = "suppressed_complementary"
     if "events_total" in out:
         out["events_total"] = "suppressed_complementary"
+    for metric_key in _INVERTIBLE_NCO_METRIC_KEYS:
+        if metric_key in out:
+            out[metric_key] = None
     out["small_cell_suppressed"] = True
+    out["risk_metrics_suppressed"] = True
     return out
 
 
@@ -264,12 +292,15 @@ def evaluate_prespecified_nco_windows(
     sum_win_ev_c = sum(item["events_control"] for item in staged)
     residual_ev_t = full_events_treated - sum_win_ev_t
     residual_ev_c = full_events_control - sum_win_ev_c
+    any_win_ev_small_t = any(item["events_treated"] < 5 for item in staged)
+    any_win_ev_small_c = any(item["events_control"] < 5 for item in staged)
     cross_window_event_suppress = bool(
         full_events_treated < 5
         or full_events_control < 5
-        or any(item["events_treated"] < 5 or item["events_control"] < 5 for item in staged)
         or (0 < residual_ev_t < 5)
         or (0 < residual_ev_c < 5)
+        or (any_win_ev_small_t and residual_ev_t < 5)
+        or (any_win_ev_small_c and residual_ev_c < 5)
     )
 
     results = []
@@ -329,7 +360,7 @@ def evaluate_prespecified_nco_windows(
             "events_small_cell_suppressed": events_suppressed,
             "small_cell_suppressed": small_cell_suppressed,
         }
-        diagnostic = dict(raw_diagnostic)
+        diagnostic = sanitize_nco_small_cells(raw_diagnostic, force_complementary=events_suppressed)
         diagnostic["n_at_risk"] = pub_risk_tot
         diagnostic["n_at_risk_treated"] = pub_risk_t
         diagnostic["n_at_risk_control"] = pub_risk_c
@@ -339,6 +370,8 @@ def evaluate_prespecified_nco_windows(
         diagnostic["events_control"] = pub_ev_c
         diagnostic["sparse_risk_set_denominator"] = sparse_risk_set
         diagnostic["small_cell_suppressed"] = small_cell_suppressed
+        if events_suppressed:
+            diagnostic["risk_metrics_suppressed"] = True
         results.append({"window": window, "risk_set": risk_set, "diagnostic": diagnostic})
 
     comparable = len(parsed["windows"]) == 1 and [
@@ -360,6 +393,7 @@ def evaluate_prespecified_nco_windows(
             "n_at_risk": result["risk_set"]["n_at_risk"],
             "events": result["risk_set"]["events"],
             "sparse_risk_set_denominator": result["risk_set"]["sparse_risk_set_denominator"],
+            "risk_metrics_suppressed": bool(result["diagnostic"].get("risk_metrics_suppressed")),
         }
         for result in results
         if result["diagnostic"].get("residual_confounding_alert")

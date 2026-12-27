@@ -2317,6 +2317,170 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertTrue(mcp_res.get("isError"), mcp_res)
         self.assertIn("NCO_WINDOW_RESLICE_PROHIBITED", mcp_res["content"][0]["text"])
 
+    def test_syn_p01_13_full_rest_and_mcp_response_no_weighted_risk_inversion_10_6_4(self):
+        # Round-3 Blocking 1 E2E regression: 60 subjects/arm with identical covariates across arms
+        # (uniform overlap weights -> weighted_risk would equal exact 10/60=0.166666... and 6/60=0.1),
+        # full-period=10, early [1,14]=6, late [15,90]=4. Recursively verify BOTH full REST and MCP
+        # JSON payloads cannot invert 10, 6, or 4 from any float or integer in any NCO subtree,
+        # while UI and executive dossier render cleanly without NaN/undefined.
+        import pandas as pd
+
+        rows = []
+        for arm_idx, drug in enumerate(("Glimepiride", "Linagliptin")):
+            for i in range(60):
+                if i < 6:
+                    nco_ev, nco_day = 1, 10
+                elif i < 10:
+                    nco_ev, nco_day = 1, 45
+                else:
+                    nco_ev, nco_day = 0, 90
+                rows.append({
+                    "deid_patient_id": f"SYN-R3-{arm_idx}-{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                    "nco_10_6_4": nco_ev,
+                    "nco_10_6_4_days": nco_day,
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r3_10_6_4.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-3 10/6/4 Risk Inversion Guard",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        req_payload = {
+            "run_id": rid,
+            "nct_id": "NCT01243424",
+            "negative_control_outcome_col": "nco_10_6_4",
+            "negative_control_time_col": "nco_10_6_4_days",
+            "negative_control_t0_day": 0,
+            "negative_control_risk_windows": [
+                {"label": "early", "start_day": 1, "end_day": 14},
+                {"label": "late", "start_day": 15, "end_day": 90},
+            ],
+        }
+        rest_resp = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=req_payload)
+        self.assertEqual(rest_resp.status_code, 200, rest_resp.text[:600])
+        rest_body = rest_resp.json()
+
+        mcp_resp = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1064,
+                "method": "tools/call",
+                "params": {"name": "benchmark_rct_and_negative_control", "arguments": req_payload},
+            },
+        )
+        self.assertEqual(mcp_resp.status_code, 200, mcp_resp.text[:600])
+        mcp_result = mcp_resp.json()["result"]
+        self.assertFalse(mcp_result.get("isError"), mcp_result)
+        mcp_body = json.loads(mcp_result["content"][0]["text"])
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        for source_name, body in (("REST", rest_body), ("MCP", mcp_body)):
+            with self.subTest(source=source_name):
+                self.assertEqual(body["status"], "benchmarked")
+                self.assertFalse(body["consistency_conclusion_allowed"])
+                self.assertTrue(body["negative_control"]["risk_metrics_suppressed"])
+                self.assertTrue(body["negative_control_full_period"]["risk_metrics_suppressed"])
+                self.assertEqual(body["negative_control"]["events_treated"], "suppressed_complementary")
+                self.assertEqual(body["negative_control_windows"][0]["diagnostic"]["events_treated"], "suppressed_complementary")
+                self.assertEqual(body["negative_control_windows"][1]["diagnostic"]["events_treated"], "<5")
+                # Recursively verify NO invertible floats (e.g. 10/60=0.1666..., 6/60=0.1, SE/CI) or
+                # exact counts (10, 6, 4, 60) leak anywhere across all NCO subtrees.
+                nco_subtrees = {
+                    k: body.get(k)
+                    for k in (
+                        "negative_control",
+                        "negative_control_full_period",
+                        "negative_control_windows",
+                        "negative_control_window_alerts",
+                    )
+                }
+                leaked = _collect_numbers(nco_subtrees)
+                self.assertEqual(leaked, [], f"{source_name} leaked numeric fields in suppressed NCO response: {leaked}")
+                raw_json = json.dumps(nco_subtrees)
+                self.assertNotIn("0.1666", raw_json)
+                self.assertNotIn("0.0666", raw_json)
+
+        # Verify UI and Executive Dossier render gracefully with zero NaN/undefined
+        ui_html = self._render_report_in_vm(rest_body, selected_nco="nco_10_6_4")
+        self.assertNotIn("NaN", ui_html)
+        self.assertNotIn("undefined", ui_html)
+        self.assertIn("风险与效应数值因小单元格互补遮蔽已隐去", ui_html)
+        self.assertIn("互补遮蔽", ui_html)
+        self.assertIn("&lt;5", ui_html)
+
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        self.assertNotIn("NaN", dossier_resp.text)
+        self.assertNotIn("undefined", dossier_resp.text)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()
