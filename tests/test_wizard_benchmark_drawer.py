@@ -3259,6 +3259,251 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
             self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["size_bytes"], len(ro_dossier.text.encode("utf-8")))
             self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["sha256"], hashlib.sha256(ro_dossier.text.encode("utf-8")).hexdigest())
 
+    def test_syn_p01_16_corrupted_benchmark_json_and_dossier_rerender_failure_fail_closed(self):
+        """Corrupted legacy benchmark_result.json or dossier re-render exceptions fail closed with zero raw-byte leakage."""
+        import copy
+        import pandas as pd
+        from emulatrx_tte._common import ContractError
+
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R6_FC_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r6_fail_closed.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-6 Fail-Closed Sanitization",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+        dossier_path = run_dir / "clinician_executive_dossier.html"
+        alias_path = run_dir / "clinical_summary_report.html"
+
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "p_nco": 0.0005123,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "events": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "p_nco": 0.0002345,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                }
+            ],
+        }
+        stale_cached_html = (
+            "<!doctype html><html><body><h1>STALE_RAW_DOSSIER_SENTINEL</h1>"
+            "<p>weighted_risk_control=0.1 estimate=4.167 p_nco=0.0002345</p></body></html>"
+        )
+        forbidden_leaks = (
+            "weighted_risk_control",
+            "0.1666",
+            "4.167",
+            "0.0002345",
+            "0.0005123",
+            "STALE_RAW_DOSSIER_SENTINEL",
+            "CORRUPT_TAIL_SENTINEL",
+        )
+        mcp_headers = {"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"}
+
+        def _mcp_raw(req_id: int, tool_name: str, args: dict) -> dict:
+            resp = self.client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text[:600])
+            return resp.json()
+
+        def _assert_no_leaks(label: str, text: str):
+            for tok in forbidden_leaks:
+                self.assertNotIn(tok, text, f"{label} leaked {tok!r} in error body: {text[:400]}")
+
+        # Scenario A: Corrupted legacy benchmark_result.json (valid JSON prefix containing 0.1 + trailing garbage)
+        corrupted_payload = json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False) + "\nCORRUPT_TAIL_SENTINEL{{{"
+        bench_path.write_text(corrupted_payload, encoding="utf-8")
+        dossier_path.write_text(stale_cached_html, encoding="utf-8")
+        alias_path.write_text(stale_cached_html, encoding="utf-8")
+
+        # Direct runner method must raise ARTIFACT_SANITIZATION_FAILED (never return raw_bytes)
+        with self.assertRaises(ContractError) as direct_ctx:
+            self.service.runner._read_sanitized_artifact_bytes(rid, bench_path, "benchmark_result.json")  # noqa: SLF001
+        self.assertEqual(direct_ctx.exception.code, "ARTIFACT_SANITIZATION_FAILED")
+        _assert_no_leaks("direct_read_sanitized_corrupt", str(direct_ctx.exception))
+
+        # REST downloads (benchmark_result.json, clinician_executive_dossier.html, clinical_summary_report.html)
+        for art_name in ("benchmark_result.json", "clinician_executive_dossier.html", "clinical_summary_report.html"):
+            r = self.client.get(f"/runs/{rid}/artifacts/{art_name}", headers=self.auth)
+            self.assertGreaterEqual(r.status_code, 400, f"REST artifact {art_name} must fail closed on corrupt JSON")
+            _assert_no_leaks(f"REST_artifact_{art_name}_corrupt", r.text)
+
+        # REST executive-dossier endpoint & manifest endpoint
+        r_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertGreaterEqual(r_exec.status_code, 400)
+        self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_exec.text)
+        _assert_no_leaks("REST_exec_dossier_corrupt", r_exec.text)
+
+        r_man = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth)
+        self.assertGreaterEqual(r_man.status_code, 400)
+        self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_man.text)
+        _assert_no_leaks("REST_manifest_corrupt", r_man.text)
+
+        # MCP export_tte_artifact (json, text, base64_chunk) & read_tte_artifact on benchmark_result.json and dossier
+        for idx, (tool_name, args) in enumerate([
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "json"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "text"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+            ("read_tte_artifact", {"run_id": rid, "name": "benchmark_result.json", "offset": 0, "limit": 16384}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinical_summary_report.html", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+            ("read_tte_artifact", {"run_id": rid, "name": "clinician_executive_dossier.html", "offset": 0, "limit": 16384}),
+        ], start=1601):
+            mcp_out = _mcp_raw(idx, tool_name, args)
+            mcp_res = mcp_out.get("result") or {}
+            self.assertTrue(mcp_res.get("isError") or "error" in mcp_out, f"MCP {tool_name}({args}) must fail closed: {mcp_out}")
+            raw_txt = json.dumps(mcp_out, ensure_ascii=False)
+            self.assertIn("ARTIFACT_SANITIZATION_FAILED", raw_txt)
+            _assert_no_leaks(f"MCP_{tool_name}_{idx}_corrupt", raw_txt)
+
+        # Scenario B: Valid legacy benchmark_result.json + stale cached dossier/alias HTML,
+        # while dossier re-rendering raises ValueError, ContractError, or OSError.
+        for exc_idx, exc_obj in enumerate([
+            ValueError("synthetic render value error"),
+            ContractError("INVALID_DOSSIER_FIELD_TYPE", "synthetic dossier contract error"),
+            OSError("synthetic dossier read failure"),
+        ], start=1):
+            with self.subTest(render_exception=type(exc_obj).__name__):
+                bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+                dossier_path.write_text(stale_cached_html, encoding="utf-8")
+                alias_path.write_text(stale_cached_html, encoding="utf-8")
+                with mock.patch("emulatrx_preview.tte_runner.render_executive_dossier_from_run_dir", side_effect=exc_obj):
+                    for art_name in ("clinician_executive_dossier.html", "clinical_summary_report.html"):
+                        r = self.client.get(f"/runs/{rid}/artifacts/{art_name}", headers=self.auth)
+                        self.assertGreaterEqual(r.status_code, 400, f"REST {art_name} must fail closed on {exc_obj!r}")
+                        _assert_no_leaks(f"REST_{art_name}_{type(exc_obj).__name__}", r.text)
+
+                    r_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+                    self.assertGreaterEqual(r_exec.status_code, 400)
+                    self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_exec.text)
+                    _assert_no_leaks(f"REST_exec_{type(exc_obj).__name__}", r_exec.text)
+
+                    for sub_i, (tool_name, args) in enumerate([
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"}),
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinical_summary_report.html", "mode": "text"}),
+                        ("read_tte_artifact", {"run_id": rid, "name": "clinician_executive_dossier.html", "offset": 0, "limit": 16384}),
+                    ], start=1):
+                        mcp_out = _mcp_raw(1650 + exc_idx * 10 + sub_i, tool_name, args)
+                        mcp_res = mcp_out.get("result") or {}
+                        self.assertTrue(mcp_res.get("isError") or "error" in mcp_out, f"MCP {tool_name} must fail closed: {mcp_out}")
+                        raw_txt = json.dumps(mcp_out, ensure_ascii=False)
+                        self.assertIn("ARTIFACT_SANITIZATION_FAILED", raw_txt)
+                        _assert_no_leaks(f"MCP_{tool_name}_{type(exc_obj).__name__}", raw_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

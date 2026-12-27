@@ -5417,27 +5417,60 @@ class TTERunner:
                 return True
         return False
 
-    def _inspect_legacy_benchmark_state(self, run_dir: Path) -> tuple[bool, bool, dict | None, bytes | None]:
-        """Inspect whether persisted benchmark_result.json or cached dossier HTML need small-cell sanitization."""
+    def _inspect_legacy_benchmark_state(
+        self,
+        run_dir: Path,
+        *,
+        verify_dossier: bool = True,
+    ) -> tuple[bool, bool, dict | None, bytes | None]:
+        """Inspect whether persisted benchmark_result.json or cached dossier HTML need small-cell sanitization.
+
+        Fail-closed invariant:
+        - If ``benchmark_result.json`` exists but cannot be decoded, parsed as a JSON object,
+          or sanitized, raises ``ContractError("ARTIFACT_SANITIZATION_FAILED", ...)``.
+        - If ``verify_dossier`` is True and cached dossier HTML requires sanitization/verification
+          but re-rendering raises any exception or produces no HTML, raises
+          ``ContractError("ARTIFACT_SANITIZATION_FAILED", ...)``.
+        """
         bench_path = run_dir / "benchmark_result.json"
         if not os.path.lexists(bench_path) or os.path.islink(bench_path) or not bench_path.is_file():
             return False, False, None, None
         bench_resolved = self._assert_run_artifact_contained(run_dir, bench_path)
         try:
-            raw_bench = json.loads(bench_resolved.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False, False, None, None
+            raw_text = bench_resolved.read_bytes().decode("utf-8")
+            raw_bench = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError, ValueError):
+            raise ContractError(
+                "ARTIFACT_SANITIZATION_FAILED",
+                "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+            ) from None
         if not isinstance(raw_bench, dict):
-            return False, False, None, None
+            raise ContractError(
+                "ARTIFACT_SANITIZATION_FAILED",
+                "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+            )
         from .nco_time import sanitize_nco_report_small_cells
 
-        sanitized = sanitize_nco_report_small_cells(raw_bench)
+        try:
+            sanitized = sanitize_nco_report_small_cells(raw_bench)
+        except Exception:
+            raise ContractError(
+                "ARTIFACT_SANITIZATION_FAILED",
+                "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+            ) from None
         if not isinstance(sanitized, dict):
-            return False, False, None, None
+            raise ContractError(
+                "ARTIFACT_SANITIZATION_FAILED",
+                "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+            )
         bench_needs_migration = sanitized != raw_bench
         dossier_needs_migration = False
         rendered_html_bytes: bytes | None = None
-        if (bench_needs_migration or self._report_has_suppressed_nco(sanitized)) and is_executive_dossier_enabled():
+        if (
+            verify_dossier
+            and (bench_needs_migration or self._report_has_suppressed_nco(sanitized))
+            and is_executive_dossier_enabled()
+        ):
             dossier_candidates = [
                 run_dir / EXECUTIVE_DOSSIER_FILENAME,
                 run_dir / "clinical_summary_report.html",
@@ -5453,24 +5486,41 @@ class TTERunner:
                         benchmark_result=sanitized,
                         require_protocol=False,
                     )
-                except (ContractError, OSError, ValueError):
-                    rendered = None
-                if isinstance(rendered, dict) and isinstance(rendered.get("html"), str):
-                    rendered_html_bytes = rendered["html"].encode("utf-8")
-                    for dp in existing_dossiers:
-                        self._assert_run_artifact_contained(run_dir, dp)
-                        try:
-                            if dp.read_bytes() != rendered_html_bytes:
-                                dossier_needs_migration = True
-                                break
-                        except OSError:
+                except Exception:
+                    raise ContractError(
+                        "ARTIFACT_SANITIZATION_FAILED",
+                        "ARTIFACT_SANITIZATION_FAILED: cached clinician executive dossier could not be re-rendered with sanitized NCO metrics; refusing raw export.",
+                    ) from None
+                if not isinstance(rendered, dict) or not isinstance(rendered.get("html"), str):
+                    raise ContractError(
+                        "ARTIFACT_SANITIZATION_FAILED",
+                        "ARTIFACT_SANITIZATION_FAILED: cached clinician executive dossier could not be re-rendered with sanitized NCO metrics; refusing raw export.",
+                    )
+                rendered_html_bytes = rendered["html"].encode("utf-8")
+                for dp in existing_dossiers:
+                    self._assert_run_artifact_contained(run_dir, dp)
+                    try:
+                        if dp.read_bytes() != rendered_html_bytes:
                             dossier_needs_migration = True
                             break
+                    except OSError:
+                        dossier_needs_migration = True
+                        break
         return bench_needs_migration, dossier_needs_migration, sanitized, rendered_html_bytes
 
-    def _ensure_legacy_benchmark_artifacts_sanitized(self, run_id: str) -> None:
+    def _ensure_legacy_benchmark_artifacts_sanitized(
+        self,
+        run_id: str,
+        *,
+        target_name: str | None = None,
+    ) -> None:
         """Lazily and atomically migrate legacy unsanitized benchmark_result.json and cached dossier HTML."""
         ns = self._namespace()
+        base_target = Path(target_name).name if target_name else None
+        is_benchmark_target = base_target == "benchmark_result.json"
+        is_dossier_target = base_target in EXECUTIVE_DOSSIER_ALIASES if base_target else False
+        fail_closed_target = base_target is None or is_benchmark_target or is_dossier_target
+        verify_dossier = base_target is None or is_dossier_target
         try:
             with self._tenant_lock(ns, shared=True):
                 run_dir = self._path(run_id)
@@ -5479,32 +5529,74 @@ class TTERunner:
                 status = self._status(run_dir)
                 if status.get("state") not in ("completed", "blocked"):
                     return
-                bench_dirty, dossier_dirty, _, _ = self._inspect_legacy_benchmark_state(run_dir)
-        except (ContractError, OSError, ValueError):
+                bench_dirty, dossier_dirty, _, _ = self._inspect_legacy_benchmark_state(
+                    run_dir,
+                    verify_dossier=verify_dossier,
+                )
+        except ContractError as exc:
+            if exc.code == "ARTIFACT_SANITIZATION_FAILED" and fail_closed_target:
+                raise
+            return
+        except (OSError, ValueError):
             return
         if not (bench_dirty or dossier_dirty):
             return
 
-        try:
-            with self._tenant_lock(ns, shared=False):
+        with self._tenant_lock(ns, shared=False):
+            try:
                 run_dir = self._path(run_id)
                 if is_synthetic_instance_only():
                     verify_synthetic_run_dir(run_dir)
                 status = self._status(run_dir)
                 if status.get("state") not in ("completed", "blocked"):
                     return
-                bench_dirty, dossier_dirty, sanitized, _ = self._inspect_legacy_benchmark_state(run_dir)
-                if not (bench_dirty or dossier_dirty) or sanitized is None:
-                    return
-                if bench_dirty:
+                bench_dirty, dossier_dirty, sanitized, _ = self._inspect_legacy_benchmark_state(
+                    run_dir,
+                    verify_dossier=verify_dossier,
+                )
+            except ContractError as exc:
+                if exc.code == "ARTIFACT_SANITIZATION_FAILED" and fail_closed_target:
+                    raise
+                return
+            except (OSError, ValueError):
+                return
+            if not (bench_dirty or dossier_dirty) or sanitized is None:
+                return
+            if bench_dirty:
+                try:
                     target = self._assert_contained(run_dir / "benchmark_result.json")
                     _atomic_write_private_json(target, sanitized)
-                if is_executive_dossier_enabled():
-                    main_dossier = run_dir / EXECUTIVE_DOSSIER_FILENAME
-                    alias_dossier = run_dir / "clinical_summary_report.html"
-                    has_main = os.path.lexists(main_dossier) and not os.path.islink(main_dossier) and main_dossier.is_file()
-                    has_alias = os.path.lexists(alias_dossier) and not os.path.islink(alias_dossier) and alias_dossier.is_file()
-                    if has_main or has_alias:
+                except OSError:
+                    # Read-only mount: parsing & sanitization succeeded; fail-closed in-memory
+                    # fallback in _read_sanitized_artifact_bytes still returns sanitized bytes.
+                    return
+            if is_executive_dossier_enabled():
+                main_dossier = run_dir / EXECUTIVE_DOSSIER_FILENAME
+                alias_dossier = run_dir / "clinical_summary_report.html"
+                has_main = os.path.lexists(main_dossier) and not os.path.islink(main_dossier) and main_dossier.is_file()
+                has_alias = os.path.lexists(alias_dossier) and not os.path.islink(alias_dossier) and alias_dossier.is_file()
+                if has_main or has_alias:
+                    try:
+                        pre_rendered = render_executive_dossier_from_run_dir(
+                            run_dir,
+                            benchmark_result=sanitized,
+                            require_protocol=False,
+                        )
+                    except Exception:
+                        if verify_dossier:
+                            raise ContractError(
+                                "ARTIFACT_SANITIZATION_FAILED",
+                                "ARTIFACT_SANITIZATION_FAILED: cached clinician executive dossier could not be re-rendered with sanitized NCO metrics; refusing raw export.",
+                            ) from None
+                        return
+                    if not isinstance(pre_rendered, dict) or not isinstance(pre_rendered.get("html"), str):
+                        if verify_dossier:
+                            raise ContractError(
+                                "ARTIFACT_SANITIZATION_FAILED",
+                                "ARTIFACT_SANITIZATION_FAILED: cached clinician executive dossier could not be re-rendered with sanitized NCO metrics; refusing raw export.",
+                            )
+                        return
+                    try:
                         rendered = attach_executive_dossier_to_bundle_dir(run_dir, benchmark_result=sanitized)
                         if isinstance(rendered, dict) and isinstance(rendered.get("html"), str):
                             html_bytes = rendered["html"].encode("utf-8")
@@ -5520,31 +5612,56 @@ class TTERunner:
                                             tmp.unlink()
                                         except OSError:
                                             pass
-        except OSError:
-            # Read-only mount or transient I/O error: fail-closed in-memory sanitization
-            # in _read_sanitized_artifact_bytes still guarantees zero raw-byte leakage.
-            return
+                    except OSError:
+                        # Read-only mount on disk write only (rendering succeeded above).
+                        return
 
     def _read_sanitized_artifact_bytes(self, run_id: str, resolved: Path, name: str) -> bytes:
-        """Read artifact bytes with fail-closed in-memory sanitization fallback (e.g. on read-only mounts)."""
+        """Read artifact bytes with strict fail-closed sanitization (never returns unsanitized raw bytes)."""
         raw_bytes = resolved.read_bytes()
         base_name = Path(name).name
         if base_name == "benchmark_result.json":
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                return raw_bytes
-            if isinstance(parsed, dict):
-                from .nco_time import sanitize_nco_report_small_cells
+                raise ContractError(
+                    "ARTIFACT_SANITIZATION_FAILED",
+                    "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+                ) from None
+            if not isinstance(parsed, dict):
+                raise ContractError(
+                    "ARTIFACT_SANITIZATION_FAILED",
+                    "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+                )
+            from .nco_time import sanitize_nco_report_small_cells
 
+            try:
                 sanitized = sanitize_nco_report_small_cells(parsed)
-                if isinstance(sanitized, dict) and sanitized != parsed:
-                    return _bytes(sanitized)
+            except Exception:
+                raise ContractError(
+                    "ARTIFACT_SANITIZATION_FAILED",
+                    "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+                ) from None
+            if not isinstance(sanitized, dict):
+                raise ContractError(
+                    "ARTIFACT_SANITIZATION_FAILED",
+                    "ARTIFACT_SANITIZATION_FAILED: persisted benchmark_result.json could not be parsed or sanitized; refusing raw export.",
+                )
+            if sanitized != parsed:
+                return _bytes(sanitized)
             return raw_bytes
         if base_name in EXECUTIVE_DOSSIER_ALIASES and is_executive_dossier_enabled():
             run_dir = self._path(run_id)
-            bench_dirty, dossier_dirty, _, rendered_html_bytes = self._inspect_legacy_benchmark_state(run_dir)
-            if (bench_dirty or dossier_dirty) and rendered_html_bytes is not None:
+            bench_dirty, dossier_dirty, _, rendered_html_bytes = self._inspect_legacy_benchmark_state(
+                run_dir,
+                verify_dossier=True,
+            )
+            if bench_dirty or dossier_dirty:
+                if rendered_html_bytes is None:
+                    raise ContractError(
+                        "ARTIFACT_SANITIZATION_FAILED",
+                        "ARTIFACT_SANITIZATION_FAILED: cached clinician executive dossier could not be re-rendered with sanitized NCO metrics; refusing raw export.",
+                    )
                 return rendered_html_bytes
         return raw_bytes
 
@@ -5762,7 +5879,7 @@ class TTERunner:
     def read_artifact_snapshot(self, run_id: str, name: str, *, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = MCP_CHUNK_BYTES) -> dict:
         """Read and encode one allowed artifact version under the per-tenant dual lock."""
         ns = self._namespace()
-        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):
             if mode not in ("text", "json", "base64_chunk"):
                 raise ContractError("INVALID_EXPORT_MODE", "[INVALID_EXPORT_MODE] mode must be text, json, or base64_chunk")
@@ -5796,7 +5913,7 @@ class TTERunner:
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
         ns = self._namespace()
-        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):
             if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
                 raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
@@ -5819,7 +5936,7 @@ class TTERunner:
     def read_artifact_bytes(self, run_id: str, name: str) -> tuple[bytes, str, str]:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
         ns = self._namespace()
-        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):
             from emulatrx_tte._common import is_sequential_trials_enabled
             run_status = self._status(self._path(run_id))
@@ -5834,7 +5951,7 @@ class TTERunner:
     def read_executive_dossier_html(self, run_id: str) -> str:
         """Atomically read or render ``clinician_executive_dossier.html`` under the per-tenant dual lock."""
         ns = self._namespace()
-        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=EXECUTIVE_DOSSIER_FILENAME)
         with self._tenant_lock(ns, shared=True):
             status = self._status(self._path(run_id))
             if status.get("kind") == "sequential_trials":
