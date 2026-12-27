@@ -7,6 +7,7 @@ Only aggregate diagnostics and a stable run receipt leave this module.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -133,6 +134,8 @@ _INVERTIBLE_NCO_METRIC_KEYS = (
     "ci_lower",
     "ci_upper",
     "p_nco",
+    "p_value",
+    "z",
     "risk_difference",
     "risk_ratio",
     "log_rr",
@@ -142,27 +145,78 @@ _INVERTIBLE_NCO_METRIC_KEYS = (
 )
 
 
+def _is_finite_num(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _is_suppressed_token(value: object) -> bool:
+    return value in ("<5", "suppressed_complementary")
+
+
+def _coarsen_risk_pair(
+    c_treated: int,
+    c_control: int,
+    *,
+    baseline_treated: int | None = None,
+    baseline_control: int | None = None,
+) -> tuple[str, str, str, bool]:
+    """Coarsen risk-set counts into 5-wide bands with <5 + complementary suppression."""
+    primary_small = c_treated < 5 or c_control < 5
+    exited_small = False
+    if baseline_treated is not None and baseline_control is not None:
+        exited_t = baseline_treated - c_treated
+        exited_c = baseline_control - c_control
+        exited_small = (0 < exited_t < 5) or (0 < exited_c < 5)
+    if primary_small or exited_small:
+        pub_t = "<5" if c_treated < 5 else "suppressed_complementary"
+        pub_c = "<5" if c_control < 5 else "suppressed_complementary"
+        return pub_t, pub_c, "suppressed_complementary", True
+    return _coarsen_band_5(c_treated), _coarsen_band_5(c_control), _coarsen_band_5(c_treated + c_control), False
+
+
+def _nco_events_suppressed(nco: dict | None) -> bool:
+    if not isinstance(nco, dict):
+        return False
+    raw_t = nco.get("events_treated")
+    raw_c = nco.get("events_control")
+    raw_ev = nco.get("events")
+    raw_tot = nco.get("events_total")
+    t_num = _is_finite_num(raw_t)
+    c_num = _is_finite_num(raw_c)
+    if (t_num and float(raw_t) < 5) or (c_num and float(raw_c) < 5):
+        return True
+    if (_is_finite_num(raw_ev) and float(raw_ev) < 5) or (_is_finite_num(raw_tot) and float(raw_tot) < 5):
+        return True
+    if any(_is_suppressed_token(v) for v in (raw_t, raw_c, raw_ev, raw_tot)):
+        return True
+    if bool(nco.get("events_small_cell_suppressed")) or bool(nco.get("risk_metrics_suppressed")):
+        return True
+    if bool(nco.get("small_cell_suppressed")):
+        if nco.get("events_small_cell_suppressed") is False:
+            return False
+        if t_num and c_num and float(raw_t) >= 5 and float(raw_c) >= 5:
+            return False
+        return True
+    return False
+
+
 def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = False) -> dict | None:
     """Apply <5 primary and complementary suppression to public NCO counts and invertible risk/effect metrics."""
     if not isinstance(nco, dict):
         return nco
-    out = dict(nco)
+    out = copy.deepcopy(nco)
     has_t = "events_treated" in out
     has_c = "events_control" in out
     if not has_t and not has_c and not force_complementary:
-        return out
+        if not _nco_events_suppressed(out):
+            return out
     raw_t = out.get("events_treated")
     raw_c = out.get("events_control")
-    t_is_num = isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool)
-    c_is_num = isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool)
-    t_small = (t_is_num and raw_t < 5) or raw_t == "<5"
-    c_small = (c_is_num and raw_c < 5) or raw_c == "<5"
-    already_suppressed = (
-        raw_t in ("<5", "suppressed_complementary")
-        or raw_c in ("<5", "suppressed_complementary")
-        or bool(out.get("small_cell_suppressed"))
-        or bool(out.get("risk_metrics_suppressed"))
-    )
+    t_is_num = _is_finite_num(raw_t)
+    c_is_num = _is_finite_num(raw_c)
+    t_small = (t_is_num and float(raw_t) < 5) or raw_t == "<5"
+    c_small = (c_is_num and float(raw_c) < 5) or raw_c == "<5"
+    already_suppressed = _nco_events_suppressed(out)
     if not (t_small or c_small or already_suppressed or force_complementary):
         return out
     if has_t:
@@ -170,14 +224,334 @@ def sanitize_nco_small_cells(nco: dict | None, *, force_complementary: bool = Fa
     if has_c:
         out["events_control"] = "<5" if c_small else "suppressed_complementary"
     if "events" in out:
-        out["events"] = "suppressed_complementary"
+        out["events"] = "<5" if out.get("events") == "<5" else "suppressed_complementary"
     if "events_total" in out:
-        out["events_total"] = "suppressed_complementary"
+        out["events_total"] = "<5" if out.get("events_total") == "<5" else "suppressed_complementary"
     for metric_key in _INVERTIBLE_NCO_METRIC_KEYS:
         if metric_key in out:
             out[metric_key] = None
+    out["events_small_cell_suppressed"] = True
     out["small_cell_suppressed"] = True
     out["risk_metrics_suppressed"] = True
+    return out
+
+
+def _sanitize_window_risk_set_dict(
+    risk_set: dict,
+    *,
+    force_events_suppressed: bool,
+    diag_t_small: bool,
+    diag_c_small: bool,
+) -> tuple[dict, bool, bool]:
+    """Idempotently sanitize a window risk_set dict (including legacy unbanded counts/fractions/ESS)."""
+    out = copy.deepcopy(risk_set)
+
+    raw_base_t = out.get("n_baseline_treated")
+    raw_base_c = out.get("n_baseline_control")
+    raw_base_tot = out.get("n_baseline_total")
+    base_t_num = int(round(float(raw_base_t))) if _is_finite_num(raw_base_t) else None
+    base_c_num = int(round(float(raw_base_c))) if _is_finite_num(raw_base_c) else None
+    base_suppressed = any(_is_suppressed_token(v) for v in (raw_base_t, raw_base_c, raw_base_tot))
+    if base_t_num is not None and base_c_num is not None:
+        pb_t, pb_c, pb_tot, base_suppressed = _coarsen_risk_pair(base_t_num, base_c_num)
+        out["n_baseline_treated"] = pb_t
+        out["n_baseline_control"] = pb_c
+        if "n_baseline_total" in out:
+            out["n_baseline_total"] = pb_tot
+    else:
+        for bk in ("n_baseline_treated", "n_baseline_control", "n_baseline_total"):
+            if bk in out and _is_finite_num(out[bk]):
+                val = int(round(float(out[bk])))
+                out[bk] = _coarsen_band_5(val)
+                if val < 5:
+                    base_suppressed = True
+
+    raw_risk_t = out.get("n_at_risk_treated")
+    raw_risk_c = out.get("n_at_risk_control")
+    raw_risk_tot = out.get("n_at_risk")
+    risk_t_num = int(round(float(raw_risk_t))) if _is_finite_num(raw_risk_t) else None
+    risk_c_num = int(round(float(raw_risk_c))) if _is_finite_num(raw_risk_c) else None
+    risk_suppressed = bool(
+        out.get("risk_set_small_cell_suppressed")
+        or any(_is_suppressed_token(v) for v in (raw_risk_t, raw_risk_c, raw_risk_tot))
+    )
+    if risk_t_num is not None and risk_c_num is not None:
+        pr_t, pr_c, pr_tot, risk_suppressed = _coarsen_risk_pair(
+            risk_t_num,
+            risk_c_num,
+            baseline_treated=base_t_num,
+            baseline_control=base_c_num,
+        )
+        out["n_at_risk_treated"] = pr_t
+        out["n_at_risk_control"] = pr_c
+        if "n_at_risk" in out:
+            out["n_at_risk"] = pr_tot
+    else:
+        for rk in ("n_at_risk_treated", "n_at_risk_control", "n_at_risk"):
+            if rk in out and _is_finite_num(out[rk]):
+                val = int(round(float(out[rk])))
+                out[rk] = _coarsen_band_5(val)
+                if val < 5:
+                    risk_suppressed = True
+
+    hide_risk_derived = bool(risk_suppressed or base_suppressed)
+    for fk in ("at_risk_fraction_treated", "at_risk_fraction_control"):
+        if fk in out:
+            if hide_risk_derived:
+                out[fk] = None
+            elif _is_finite_num(out[fk]):
+                out[fk] = _coarsen_pct_band_10(float(out[fk]))
+    for ek in ("weighted_at_risk_ess_treated", "weighted_at_risk_ess_control"):
+        if ek in out:
+            if risk_suppressed:
+                out[ek] = None
+            elif _is_finite_num(out[ek]):
+                out[ek] = _coarsen_band_5(int(math.floor(float(out[ek]))))
+
+    if any(k in out for k in ("n_at_risk", "n_at_risk_treated", "n_at_risk_control")):
+        out["risk_set_coarsening_width"] = 5
+
+    raw_ev_t = out.get("events_treated")
+    raw_ev_c = out.get("events_control")
+    t_small = diag_t_small or (_is_finite_num(raw_ev_t) and float(raw_ev_t) < 5) or raw_ev_t == "<5"
+    c_small = diag_c_small or (_is_finite_num(raw_ev_c) and float(raw_ev_c) < 5) or raw_ev_c == "<5"
+    ev_suppressed = bool(
+        force_events_suppressed
+        or t_small
+        or c_small
+        or out.get("events_small_cell_suppressed")
+        or any(_is_suppressed_token(out.get(k)) for k in ("events_treated", "events_control", "events", "events_total"))
+        or (_is_finite_num(out.get("events")) and float(out["events"]) < 5)
+        or (_is_finite_num(out.get("events_total")) and float(out["events_total"]) < 5)
+    )
+    if ev_suppressed:
+        if "events_treated" in out:
+            out["events_treated"] = "<5" if t_small else "suppressed_complementary"
+        if "events_control" in out:
+            out["events_control"] = "<5" if c_small else "suppressed_complementary"
+        if "events" in out:
+            out["events"] = "<5" if out.get("events") == "<5" else "suppressed_complementary"
+        if "events_total" in out:
+            out["events_total"] = "<5" if out.get("events_total") == "<5" else "suppressed_complementary"
+
+    out["risk_set_small_cell_suppressed"] = risk_suppressed
+    out["events_small_cell_suppressed"] = ev_suppressed
+    out["small_cell_suppressed"] = bool(risk_suppressed or ev_suppressed or base_suppressed)
+    return out, ev_suppressed, bool(out["small_cell_suppressed"])
+
+
+def sanitize_nco_report_small_cells(report: dict | None) -> dict | None:
+    """Unified, idempotent small-cell and invertible-metric sanitizer for full NCO benchmark reports.
+
+    Covers newly generated reports as well as historical persisted ``benchmark_result.json``
+    replayed across REST, MCP, NCT-mismatch fallbacks, and executive dossier rendering.
+    """
+    if not isinstance(report, dict):
+        return report
+    out = copy.deepcopy(report)
+
+    nco_main = out.get("negative_control") if isinstance(out.get("negative_control"), dict) else None
+    nco_full = out.get("negative_control_full_period") if isinstance(out.get("negative_control_full_period"), dict) else None
+    raw_windows = out.get("negative_control_windows") if isinstance(out.get("negative_control_windows"), list) else None
+
+    full_already_suppressed = _nco_events_suppressed(nco_main) or _nco_events_suppressed(nco_full)
+
+    def _pick_num_arm(key: str) -> int | None:
+        for cand in (nco_full, nco_main):
+            if isinstance(cand, dict) and _is_finite_num(cand.get(key)):
+                return int(round(float(cand[key])))
+        return None
+
+    full_ev_t = _pick_num_arm("events_treated")
+    full_ev_c = _pick_num_arm("events_control")
+
+    cross_window_event_suppress = bool(
+        full_already_suppressed
+        or (full_ev_t is not None and full_ev_t < 5)
+        or (full_ev_c is not None and full_ev_c < 5)
+    )
+
+    if raw_windows is not None and not cross_window_event_suppress:
+        win_nums_t: list[int] = []
+        win_nums_c: list[int] = []
+        all_t_num = True
+        all_c_num = True
+        any_small_t = False
+        any_small_c = False
+        for entry in raw_windows:
+            if not isinstance(entry, dict):
+                continue
+            diag = entry.get("diagnostic") if isinstance(entry.get("diagnostic"), dict) else {}
+            rset = entry.get("risk_set") if isinstance(entry.get("risk_set"), dict) else {}
+            vt = diag.get("events_treated") if "events_treated" in diag else rset.get("events_treated")
+            vc = diag.get("events_control") if "events_control" in diag else rset.get("events_control")
+            if _is_finite_num(vt):
+                ival = int(round(float(vt)))
+                win_nums_t.append(ival)
+                if ival < 5:
+                    any_small_t = True
+            else:
+                all_t_num = False
+                if vt == "<5":
+                    any_small_t = True
+            if _is_finite_num(vc):
+                ival = int(round(float(vc)))
+                win_nums_c.append(ival)
+                if ival < 5:
+                    any_small_c = True
+            else:
+                all_c_num = False
+                if vc == "<5":
+                    any_small_c = True
+
+        if full_ev_t is not None and raw_windows:
+            if all_t_num and len(win_nums_t) == len(raw_windows):
+                res_t = full_ev_t - sum(win_nums_t)
+                if (0 < res_t < 5) or (any_small_t and res_t < 5):
+                    cross_window_event_suppress = True
+            elif any_small_t and (full_ev_t - sum(win_nums_t)) < 9:
+                cross_window_event_suppress = True
+        if full_ev_c is not None and raw_windows:
+            if all_c_num and len(win_nums_c) == len(raw_windows):
+                res_c = full_ev_c - sum(win_nums_c)
+                if (0 < res_c < 5) or (any_small_c and res_c < 5):
+                    cross_window_event_suppress = True
+            elif any_small_c and (full_ev_c - sum(win_nums_c)) < 9:
+                cross_window_event_suppress = True
+
+    if nco_main is not None:
+        out["negative_control"] = sanitize_nco_small_cells(
+            nco_main,
+            force_complementary=cross_window_event_suppress,
+        )
+    if nco_full is not None:
+        out["negative_control_full_period"] = sanitize_nco_small_cells(
+            nco_full,
+            force_complementary=cross_window_event_suppress,
+        )
+
+    sanitized_windows_by_key: dict[tuple[object, object, object], dict] = {}
+    sanitized_windows_by_label: dict[object, dict] = {}
+    if raw_windows is not None:
+        cleaned_windows = []
+        for entry in raw_windows:
+            if not isinstance(entry, dict):
+                cleaned_windows.append(entry)
+                continue
+            item = copy.deepcopy(entry)
+            diag = item.get("diagnostic") if isinstance(item.get("diagnostic"), dict) else None
+            rset = item.get("risk_set") if isinstance(item.get("risk_set"), dict) else None
+            diag_ev_t = diag.get("events_treated") if diag is not None else None
+            diag_ev_c = diag.get("events_control") if diag is not None else None
+            diag_t_small = (_is_finite_num(diag_ev_t) and float(diag_ev_t) < 5) or diag_ev_t == "<5"
+            diag_c_small = (_is_finite_num(diag_ev_c) and float(diag_ev_c) < 5) or diag_ev_c == "<5"
+            diag_ev_suppressed = _nco_events_suppressed(diag)
+
+            win_ev_suppressed = bool(cross_window_event_suppress or diag_ev_suppressed or diag_t_small or diag_c_small)
+            win_small_cell_suppressed = win_ev_suppressed
+
+            if rset is not None:
+                clean_rset, rset_ev_suppressed, rset_small_cell = _sanitize_window_risk_set_dict(
+                    rset,
+                    force_events_suppressed=win_ev_suppressed,
+                    diag_t_small=diag_t_small,
+                    diag_c_small=diag_c_small,
+                )
+                item["risk_set"] = clean_rset
+                win_ev_suppressed = bool(win_ev_suppressed or rset_ev_suppressed)
+                win_small_cell_suppressed = bool(win_small_cell_suppressed or rset_small_cell)
+                rset = clean_rset
+
+            if diag is not None:
+                clean_diag = sanitize_nco_small_cells(diag, force_complementary=win_ev_suppressed)
+                if rset is not None:
+                    for rk in ("n_at_risk", "n_at_risk_treated", "n_at_risk_control"):
+                        if rk in clean_diag and rk in rset:
+                            clean_diag[rk] = rset[rk]
+                    for ek in ("events", "events_total", "events_treated", "events_control"):
+                        if ek in clean_diag and ek in rset and win_ev_suppressed:
+                            clean_diag[ek] = rset[ek]
+                else:
+                    raw_dt = clean_diag.get("n_at_risk_treated")
+                    raw_dc = clean_diag.get("n_at_risk_control")
+                    if _is_finite_num(raw_dt) and _is_finite_num(raw_dc):
+                        pt, pc, ptot, r_sup = _coarsen_risk_pair(int(round(float(raw_dt))), int(round(float(raw_dc))))
+                        clean_diag["n_at_risk_treated"] = pt
+                        clean_diag["n_at_risk_control"] = pc
+                        if "n_at_risk" in clean_diag:
+                            clean_diag["n_at_risk"] = ptot
+                        if r_sup:
+                            win_small_cell_suppressed = True
+                    else:
+                        for rk in ("n_at_risk", "n_at_risk_treated", "n_at_risk_control"):
+                            if rk in clean_diag and _is_finite_num(clean_diag[rk]):
+                                val = int(round(float(clean_diag[rk])))
+                                clean_diag[rk] = _coarsen_band_5(val)
+                                if val < 5:
+                                    win_small_cell_suppressed = True
+                if win_ev_suppressed:
+                    clean_diag["events_small_cell_suppressed"] = True
+                    clean_diag["risk_metrics_suppressed"] = True
+                if win_small_cell_suppressed:
+                    clean_diag["small_cell_suppressed"] = True
+                item["diagnostic"] = clean_diag
+
+            win_meta = item.get("window") if isinstance(item.get("window"), dict) else {}
+            wkey = (win_meta.get("label"), win_meta.get("start_day"), win_meta.get("end_day"))
+            sanitized_windows_by_key[wkey] = item
+            if win_meta.get("label") is not None:
+                sanitized_windows_by_label[win_meta.get("label")] = item
+            cleaned_windows.append(item)
+        out["negative_control_windows"] = cleaned_windows
+
+    raw_alerts = out.get("negative_control_window_alerts")
+    if isinstance(raw_alerts, list):
+        cleaned_alerts = []
+        for alert in raw_alerts:
+            if not isinstance(alert, dict):
+                cleaned_alerts.append(alert)
+                continue
+            item = copy.deepcopy(alert)
+            akey = (item.get("label"), item.get("start_day"), item.get("end_day"))
+            matched = sanitized_windows_by_key.get(akey) or sanitized_windows_by_label.get(item.get("label"))
+            suppress_alert = bool(
+                cross_window_event_suppress
+                or item.get("risk_metrics_suppressed")
+                or item.get("events_small_cell_suppressed")
+                or _is_suppressed_token(item.get("events"))
+                or _is_suppressed_token(item.get("events_treated"))
+                or _is_suppressed_token(item.get("events_control"))
+                or (_is_finite_num(item.get("events")) and float(item["events"]) < 5)
+                or (_is_finite_num(item.get("events_treated")) and float(item["events_treated"]) < 5)
+                or (_is_finite_num(item.get("events_control")) and float(item["events_control"]) < 5)
+            )
+            if isinstance(matched, dict):
+                mdiag = matched.get("diagnostic") if isinstance(matched.get("diagnostic"), dict) else {}
+                mrset = matched.get("risk_set") if isinstance(matched.get("risk_set"), dict) else {}
+                if mdiag.get("risk_metrics_suppressed") or mrset.get("events_small_cell_suppressed"):
+                    suppress_alert = True
+                if "n_at_risk" in mrset:
+                    item["n_at_risk"] = mrset["n_at_risk"]
+                if "events" in mrset:
+                    item["events"] = mrset["events"]
+                if "sparse_risk_set_denominator" in mrset:
+                    item["sparse_risk_set_denominator"] = mrset["sparse_risk_set_denominator"]
+            else:
+                if "n_at_risk" in item and _is_finite_num(item["n_at_risk"]):
+                    item["n_at_risk"] = _coarsen_band_5(int(round(float(item["n_at_risk"]))))
+                if "events" in item and _is_finite_num(item["events"]) and float(item["events"]) < 5:
+                    item["events"] = "<5"
+                    suppress_alert = True
+            if suppress_alert:
+                for metric_key in _INVERTIBLE_NCO_METRIC_KEYS:
+                    if metric_key in item:
+                        item[metric_key] = None
+                if "events" in item and item["events"] != "<5":
+                    item["events"] = "suppressed_complementary"
+                item["risk_metrics_suppressed"] = True
+            cleaned_alerts.append(item)
+        out["negative_control_window_alerts"] = cleaned_alerts
+
     return out
 
 
@@ -227,26 +601,6 @@ def evaluate_prespecified_nco_windows(
         pub_t: int | str = "<5" if c_treated < 5 else "suppressed_complementary"
         pub_c: int | str = "<5" if c_control < 5 else "suppressed_complementary"
         return pub_t, pub_c, "suppressed_complementary", True
-
-    def _coarsen_risk_pair(
-        c_treated: int,
-        c_control: int,
-        *,
-        baseline_treated: int | None = None,
-        baseline_control: int | None = None,
-    ) -> tuple[str, str, str, bool]:
-        """Coarsen risk-set counts into 5-wide bands with <5 + complementary suppression."""
-        primary_small = c_treated < 5 or c_control < 5
-        exited_small = False
-        if baseline_treated is not None and baseline_control is not None:
-            exited_t = baseline_treated - c_treated
-            exited_c = baseline_control - c_control
-            exited_small = (0 < exited_t < 5) or (0 < exited_c < 5)
-        if primary_small or exited_small:
-            pub_t = "<5" if c_treated < 5 else "suppressed_complementary"
-            pub_c = "<5" if c_control < 5 else "suppressed_complementary"
-            return pub_t, pub_c, "suppressed_complementary", True
-        return _coarsen_band_5(c_treated), _coarsen_band_5(c_control), _coarsen_band_5(c_treated + c_control), False
 
     pub_base_t, pub_base_c, pub_base_tot, base_suppressed = _coarsen_risk_pair(
         n_baseline_treated,
@@ -369,6 +723,7 @@ def evaluate_prespecified_nco_windows(
         diagnostic["events_treated"] = pub_ev_t
         diagnostic["events_control"] = pub_ev_c
         diagnostic["sparse_risk_set_denominator"] = sparse_risk_set
+        diagnostic["events_small_cell_suppressed"] = events_suppressed
         diagnostic["small_cell_suppressed"] = small_cell_suppressed
         if events_suppressed:
             diagnostic["risk_metrics_suppressed"] = True

@@ -479,6 +479,321 @@ class NcoTimeWindowTests(unittest.TestCase):
             self.assertEqual(rs["at_risk_fraction_treated"], "80-89%")
             self.assertEqual(rs["weighted_at_risk_ess_treated"], expected_band)
 
+    def test_syn_p01_14_sanitize_nco_report_small_cells_legacy_b9c52b3_and_unbanded_replay(self):
+        """Unified sanitize_nco_report_small_cells scrubs legacy b9c52b3 & unbanded reports idempotently."""
+        from emulatrx_preview.nco_time import sanitize_nco_report_small_cells
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        legacy_b9c52b3 = {
+            "status": "benchmarked",
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.61,
+                "ci_upper": 5.58,
+                "p_nco": 0.0005,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.08},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.31},
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.61,
+                "ci_upper": 5.58,
+                "p_nco": 0.0005,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "ci_lower": 1.84,
+                        "ci_upper": 9.42,
+                        "p_nco": 0.0002,
+                        "null_value": 1.0,
+                        "ci_excludes_null": True,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "weighted_rd": {"estimate": 19.0 / 60.0, "se": 0.075},
+                        "weighted_rr": {"estimate": 25.0 / 6.0, "se_log": 0.41},
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "small_cell_suppressed": True,
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "sparse_risk_set_denominator": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "p_nco": None,
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+        }
+
+        cleaned = sanitize_nco_report_small_cells(legacy_b9c52b3)
+        self.assertEqual(sanitize_nco_report_small_cells(cleaned), cleaned)
+        self.assertTrue(cleaned["negative_control"]["residual_confounding_alert"])
+        self.assertTrue(cleaned["negative_control"]["risk_metrics_suppressed"])
+        self.assertTrue(cleaned["negative_control_windows"][0]["diagnostic"]["residual_confounding_alert"])
+        self.assertTrue(cleaned["negative_control_windows"][0]["diagnostic"]["risk_metrics_suppressed"])
+        self.assertTrue(cleaned["negative_control_window_alerts"][0]["risk_metrics_suppressed"])
+        self.assertIsNone(cleaned["negative_control_window_alerts"][0]["estimate"])
+        self.assertIsNone(cleaned["negative_control_window_alerts"][0]["p_nco"])
+        leaked = _collect_numbers({
+            k: cleaned.get(k)
+            for k in (
+                "negative_control",
+                "negative_control_full_period",
+                "negative_control_windows",
+                "negative_control_window_alerts",
+            )
+        })
+        self.assertEqual(leaked, [], f"Legacy b9c52b3 sanitizer leaked numbers: {leaked}")
+
+        # Pre-Round-2 completely unbanded legacy JSON (raw counts 10/6/4 and raw risk_set 60/60)
+        legacy_unbanded = {
+            "status": "benchmarked",
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "estimate": 3.0,
+                "p_nco": 0.0005,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": 30,
+                "events_control": 10,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": 120,
+                        "n_at_risk_treated": 60,
+                        "n_at_risk_control": 60,
+                        "n_baseline_total": 120,
+                        "n_baseline_treated": 60,
+                        "n_baseline_control": 60,
+                        "at_risk_fraction_treated": 1.0,
+                        "at_risk_fraction_control": 1.0,
+                        "weighted_at_risk_ess_treated": 60.0,
+                        "weighted_at_risk_ess_control": 60.0,
+                        "events": 31,
+                        "events_treated": 25,
+                        "events_control": 6,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "estimate": 25.0 / 6.0,
+                        "p_nco": 0.0002,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "events_treated": 25,
+                        "events_control": 6,
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": 108,
+                        "n_at_risk_treated": 55,
+                        "n_at_risk_control": 53,
+                        "n_baseline_total": 120,
+                        "n_baseline_treated": 60,
+                        "n_baseline_control": 60,
+                        "at_risk_fraction_treated": 55.0 / 60.0,
+                        "at_risk_fraction_control": 53.0 / 60.0,
+                        "weighted_at_risk_ess_treated": 55.0,
+                        "weighted_at_risk_ess_control": 53.0,
+                        "events": 9,
+                        "events_treated": 5,
+                        "events_control": 4,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": 5,
+                        "events_control": 4,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002,
+                    "n_at_risk": 120,
+                    "events": 31,
+                }
+            ],
+        }
+        cleaned_unbanded = sanitize_nco_report_small_cells(legacy_unbanded)
+        self.assertEqual(cleaned_unbanded["negative_control_windows"][0]["risk_set"]["n_at_risk_treated"], "60-64")
+        self.assertEqual(cleaned_unbanded["negative_control_windows"][0]["risk_set"]["at_risk_fraction_treated"], "90-100%")
+        self.assertEqual(cleaned_unbanded["negative_control_windows"][0]["risk_set"]["weighted_at_risk_ess_treated"], "60-64")
+        self.assertEqual(cleaned_unbanded["negative_control_windows"][1]["risk_set"]["n_at_risk_control"], "50-54")
+        self.assertEqual(cleaned_unbanded["negative_control_window_alerts"][0]["n_at_risk"], "120-124")
+        self.assertEqual(_collect_numbers({
+            k: cleaned_unbanded.get(k)
+            for k in (
+                "negative_control",
+                "negative_control_windows",
+                "negative_control_window_alerts",
+            )
+        }), [])
+
+        # Large-residual non-regression: full 340/460 + short <5 + long 40/35 must NOT wipe full-period or long window
+        non_invertible = {
+            "status": "benchmarked",
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "estimate": 0.74,
+                "p_nco": 0.0001,
+                "events_treated": 340,
+                "events_control": 460,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "short", "start_day": 1, "end_day": 30},
+                    "risk_set": {
+                        "n_at_risk": "1000-1004",
+                        "events": "suppressed_complementary",
+                        "events_treated": "<5",
+                        "events_control": "suppressed_complementary",
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "<5",
+                        "events_control": "suppressed_complementary",
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                        "risk_metrics_suppressed": True,
+                    },
+                },
+                {
+                    "window": {"label": "long", "start_day": 31, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "900-904",
+                        "events": 75,
+                        "events_treated": 40,
+                        "events_control": 35,
+                        "risk_set_small_cell_suppressed": True,
+                        "events_small_cell_suppressed": False,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "estimate": 1.14,
+                        "p_nco": 0.02,
+                        "events_treated": 40,
+                        "events_control": 35,
+                        "events_small_cell_suppressed": False,
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {"label": "long", "start_day": 31, "end_day": 90, "estimate": 1.14, "p_nco": 0.02, "events": 75, "n_at_risk": "900-904"}
+            ],
+        }
+        kept = sanitize_nco_report_small_cells(non_invertible)
+        self.assertEqual(kept["negative_control"]["events_treated"], 340)
+        self.assertAlmostEqual(kept["negative_control"]["p_nco"], 0.0001)
+        self.assertEqual(kept["negative_control_windows"][1]["diagnostic"]["events_treated"], 40)
+        self.assertAlmostEqual(kept["negative_control_windows"][1]["diagnostic"]["p_nco"], 0.02)
+        self.assertAlmostEqual(kept["negative_control_window_alerts"][0]["p_nco"], 0.02)
+
 
 if __name__ == "__main__":
     unittest.main()

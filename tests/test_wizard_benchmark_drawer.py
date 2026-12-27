@@ -2481,6 +2481,367 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertNotIn("undefined", dossier_resp.text)
         self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
 
+    def test_syn_p01_14_legacy_b9c52b3_red_json_replay_rest_mcp_nct_mismatch_and_dossier(self):
+        """Replaying legacy b9c52b3 red benchmark_result.json via REST/MCP no-NCO, NCT mismatch, and dossier scrubs window metrics."""
+        import copy
+        import pandas as pd
+
+        # Build a clean completed 60/arm run locked to NCT01243424
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R4_LEG_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r4_legacy_replay.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-4 Legacy Red Replay Scrub",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        # Exact b9c52b3-style persisted red benchmark_result.json:
+        # 60/arm; control full=10, early=6, late=4; treated full=30, early=25, late=5.
+        # Counts were complementarily suppressed, but early weighted_risk_control=0.1 and
+        # window_alerts estimate/p_nco remained unsanitized on disk.
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["full_period", "window"],
+            "primary_nco_overwritten_by_window": False,
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "curated_published_summary",
+                "source_citation": "CAROLINA (JAMA 2019)",
+                "official_title": "CAROLINA",
+                "primary_outcome_title": "3P-MACE",
+                "primary_outcome_timeframe": "Up to 6.3 years",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801, "ci_lower": 0.1763, "ci_upper": 0.4904, "p_value": 0.00003},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162, "ci_lower": 1.6137, "ci_upper": 5.5772, "p_value": 0.0005123},
+                "weighted_hr": None,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162},
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_legacy",
+                "negative_control_time_col": "nco_legacy_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 1095],
+                "risk_windows": [
+                    {"label": "early", "start_day": 1, "end_day": 14},
+                    {"label": "late", "start_day": 15, "end_day": 90},
+                ],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": False,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "n_baseline_total": "120-124",
+                        "n_baseline_treated": "60-64",
+                        "n_baseline_control": "60-64",
+                        "at_risk_fraction_treated": "90-100%",
+                        "at_risk_fraction_control": "90-100%",
+                        "weighted_at_risk_ess_treated": "60-64",
+                        "weighted_at_risk_ess_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "ci_lower": 1.8412,
+                        "ci_upper": 9.4281,
+                        "p_nco": 0.0002345,
+                        "null_value": 1.0,
+                        "ci_excludes_null": True,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "weighted_rd": {"estimate": 19.0 / 60.0, "se": 0.0748},
+                        "weighted_rr": {"estimate": 25.0 / 6.0, "se_log": 0.4167},
+                        "weighted_hr": None,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "small_cell_suppressed": True,
+                        "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": True,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "p_nco": None,
+                        "small_cell_suppressed": True,
+                        "message_zh": "任一治疗组阴性对照事件数少于 5，结果无结论。",
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+        }
+
+        # Locate the persisted run directory for the default auth namespace
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+
+        def _seed_legacy_disk_json():
+            bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        def _assert_clean_replay(label: str, body: dict):
+            self.assertFalse(body["consistency_conclusion_allowed"], f"{label}: must block consistency conclusion")
+            self.assertTrue(body.get("prior_negative_control_alert_preserved"), f"{label}: must flag preserved alert")
+            self.assertTrue(body.get("negative_control_any_alert"), f"{label}: must keep any_alert")
+            self.assertTrue(body.get("window_level_residual_confounding_alert"), f"{label}: must keep window red alert")
+            self.assertTrue(body["negative_control"]["residual_confounding_alert"], f"{label}: must keep full red alert")
+            self.assertTrue(body["negative_control"]["risk_metrics_suppressed"], f"{label}: full risk_metrics_suppressed")
+            self.assertTrue(body["negative_control_windows"][0]["diagnostic"]["risk_metrics_suppressed"], f"{label}: early risk_metrics_suppressed")
+            self.assertTrue(body["negative_control_window_alerts"][0]["risk_metrics_suppressed"], f"{label}: alert risk_metrics_suppressed")
+            nco_subtrees = {
+                k: body.get(k)
+                for k in (
+                    "negative_control",
+                    "negative_control_full_period",
+                    "negative_control_windows",
+                    "negative_control_window_alerts",
+                )
+            }
+            leaked = _collect_numbers(nco_subtrees)
+            self.assertEqual(leaked, [], f"{label} leaked residual numbers from legacy benchmark_result.json: {leaked}")
+            serialized = json.dumps(nco_subtrees)
+            for forbidden in ("0.1", "0.1666", "0.4166", "4.166", "0.0002345", "0.0005123"):
+                self.assertNotIn(forbidden, serialized, f"{label} leaked {forbidden}")
+
+        # 0. Direct executive dossier rendering straight from unsanitized legacy benchmark_result.json on disk
+        _seed_legacy_disk_json()
+        from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
+
+        direct_dossier = render_executive_dossier_from_run_dir(run_dir)
+        self.assertIsNotNone(direct_dossier)
+        direct_html = direct_dossier["html"]
+        self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", direct_html)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", direct_html)
+        for forbidden in ("0.1666", "4.167", "4.166", "0.0002", "0.0005", "NaN", "undefined"):
+            self.assertNotIn(forbidden, direct_html)
+
+        # 1. REST no-NCO replay
+        _seed_legacy_disk_json()
+        rest_replay = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(rest_replay.status_code, 200, rest_replay.text[:600])
+        _assert_clean_replay("REST_no_NCO", rest_replay.json())
+
+        # 2. MCP no-NCO replay
+        _seed_legacy_disk_json()
+        mcp_replay = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1401,
+                "method": "tools/call",
+                "params": {
+                    "name": "benchmark_rct_and_negative_control",
+                    "arguments": {"run_id": rid, "nct_id": "NCT01243424"},
+                },
+            },
+        )
+        self.assertEqual(mcp_replay.status_code, 200, mcp_replay.text[:600])
+        mcp_res = mcp_replay.json()["result"]
+        self.assertFalse(mcp_res.get("isError"), mcp_res)
+        _assert_clean_replay("MCP_no_NCO", json.loads(mcp_res["content"][0]["text"]))
+
+        # 3. NCT mismatch fallback replay
+        _seed_legacy_disk_json()
+        nct_mismatch_replay = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT09999999"},
+        )
+        self.assertEqual(nct_mismatch_replay.status_code, 200, nct_mismatch_replay.text[:600])
+        nct_body = nct_mismatch_replay.json()
+        self.assertEqual(nct_body["status"], "blocked_protocol_mismatch")
+        _assert_clean_replay("NCT_mismatch_fallback", nct_body)
+        _assert_clean_replay("Persisted_benchmark_result_after_replay", json.loads(bench_path.read_text(encoding="utf-8")))
+
+        # 4. Executive dossier endpoint after replay must also remain scrubbed
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        for forbidden in ("0.1666", "4.167", "4.166", "0.0002", "0.0005", "NaN", "undefined"):
+            self.assertNotIn(forbidden, dossier_resp.text)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

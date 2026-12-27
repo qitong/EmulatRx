@@ -7,6 +7,7 @@ for ``run_id``-anchored study-level benchmarking (``ipd_used=false``; zero patie
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -28,6 +29,7 @@ from emulatrx_tte.cohort_ingest import read_tabular_cohort_bytes
 from .mcp_tools import benchmark_from_payload, load_run_weights
 from .nco_time import (
     evaluate_prespecified_nco_windows,
+    sanitize_nco_report_small_cells,
     sanitize_nco_small_cells,
     validate_prespecified_nco_time_request,
 )
@@ -450,6 +452,7 @@ def _extract_red_window_alerts(report: dict) -> list[dict]:
             continue
         diag = item.get("diagnostic")
         win = item.get("window")
+        rset = item.get("risk_set") if isinstance(item.get("risk_set"), dict) else {}
         if isinstance(diag, dict) and diag.get("residual_confounding_alert"):
             extracted.append(
                 {
@@ -459,6 +462,10 @@ def _extract_red_window_alerts(report: dict) -> list[dict]:
                     "alert_code": diag.get("alert_code") or diag.get("gate_code"),
                     "estimate": diag.get("estimate"),
                     "p_nco": diag.get("p_nco"),
+                    "n_at_risk": rset.get("n_at_risk"),
+                    "events": rset.get("events"),
+                    "sparse_risk_set_denominator": rset.get("sparse_risk_set_denominator"),
+                    "risk_metrics_suppressed": bool(diag.get("risk_metrics_suppressed")),
                 }
             )
     return extracted
@@ -487,7 +494,7 @@ def _load_prior_benchmark_report(runner, run_id: str) -> dict | None:
     prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
     with prior_path.open("r", encoding="utf-8") as stream:
         previous = json.load(stream)
-    return previous if isinstance(previous, dict) else None
+    return sanitize_nco_report_small_cells(previous) if isinstance(previous, dict) else None
 
 
 def _canonical_window_plan(time_col: str, windows: list[dict]) -> dict:
@@ -540,28 +547,29 @@ def _merge_locked_window_plans(result: dict, previous: dict | None) -> dict:
 def _sanitize_report_nco_small_cells(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
-    if isinstance(result.get("negative_control"), dict):
-        result["negative_control"] = sanitize_nco_small_cells(result["negative_control"])
-    if isinstance(result.get("negative_control_full_period"), dict):
-        result["negative_control_full_period"] = sanitize_nco_small_cells(result["negative_control_full_period"])
+    sanitized = sanitize_nco_report_small_cells(result)
+    if isinstance(sanitized, dict):
+        result.clear()
+        result.update(sanitized)
     return result
 
 
 def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_requested: bool) -> dict:
     """Fail-closed guard: preserve locked window plans and any prior red NCO alert (full-period or window)."""
-    _merge_locked_window_plans(result, previous)
+    clean_previous = sanitize_nco_report_small_cells(previous) if isinstance(previous, dict) else None
+    _merge_locked_window_plans(result, clean_previous)
     _sanitize_report_nco_small_cells(result)
-    if not isinstance(previous, dict) or not _has_red_nco_alert(previous):
+    if not isinstance(clean_previous, dict) or not _has_red_nco_alert(clean_previous):
         return result
 
-    prior_nco = previous.get("negative_control")
-    prior_full_nco = previous.get("negative_control_full_period")
+    prior_nco = clean_previous.get("negative_control")
+    prior_full_nco = clean_previous.get("negative_control_full_period")
     prior_full_red = bool(
         (isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"))
         or (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert"))
     )
-    prior_window_alerts = _extract_red_window_alerts(previous)
-    prior_window_red = bool(previous.get("window_level_residual_confounding_alert") or prior_window_alerts)
+    prior_window_alerts = _extract_red_window_alerts(clean_previous)
+    prior_window_red = bool(clean_previous.get("window_level_residual_confounding_alert") or prior_window_alerts)
 
     current_nco = result.get("negative_control")
     current_full_red = bool(isinstance(current_nco, dict) and current_nco.get("residual_confounding_alert"))
@@ -572,19 +580,19 @@ def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_re
     if prior_full_red and not current_full_red:
         source_full_red = prior_full_nco if (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert")) else prior_nco
         if isinstance(source_full_red, dict):
-            result["negative_control"] = dict(source_full_red)
-            result["negative_control_full_period"] = dict(source_full_red)
+            result["negative_control"] = copy.deepcopy(source_full_red)
+            result["negative_control_full_period"] = copy.deepcopy(source_full_red)
             preserved = True
     elif not nco_requested and isinstance(prior_nco, dict) and result.get("negative_control") is None:
-        result["negative_control"] = dict(prior_nco)
+        result["negative_control"] = copy.deepcopy(prior_nco)
         if isinstance(prior_full_nco, dict):
-            result["negative_control_full_period"] = dict(prior_full_nco)
+            result["negative_control_full_period"] = copy.deepcopy(prior_full_nco)
         preserved = True
 
     if prior_window_red and not current_window_red:
         result["window_level_residual_confounding_alert"] = True
         if prior_window_alerts:
-            result["negative_control_window_alerts"] = prior_window_alerts
+            result["negative_control_window_alerts"] = copy.deepcopy(prior_window_alerts)
         preserved = True
 
     if not nco_requested:
@@ -594,8 +602,8 @@ def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_re
             "negative_control_window_comparability",
             "negative_control_window_message_zh",
         ):
-            if key not in result and key in previous:
-                result[key] = previous[key]
+            if key not in result and key in clean_previous:
+                result[key] = copy.deepcopy(clean_previous[key])
                 preserved = True
 
     effective_full_red = bool((result.get("negative_control") or {}).get("residual_confounding_alert"))
@@ -603,7 +611,7 @@ def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_re
     result["negative_control_any_alert"] = True
     result["negative_control_alert_sources"] = [
         src for src, active in (("full_period", effective_full_red), ("window", effective_window_red)) if active
-    ] or list(previous.get("negative_control_alert_sources") or ["prior_red_alert"])
+    ] or list(clean_previous.get("negative_control_alert_sources") or ["prior_red_alert"])
     if preserved or not nco_requested or not (current_full_red or current_window_red):
         result["prior_negative_control_alert_preserved"] = True
     result["consistency_conclusion_allowed"] = False

@@ -495,9 +495,18 @@ def _is_full_period_nco_red(benchmark_result: dict | None) -> bool:
     )
 
 
+def _sanitize_dossier_benchmark_result(benchmark_result: dict | None) -> dict | None:
+    if not isinstance(benchmark_result, dict):
+        return benchmark_result
+    from emulatrx_preview.nco_time import sanitize_nco_report_small_cells
+
+    return sanitize_nco_report_small_cells(benchmark_result)
+
+
 def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     if not isinstance(benchmark_result, dict):
         return False, ""
+    benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result) or benchmark_result
     nco_raw = benchmark_result.get("negative_control")
     if nco_raw is not None and not isinstance(nco_raw, dict):
         raise ContractError(
@@ -1194,6 +1203,7 @@ def _render_chapter3_benchmark_html(
           <p class="small-muted">如需补充对标：在确保上游诊断门禁通过且四维 PICO-T 完全对齐的前提下对本 <code>run_id</code> 执行公开汇总结果对标（强制 <code>ipd_used = false</code>），系统将自动原子刷新本总报告与 SHA-256 回传清单。</p>
         </div>
         """
+    benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result) or benchmark_result
 
     guard = benchmark_result.get("interpretive_guardrail") if isinstance(benchmark_result.get("interpretive_guardrail"), dict) else INTERPRETIVE_GUARDRAIL
     guard_zh = _pick_scalar_text(
@@ -1381,6 +1391,7 @@ def _render_chapter3_benchmark_html(
             )
             win_alert_frag = "<strong>🔴 时间窗红灯（NEGATIVE_CONTROL_BIAS_DETECTED）</strong>；" if is_win_red else ""
             p_frag = f"p = {_esc(_fmt_f(diagnostic.get('p_nco'), 4))}；" if diagnostic.get("p_nco") is not None else ""
+            suppressed_frag = "小单元格互补遮蔽：精确风险与效应数值已隐去；" if diagnostic.get("risk_metrics_suppressed") else ""
             li_attr = ' data-nco-window-alert="1"' if is_win_red else ""
             window_lines.append(
                 f"<li{li_attr}><strong>{_esc(window.get('label', '—'))} "
@@ -1388,7 +1399,7 @@ def _render_chapter3_benchmark_html(
                 f"{_esc(diagnostic.get('status', '—'))}；{win_alert_frag}{risk_set_frag}事件数（试验/对照）"
                 f"{_esc(_fmt_small_cell(diagnostic.get('events_treated')))}/{_esc(_fmt_small_cell(diagnostic.get('events_control')))}；"
                 f"{_esc(diagnostic.get('primary_estimand', '—'))} = {_esc(_fmt_f(diagnostic.get('estimate')))}；"
-                f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；{p_frag}"
+                f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；{p_frag}{suppressed_frag}"
                 f"{_esc(diagnostic.get('message_zh', ''))}</li>"
             )
         nco_time_cls = "blocked-panel" if window_red else "subcard"
@@ -1675,6 +1686,8 @@ def render_executive_dossier(
     eff_curves = list(curve_series or []) if gate_passed else []
     eff_tipping = tipping_contour if gate_passed else None
 
+    if isinstance(benchmark_result, dict):
+        benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result)
     nco_alert, nco_alert_msg = _detect_nco_alert(benchmark_result)
 
     if code_commit is None or code_dirty is None:
