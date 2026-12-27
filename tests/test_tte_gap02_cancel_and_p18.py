@@ -557,6 +557,30 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                         )
                         self.assertEqual(ok.status_code, 202, ok.text)
 
+                    # Round-4 Blocking 1: all dedicated same-origin endpoints MUST uniformly return 403 ORIGIN_MISMATCH.
+                    evil_headers = {**web_auth, "Origin": "https://evil.example"}
+                    endpoint_cases = (
+                        ("cancel", "POST", f"/api/v1/tte/runs/{rid}/cancel", {"headers": evil_headers}, "json"),
+                        ("runs", "POST", "/runs", {"headers": evil_headers, "data": {"study_title": "SYN"}}, "html"),
+                        ("validate", "POST", "/validate", {"headers": evil_headers, "data": {"study_title": "SYN"}}, "html"),
+                        ("protocol_edit", "POST", "/protocol/edit", {"headers": evil_headers, "data": {"study_title": "SYN"}}, "html"),
+                        ("delete_session", "DELETE", "/api/sessions/nonexistent-session", {"headers": evil_headers}, "json"),
+                    )
+                    for name, method, path, kwargs, mode in endpoint_cases:
+                        with self.subTest(endpoint=name):
+                            resp = http_client.request(method, path, **kwargs)
+                            self.assertEqual(resp.status_code, 403, (name, resp.text))
+                            if mode == "json":
+                                self.assertEqual(resp.json()["code"], "ORIGIN_MISMATCH")
+                            else:
+                                self.assertIn("ORIGIN_MISMATCH", resp.text)
+
+                    # Non-origin form errors on /runs, /validate, /protocol/edit MUST preserve HTTP 400.
+                    for form_path in ("/runs", "/validate", "/protocol/edit"):
+                        with self.subTest(non_origin_400=form_path):
+                            resp = http_client.post(form_path, headers=web_auth, data={"study_title": "incomplete"})
+                            self.assertEqual(resp.status_code, 400, (form_path, resp.text))
+
     def test_syn_gap02_cancel_racing_completion_returns_idempotent_already_terminal(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = TTERunner(Path(tmpdir) / "runs")

@@ -60,6 +60,20 @@ BASELINE_LEGACY_ALIASES = frozenset(
         "read_tte_artifact",
     }
 )
+BASELINE_RESOURCE_URIS = frozenset(
+    {
+        "emulatrx://schemas/tte-protocol-v1",
+        "emulatrx://schemas/tte-ccw-v1",
+        "emulatrx://schemas/tte-benchmark-v1",
+        "emulatrx://schemas/tte-sequential-v1",
+        "emulatrx://schemas/tte-gformula-v1",
+        "emulatrx://schemas/tte-ltmle-v1",
+        "emulatrx://schemas/tte-misclassification-v1",
+        "emulatrx://samples/catalog",
+        "emulatrx://guide/error-and-gate-codes",
+        "emulatrx://guides/multiuser-upload-and-stages",
+    }
+)
 MD = (ROOT / "docs/FEATURE_API_OVERVIEW.md").read_text(encoding="utf-8")
 HTML = (ROOT / "docs/FEATURE_API_OVERVIEW.html").read_text(encoding="utf-8")
 CLI = {
@@ -139,7 +153,8 @@ class ContractAlignment1221(unittest.TestCase):
         self.assertEqual(len(CANONICAL_TOOLS), len(registry_canonical))
         self.assertEqual(len(LEGACY_TOOL_ALIASES), len(registry_aliases))
         self.assertTrue(registry_canonical.isdisjoint(registry_aliases))
-        self.assertGreaterEqual(len(md_canonical), len(BASELINE_CANONICAL_TOOLS))
+        self.assertIn(len(registry_canonical), (27, 28))
+        self.assertIn(len(md_canonical), (27, 28))
         self.assertEqual(len(md_aliases), 6)
         self.assertEqual(md_aliases, BASELINE_LEGACY_ALIASES)
         self.assertTrue(BASELINE_CANONICAL_TOOLS.issubset(md_canonical))
@@ -148,13 +163,25 @@ class ContractAlignment1221(unittest.TestCase):
         self.assertEqual((md_canonical, md_aliases), (registry_canonical, registry_aliases))
         self.assertEqual(set(actual), registry_canonical | registry_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}
-        self.assertGreaterEqual(len(resources), 10)
+        self.assertEqual(len(RESOURCE_URIS), len(set(RESOURCE_URIS)))
+        self.assertIn(len(resources), (10, 11))
         self.assertEqual(resources, set(RESOURCE_URIS))
-        for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1"):
-            self.assertIn(f"emulatrx://schemas/{schema}", resources)
+        self.assertTrue(BASELINE_RESOURCE_URIS.issubset(resources))
+        self.assertTrue(BASELINE_RESOURCE_URIS.issubset(set(RESOURCE_URIS)))
         paths = {route.path for route in self.service.inner.routes}
         md_section = MD.split("## EmulatRx-1221-CONTRACT", 1)[1]
         html_section = HTML.split('<section id="contract-1221">', 1)[1].split("</section>", 1)[0]
+        count_pattern = r"(\d+)\s*个规范工具、(\d+)\s*个兼容别名、(\d+)\s*个工具、(\d+)\s*项只读资源"
+        expected_counts = (len(registry_canonical), len(registry_aliases), len(actual), len(resources))
+        md_summary_counts = re.search(count_pattern, md_section)
+        self.assertIsNotNone(md_summary_counts)
+        self.assertEqual(tuple(int(x) for x in md_summary_counts.groups()), expected_counts)
+        md_list_count = re.search(r"(\d+)\s*个规范 MCP 工具：", md_section)
+        self.assertIsNotNone(md_list_count)
+        self.assertEqual(int(md_list_count.group(1)), len(registry_canonical))
+        html_summary_counts = re.search(count_pattern, html_section)
+        self.assertIsNotNone(html_summary_counts)
+        self.assertEqual(tuple(int(x) for x in html_summary_counts.groups()), expected_counts)
         for module, (route, tool, flag) in ROUTES.items():
             with self.subTest(module=module):
                 self.assertIn(route, paths)
