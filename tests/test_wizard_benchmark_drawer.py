@@ -2842,6 +2842,423 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
             self.assertNotIn(forbidden, dossier_resp.text)
         self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
 
+    def test_syn_p01_15_direct_artifact_download_mcp_export_and_cached_dossier_scrub_before_replay(self):
+        """Direct REST/MCP artifact downloads & cached executive dossier scrub legacy b9c52b3 files before any benchmark replay."""
+        import copy
+        import hashlib
+        import pandas as pd
+
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R5_DIR_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r5_direct_read.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-5 Direct Artifact & Cached Dossier Scrub",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+        dossier_path = run_dir / "clinician_executive_dossier.html"
+
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["full_period", "window"],
+            "primary_nco_overwritten_by_window": False,
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "curated_published_summary",
+                "source_citation": "CAROLINA (JAMA 2019)",
+                "official_title": "CAROLINA",
+                "primary_outcome_title": "3P-MACE",
+                "primary_outcome_timeframe": "Up to 6.3 years",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162},
+                "weighted_hr": None,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_legacy",
+                "negative_control_time_col": "nco_legacy_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 1095],
+                "risk_windows": [
+                    {"label": "early", "start_day": 1, "end_day": 14},
+                    {"label": "late", "start_day": 15, "end_day": 90},
+                ],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": False,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "ci_lower": 1.8412,
+                        "ci_upper": 9.4281,
+                        "p_nco": 0.0002345,
+                        "null_value": 1.0,
+                        "ci_excludes_null": True,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "weighted_rd": {"estimate": 19.0 / 60.0, "se": 0.0748},
+                        "weighted_rr": {"estimate": 25.0 / 6.0, "se_log": 0.4167},
+                        "weighted_hr": None,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "small_cell_suppressed": True,
+                        "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "sparse_risk_set_denominator": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "p_nco": None,
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+        }
+        stale_cached_dossier_html = (
+            "<!doctype html><html><body><h1>LEGACY CACHED DOSSIER</h1>"
+            "<p>early weighted_risk_control=0.1 estimate=4.167 p_nco=0.0002345 full_p=0.0005123</p>"
+            "</body></html>"
+        )
+
+        def _seed_legacy_files():
+            bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+            dossier_path.write_text(stale_cached_dossier_html, encoding="utf-8")
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        def _assert_clean_bench(label: str, parsed: dict):
+            self.assertFalse(parsed["consistency_conclusion_allowed"], label)
+            self.assertTrue(parsed["negative_control"]["residual_confounding_alert"], label)
+            self.assertTrue(parsed["negative_control"]["risk_metrics_suppressed"], label)
+            self.assertTrue(parsed["negative_control_windows"][0]["diagnostic"]["risk_metrics_suppressed"], label)
+            self.assertTrue(parsed["negative_control_window_alerts"][0]["risk_metrics_suppressed"], label)
+            nco_subtrees = {
+                k: parsed.get(k)
+                for k in (
+                    "negative_control",
+                    "negative_control_full_period",
+                    "negative_control_windows",
+                    "negative_control_window_alerts",
+                )
+            }
+            leaked = _collect_numbers(nco_subtrees)
+            self.assertEqual(leaked, [], f"{label} leaked numeric values: {leaked}")
+            serialized = json.dumps(nco_subtrees)
+            for tok in ("0.1", "0.1666", "0.4166", "4.166", "0.0002345", "0.0005123"):
+                self.assertNotIn(tok, serialized, f"{label} leaked {tok}")
+
+        def _assert_clean_html(label: str, html_text: str):
+            self.assertNotIn("LEGACY CACHED DOSSIER", html_text, label)
+            self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", html_text, label)
+            self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", html_text, label)
+            for tok in ("weighted_risk_control=0.1", "4.167", "0.0002345", "0.0005123", "0.1666", "NaN", "undefined"):
+                self.assertNotIn(tok, html_text, f"{label} leaked {tok}")
+
+        mcp_headers = {"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"}
+
+        def _mcp_call(req_id: int, tool_name: str, args: dict) -> dict:
+            resp = self.client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text[:600])
+            res = resp.json()["result"]
+            self.assertFalse(res.get("isError"), res)
+            return json.loads(res["content"][0]["text"])
+
+        # Seed legacy disk artifacts WITHOUT calling POST /api/v1/tte/benchmark (zero replay!)
+        # 1. Direct REST /runs/{run_id}/artifacts/benchmark_result.json & clinician_executive_dossier.html
+        _seed_legacy_files()
+        rest_bench = self.client.get(f"/runs/{rid}/artifacts/benchmark_result.json", headers=self.auth)
+        self.assertEqual(rest_bench.status_code, 200)
+        _assert_clean_bench("REST_artifact_benchmark_result", json.loads(rest_bench.content.decode("utf-8")))
+
+        rest_dossier_art = self.client.get(f"/runs/{rid}/artifacts/clinician_executive_dossier.html", headers=self.auth)
+        self.assertEqual(rest_dossier_art.status_code, 200)
+        _assert_clean_html("REST_artifact_dossier", rest_dossier_art.content.decode("utf-8"))
+
+        _seed_legacy_files()
+        rest_alias_art = self.client.get(f"/runs/{rid}/artifacts/clinical_summary_report.html", headers=self.auth)
+        self.assertEqual(rest_alias_art.status_code, 200)
+        _assert_clean_html("REST_artifact_dossier_alias", rest_alias_art.content.decode("utf-8"))
+
+        # Verify Scope-A manifest sha256/size_bytes match returned bytes 100%
+        manifest = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+        by_name = {item["name"]: item for item in manifest["artifacts"]}
+        self.assertEqual(by_name["benchmark_result.json"]["size_bytes"], len(rest_bench.content))
+        self.assertEqual(by_name["benchmark_result.json"]["sha256"], hashlib.sha256(rest_bench.content).hexdigest())
+        self.assertEqual(by_name["clinician_executive_dossier.html"]["size_bytes"], len(rest_dossier_art.content))
+        self.assertEqual(by_name["clinician_executive_dossier.html"]["sha256"], hashlib.sha256(rest_dossier_art.content).hexdigest())
+
+        # 2. Direct REST /api/v1/tte/runs/{run_id}/executive-dossier against fresh legacy cached files
+        _seed_legacy_files()
+        direct_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(direct_exec.status_code, 200)
+        _assert_clean_html("REST_executive_dossier_endpoint", direct_exec.text)
+
+        # 3. Direct MCP export_tte_artifact (json, text, base64_chunk) & read_tte_artifact alias before any replay
+        _seed_legacy_files()
+        exp_json = _mcp_call(1501, "export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "json"})
+        _assert_clean_bench("MCP_export_json", exp_json["json"])
+
+        _seed_legacy_files()
+        exp_text = _mcp_call(1502, "export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "text"})
+        _assert_clean_bench("MCP_export_text", json.loads(exp_text["text"]))
+
+        _seed_legacy_files()
+        chunks = []
+        offset = 0
+        last_chunk = None
+        while True:
+            last_chunk = _mcp_call(
+                1503,
+                "export_tte_artifact",
+                {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "base64_chunk", "offset": offset, "limit": 16384},
+            )
+            chunks.append(base64.b64decode(last_chunk["data"]))
+            if last_chunk["eof"]:
+                break
+            offset = last_chunk["next_offset"]
+        raw_b64_bench = b"".join(chunks)
+        self.assertEqual(len(raw_b64_bench), last_chunk["size_bytes"])
+        self.assertEqual(hashlib.sha256(raw_b64_bench).hexdigest(), last_chunk["sha256"])
+        _assert_clean_bench("MCP_export_base64_chunk", json.loads(raw_b64_bench.decode("utf-8")))
+
+        _seed_legacy_files()
+        read_chunks = []
+        r_offset = 0
+        while True:
+            rc = _mcp_call(1504, "read_tte_artifact", {"run_id": rid, "name": "benchmark_result.json", "offset": r_offset, "limit": 16384})
+            read_chunks.append(base64.b64decode(rc["data"]))
+            if rc["next_offset"] >= rc["total_bytes"]:
+                break
+            r_offset = rc["next_offset"]
+        raw_read_bench = b"".join(read_chunks)
+        _assert_clean_bench("MCP_read_tte_artifact", json.loads(raw_read_bench.decode("utf-8")))
+
+        # MCP export clinician_executive_dossier.html (text & base64_chunk) & read_tte_artifact alias
+        _seed_legacy_files()
+        exp_dossier_txt = _mcp_call(
+            1505,
+            "export_tte_artifact",
+            {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"},
+        )
+        _assert_clean_html("MCP_export_dossier_text", exp_dossier_txt["text"])
+
+        _seed_legacy_files()
+        d_chunks = []
+        d_off = 0
+        d_last = None
+        while True:
+            d_last = _mcp_call(
+                1506,
+                "export_tte_artifact",
+                {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "base64_chunk", "offset": d_off, "limit": 16384},
+            )
+            d_chunks.append(base64.b64decode(d_last["data"]))
+            if d_last["eof"]:
+                break
+            d_off = d_last["next_offset"]
+        raw_d_bytes = b"".join(d_chunks)
+        self.assertEqual(len(raw_d_bytes), d_last["size_bytes"])
+        self.assertEqual(hashlib.sha256(raw_d_bytes).hexdigest(), d_last["sha256"])
+        _assert_clean_html("MCP_export_dossier_base64", raw_d_bytes.decode("utf-8"))
+
+        mcp_manifest = _mcp_call(1507, "get_tte_artifact_manifest", {"run_id": rid})
+        mcp_by_name = {item["name"]: item for item in mcp_manifest["artifacts"]}
+        self.assertEqual(mcp_by_name["benchmark_result.json"]["sha256"], last_chunk["sha256"])
+        self.assertEqual(mcp_by_name["benchmark_result.json"]["size_bytes"], last_chunk["size_bytes"])
+        self.assertEqual(mcp_by_name["clinician_executive_dossier.html"]["sha256"], d_last["sha256"])
+        self.assertEqual(mcp_by_name["clinician_executive_dossier.html"]["size_bytes"], d_last["size_bytes"])
+
+        # 4. Read-only fallback: even when atomic write fails (simulated OSError), zero raw legacy bytes leak
+        _seed_legacy_files()
+        with mock.patch("emulatrx_preview.tte_runner._atomic_write_private_json", side_effect=PermissionError("read-only mount")):
+            ro_manifest = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+            ro_bench = self.client.get(f"/runs/{rid}/artifacts/benchmark_result.json", headers=self.auth)
+            ro_dossier = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+            self.assertEqual(ro_bench.status_code, 200)
+            self.assertEqual(ro_dossier.status_code, 200)
+            _assert_clean_bench("ReadOnly_REST_bench", json.loads(ro_bench.content.decode("utf-8")))
+            _assert_clean_html("ReadOnly_REST_dossier", ro_dossier.text)
+            ro_by_name = {item["name"]: item for item in ro_manifest["artifacts"]}
+            self.assertEqual(ro_by_name["benchmark_result.json"]["size_bytes"], len(ro_bench.content))
+            self.assertEqual(ro_by_name["benchmark_result.json"]["sha256"], hashlib.sha256(ro_bench.content).hexdigest())
+            self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["size_bytes"], len(ro_dossier.text.encode("utf-8")))
+            self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["sha256"], hashlib.sha256(ro_dossier.text.encode("utf-8")).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

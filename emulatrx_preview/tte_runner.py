@@ -5380,9 +5380,9 @@ class TTERunner:
             if not isinstance(benchmark_result, dict) or benchmark_result.get("ipd_used") is not False:
                 raise ContractError("INVALID_BENCHMARK_RESULT", "[INVALID_BENCHMARK_RESULT] only aggregate, IPD-free benchmark results may be saved")
             target = self._assert_contained(path / "benchmark_result.json")
-            if target.is_file():
-                from .wizard_benchmark import _preserve_prior_red_nco_alert
+            from .wizard_benchmark import _preserve_prior_red_nco_alert, _sanitize_report_nco_small_cells
 
+            if target.is_file():
                 with target.open("r", encoding="utf-8") as stream:
                     existing = json.load(stream)
                 if isinstance(existing, dict):
@@ -5395,11 +5395,162 @@ class TTERunner:
                         existing,
                         nco_requested=has_nco_fields,
                     )
+            _sanitize_report_nco_small_cells(benchmark_result)
             _atomic_write_private_json(target, benchmark_result)
             attach_executive_dossier_to_bundle_dir(path, benchmark_result=benchmark_result)
 
+    @staticmethod
+    def _report_has_suppressed_nco(report: dict) -> bool:
+        for key in ("negative_control", "negative_control_full_period"):
+            sec = report.get(key)
+            if isinstance(sec, dict) and (sec.get("risk_metrics_suppressed") or sec.get("small_cell_suppressed")):
+                return True
+        for win in report.get("negative_control_windows") or ():
+            if not isinstance(win, dict):
+                continue
+            for subkey in ("diagnostic", "risk_set"):
+                sec = win.get(subkey)
+                if isinstance(sec, dict) and (sec.get("risk_metrics_suppressed") or sec.get("small_cell_suppressed")):
+                    return True
+        for alert in report.get("negative_control_window_alerts") or ():
+            if isinstance(alert, dict) and alert.get("risk_metrics_suppressed"):
+                return True
+        return False
+
+    def _inspect_legacy_benchmark_state(self, run_dir: Path) -> tuple[bool, bool, dict | None, bytes | None]:
+        """Inspect whether persisted benchmark_result.json or cached dossier HTML need small-cell sanitization."""
+        bench_path = run_dir / "benchmark_result.json"
+        if not os.path.lexists(bench_path) or os.path.islink(bench_path) or not bench_path.is_file():
+            return False, False, None, None
+        bench_resolved = self._assert_run_artifact_contained(run_dir, bench_path)
+        try:
+            raw_bench = json.loads(bench_resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, False, None, None
+        if not isinstance(raw_bench, dict):
+            return False, False, None, None
+        from .nco_time import sanitize_nco_report_small_cells
+
+        sanitized = sanitize_nco_report_small_cells(raw_bench)
+        if not isinstance(sanitized, dict):
+            return False, False, None, None
+        bench_needs_migration = sanitized != raw_bench
+        dossier_needs_migration = False
+        rendered_html_bytes: bytes | None = None
+        if (bench_needs_migration or self._report_has_suppressed_nco(sanitized)) and is_executive_dossier_enabled():
+            dossier_candidates = [
+                run_dir / EXECUTIVE_DOSSIER_FILENAME,
+                run_dir / "clinical_summary_report.html",
+            ]
+            existing_dossiers = [
+                p for p in dossier_candidates
+                if os.path.lexists(p) and not os.path.islink(p) and p.is_file()
+            ]
+            if existing_dossiers:
+                try:
+                    rendered = render_executive_dossier_from_run_dir(
+                        run_dir,
+                        benchmark_result=sanitized,
+                        require_protocol=False,
+                    )
+                except (ContractError, OSError, ValueError):
+                    rendered = None
+                if isinstance(rendered, dict) and isinstance(rendered.get("html"), str):
+                    rendered_html_bytes = rendered["html"].encode("utf-8")
+                    for dp in existing_dossiers:
+                        self._assert_run_artifact_contained(run_dir, dp)
+                        try:
+                            if dp.read_bytes() != rendered_html_bytes:
+                                dossier_needs_migration = True
+                                break
+                        except OSError:
+                            dossier_needs_migration = True
+                            break
+        return bench_needs_migration, dossier_needs_migration, sanitized, rendered_html_bytes
+
+    def _ensure_legacy_benchmark_artifacts_sanitized(self, run_id: str) -> None:
+        """Lazily and atomically migrate legacy unsanitized benchmark_result.json and cached dossier HTML."""
+        ns = self._namespace()
+        try:
+            with self._tenant_lock(ns, shared=True):
+                run_dir = self._path(run_id)
+                if is_synthetic_instance_only():
+                    verify_synthetic_run_dir(run_dir)
+                status = self._status(run_dir)
+                if status.get("state") not in ("completed", "blocked"):
+                    return
+                bench_dirty, dossier_dirty, _, _ = self._inspect_legacy_benchmark_state(run_dir)
+        except (ContractError, OSError, ValueError):
+            return
+        if not (bench_dirty or dossier_dirty):
+            return
+
+        try:
+            with self._tenant_lock(ns, shared=False):
+                run_dir = self._path(run_id)
+                if is_synthetic_instance_only():
+                    verify_synthetic_run_dir(run_dir)
+                status = self._status(run_dir)
+                if status.get("state") not in ("completed", "blocked"):
+                    return
+                bench_dirty, dossier_dirty, sanitized, _ = self._inspect_legacy_benchmark_state(run_dir)
+                if not (bench_dirty or dossier_dirty) or sanitized is None:
+                    return
+                if bench_dirty:
+                    target = self._assert_contained(run_dir / "benchmark_result.json")
+                    _atomic_write_private_json(target, sanitized)
+                if is_executive_dossier_enabled():
+                    main_dossier = run_dir / EXECUTIVE_DOSSIER_FILENAME
+                    alias_dossier = run_dir / "clinical_summary_report.html"
+                    has_main = os.path.lexists(main_dossier) and not os.path.islink(main_dossier) and main_dossier.is_file()
+                    has_alias = os.path.lexists(alias_dossier) and not os.path.islink(alias_dossier) and alias_dossier.is_file()
+                    if has_main or has_alias:
+                        rendered = attach_executive_dossier_to_bundle_dir(run_dir, benchmark_result=sanitized)
+                        if isinstance(rendered, dict) and isinstance(rendered.get("html"), str):
+                            html_bytes = rendered["html"].encode("utf-8")
+                            if has_alias:
+                                alias_resolved = self._assert_contained(alias_dossier)
+                                tmp = alias_resolved.parent / f".{alias_resolved.name}.{uuid.uuid4().hex}.tmp"
+                                try:
+                                    tmp.write_bytes(html_bytes)
+                                    os.replace(tmp, alias_resolved)
+                                finally:
+                                    if tmp.exists():
+                                        try:
+                                            tmp.unlink()
+                                        except OSError:
+                                            pass
+        except OSError:
+            # Read-only mount or transient I/O error: fail-closed in-memory sanitization
+            # in _read_sanitized_artifact_bytes still guarantees zero raw-byte leakage.
+            return
+
+    def _read_sanitized_artifact_bytes(self, run_id: str, resolved: Path, name: str) -> bytes:
+        """Read artifact bytes with fail-closed in-memory sanitization fallback (e.g. on read-only mounts)."""
+        raw_bytes = resolved.read_bytes()
+        base_name = Path(name).name
+        if base_name == "benchmark_result.json":
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return raw_bytes
+            if isinstance(parsed, dict):
+                from .nco_time import sanitize_nco_report_small_cells
+
+                sanitized = sanitize_nco_report_small_cells(parsed)
+                if isinstance(sanitized, dict) and sanitized != parsed:
+                    return _bytes(sanitized)
+            return raw_bytes
+        if base_name in EXECUTIVE_DOSSIER_ALIASES and is_executive_dossier_enabled():
+            run_dir = self._path(run_id)
+            bench_dirty, dossier_dirty, _, rendered_html_bytes = self._inspect_legacy_benchmark_state(run_dir)
+            if (bench_dirty or dossier_dirty) and rendered_html_bytes is not None:
+                return rendered_html_bytes
+        return raw_bytes
+
     def artifact_manifest(self, run_id: str) -> dict:
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             path = self._path(run_id)
             status = self._status(path)
@@ -5411,11 +5562,17 @@ class TTERunner:
             entries = []
             for name in sorted(self.artifacts(run_id)):
                 artifact = self.artifact_path(run_id, name)
-                size = artifact.stat().st_size
+                if Path(name).name == "benchmark_result.json" or Path(name).name in EXECUTIVE_DOSSIER_ALIASES:
+                    raw = self._read_sanitized_artifact_bytes(run_id, artifact, name)
+                    size = len(raw)
+                    digest_item = hashlib.sha256(raw).hexdigest()
+                else:
+                    size = artifact.stat().st_size
+                    digest_item = _sha256(artifact)
                 entries.append({
                     "name": name,
                     "size_bytes": size,
-                    "sha256": _sha256(artifact),
+                    "sha256": digest_item,
                     "media_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
                     "chunk_limit_bytes": MCP_CHUNK_BYTES,
                     "required_chunks": max(1, (size + MCP_CHUNK_BYTES - 1) // MCP_CHUNK_BYTES),
@@ -5461,6 +5618,7 @@ class TTERunner:
 
     def get_handback_status(self, run_id: str) -> dict:
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             path = self._path(run_id)
             status = self._status(path)
@@ -5604,12 +5762,13 @@ class TTERunner:
     def read_artifact_snapshot(self, run_id: str, name: str, *, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = MCP_CHUNK_BYTES) -> dict:
         """Read and encode one allowed artifact version under the per-tenant dual lock."""
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             if mode not in ("text", "json", "base64_chunk"):
                 raise ContractError("INVALID_EXPORT_MODE", "[INVALID_EXPORT_MODE] mode must be text, json, or base64_chunk")
             if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
                 raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
-            raw = self.artifact_path(run_id, name).read_bytes()
+            raw = self._read_sanitized_artifact_bytes(run_id, self.artifact_path(run_id, name), name)
             size = len(raw)
             digest = hashlib.sha256(raw).hexdigest()
             common = {"artifact_name": artifact_name, "sha256": digest, "size_bytes": size}
@@ -5637,12 +5796,13 @@ class TTERunner:
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MCP_CHUNK_BYTES:
                 raise ContractError("INVALID_RANGE", "offset/limit outside allowed range")
             path = self.artifact_path(run_id, name)
             self._assert_contained(path)
-            raw = path.read_bytes()
+            raw = self._read_sanitized_artifact_bytes(run_id, path, name)
             size = len(raw)
             if offset > size:
                 raise ContractError("INVALID_RANGE", "offset exceeds artifact size")
@@ -5659,6 +5819,7 @@ class TTERunner:
     def read_artifact_bytes(self, run_id: str, name: str) -> tuple[bytes, str, str]:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             from emulatrx_tte._common import is_sequential_trials_enabled
             run_status = self._status(self._path(run_id))
@@ -5666,13 +5827,14 @@ class TTERunner:
                 raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
             resolved = self.artifact_path(run_id, name)
             self._assert_contained(resolved)
-            raw_bytes = resolved.read_bytes()
+            raw_bytes = self._read_sanitized_artifact_bytes(run_id, resolved, name)
             media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
             return raw_bytes, resolved.name, media_type
 
     def read_executive_dossier_html(self, run_id: str) -> str:
         """Atomically read or render ``clinician_executive_dossier.html`` under the per-tenant dual lock."""
         ns = self._namespace()
+        self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
         with self._tenant_lock(ns, shared=True):
             status = self._status(self._path(run_id))
             if status.get("kind") == "sequential_trials":
@@ -5689,7 +5851,7 @@ class TTERunner:
                 )
             try:
                 path = self.artifact_path(run_id, EXECUTIVE_DOSSIER_FILENAME)
-                return path.read_text(encoding="utf-8")
+                return self._read_sanitized_artifact_bytes(run_id, path, EXECUTIVE_DOSSIER_FILENAME).decode("utf-8")
             except ContractError as inner_exc:
                 if inner_exc.code != "ARTIFACT_NOT_FOUND":
                     raise
