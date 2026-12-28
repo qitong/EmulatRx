@@ -24,12 +24,14 @@ CLI = {
     "L3": {"validate-gformula-protocol": {"--protocol"}, "synth-gformula": {"--protocol", "--out"}, "run-gformula": {"--protocol", "--cohort", "--out"}},
     "L4": {"validate-ltmle-protocol": {"--protocol"}, "synth-ltmle": {"--protocol", "--out"}, "run-ltmle": {"--protocol", "--cohort", "--out"}},
     "S3": {"validate-misclassification-protocol": {"--protocol"}, "run-misclassification-qba": {"--protocol", "--out"}},
+    "S4": {"validate-exposure-misclassification-protocol": {"--protocol"}, "run-exposure-misclassification-qba": {"--protocol", "--out"}},
 }
 ROUTES = {
     "L2": ("/api/v1/tte/sequential/run-synthetic", "run_sequential_target_trials", "EMULATRX_ENABLE_SEQUENTIAL_TRIALS"),
     "L3": ("/api/v1/tte/gformula/run-synthetic", "run_gformula_synthetic", "EMULATRX_ENABLE_GFORMULA"),
     "L4": ("/api/v1/tte/ltmle/run-synthetic", "run_ltmle_synthetic", "EMULATRX_ENABLE_LTMLE"),
     "S3": ("/api/v1/tte/misclassification-qba", "run_outcome_misclassification_qba", "EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA"),
+    "S4": ("/api/v1/tte/exposure-misclassification-qba", "run_exposure_misclassification_qba", "EMULATRX_ENABLE_EXPOSURE_MISCLASSIFICATION_QBA"),
     "W3": ("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", None, "EMULATRX_ENABLE_WIZARD_LONGITUDINAL"),
 }
 
@@ -91,12 +93,12 @@ class ContractAlignment1221(unittest.TestCase):
         actual = {tool["name"]: tool for tool in self._mcp("tools/list", {})["result"]["tools"]}
         md_canonical, md_aliases = _documented_tools(MD, False)
         html_canonical, html_aliases = _documented_tools(HTML, True)
-        self.assertEqual((len(md_canonical), len(md_aliases)), (26, 6))
+        self.assertEqual((len(md_canonical), len(md_aliases)), (27, 6))
         self.assertEqual((md_canonical, md_aliases), (html_canonical, html_aliases))
         self.assertEqual(set(actual), md_canonical | md_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}
-        self.assertEqual(len(resources), 10)
-        for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1"):
+        self.assertEqual(len(resources), 11)
+        for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1", "tte-exposure-misclassification-v1"):
             self.assertIn(f"emulatrx://schemas/{schema}", resources)
         paths = {route.path for route in self.service.inner.routes}
         md_section = MD.split("## EmulatRx-1221-CONTRACT", 1)[1]
@@ -206,6 +208,8 @@ class ContractAlignment1221(unittest.TestCase):
             self.assertIn(filename, inventory_script)
             self.assertRegex(service_job, rf"run: .*unittest discover -s tests -p '{filename}' -v")
         self.assertIn("test_tte_*.py", inventory_script)
+        self.assertIn("test_exposure_misclassification_qba.py", inventory_script)
+        self.assertRegex(service_job, r"run: .*unittest discover -s tests -p 'test_exposure_misclassification_qba.py' -v")
         self.assertIn("test_wizard_w4.py", inventory_script)
         self.assertIn("tte_ci_shards.py verify", foundation_job)
         self.assertIn("needs: [tte-inventory, tte-shard]", foundation_job)
