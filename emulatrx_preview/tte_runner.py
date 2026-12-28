@@ -3481,6 +3481,108 @@ class TTERunner:
                     "diagnostics": blocked.diagnostics if blocked else result["pba"]["diagnostics"],
                     "available_artifacts": self.artifacts(run_id)}
 
+    def run_exposure_misclassification_qba(self, protocol: dict, *, upstream_run_id: str | None = None) -> dict:
+        """Publish S4 in its own run; an upstream frozen design is a read-only reference."""
+        from emulatrx_tte.exposure_misclassification_qba import (
+            analyze_exposure_misclassification, render_exposure_misclassification_report,
+            render_exposure_qba_svg, validate_exposure_misclassification_protocol,
+        )
+        from emulatrx_tte.misclassification_qba import _safe_public
+
+        _safe_public(protocol)
+        if not isinstance(protocol, dict) or protocol.get("data_mode") != "synthetic_only":
+            raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
+        validate_exposure_misclassification_protocol(protocol)
+        ns = self._namespace()
+        with self._tenant_lock(ns, shared=False):
+            frozen_reference = None
+            if upstream_run_id is not None:
+                upstream_dir = self._path(upstream_run_id, user_namespace=ns)
+                upstream_status_path = self._assert_run_artifact_contained(upstream_dir, upstream_dir / "status.json")
+                try:
+                    upstream_status = json.loads(upstream_status_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError) as exc:
+                    raise ContractError("UPSTREAM_AGGREGATE_UNAVAILABLE", "upstream status is unreadable") from exc
+                if not isinstance(upstream_status, dict):
+                    raise ContractError("UPSTREAM_AGGREGATE_UNAVAILABLE", "upstream status is invalid")
+                if upstream_status.get("source_mode", upstream_status.get("project_mode")) != "synthetic_only":
+                    raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "upstream run must be synthetic_only")
+                if upstream_status.get("gate_status") != "passed" or upstream_status.get("state") != "completed":
+                    raise GateBlockedError("UPSTREAM_GATE_BLOCKED", "upstream TTE gate is blocked")
+                if upstream_status.get("kind") not in ("synthetic_tte", "grace_period_ccw"):
+                    raise ContractError("UPSTREAM_AGGREGATE_UNAVAILABLE", "linked exposure QBA requires a passed synthetic TTE run")
+                freeze_path = self._assert_run_artifact_contained(upstream_dir, upstream_dir / "frozen_design.json")
+                if freeze_path.is_file():
+                    from emulatrx_tte.design_freeze import frozen_digest
+
+                    try:
+                        freeze_receipt = json.loads(freeze_path.read_text(encoding="utf-8"))
+                        if not isinstance(freeze_receipt, dict):
+                            raise ValueError("frozen receipt must be an object")
+                        if type(freeze_receipt.get("version")) is not int or freeze_receipt["version"] < 1:
+                            raise ValueError("frozen receipt version is invalid")
+                        digest = frozen_digest(freeze_receipt.get("normalized_protocol"), freeze_receipt.get("design_declarations"))
+                    except (OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
+                        raise ContractError("DESIGN_STORE_INVALID", "linked frozen design receipt is invalid") from exc
+                    if (digest != freeze_receipt.get("frozen_protocol_sha256") or
+                            (upstream_status.get("frozen_protocol_sha256") and digest != upstream_status["frozen_protocol_sha256"]) or
+                            (upstream_status.get("design_version") and freeze_receipt["version"] != upstream_status["design_version"])):
+                        raise ContractError("DESIGN_STORE_INVALID", "linked frozen design digest mismatch")
+                    frozen_reference = {"frozen_protocol_sha256": digest,
+                                        "design_version": freeze_receipt.get("version"),
+                                        "post_hoc_amendment": upstream_status.get("post_hoc_amendment")}
+                elif upstream_status.get("frozen_protocol_sha256"):
+                    raise ContractError("DESIGN_STORE_INVALID", "linked frozen design receipt is missing")
+            blocked = None
+            result = None
+            try:
+                result = analyze_exposure_misclassification(protocol)
+            except GateBlockedError as exc:
+                blocked = exc
+            self._enforce_protected_quota_before_create(ns)
+            run_id, dest = self._allocate_run_dir(ns)
+            now = self._now_utc_iso()
+            try:
+                status = {"run_id": run_id, "user_namespace": ns, "state": "adopting",
+                          "kind": "exposure_misclassification_qba", "project_mode": "synthetic_only",
+                          "source_mode": "synthetic_only", "gate_status": "blocked" if blocked else "passed",
+                          "stage": "adopting", "queued_utc": now, "started_utc": now}
+                if upstream_run_id is not None:
+                    status["upstream_run_id"] = upstream_run_id
+                if frozen_reference is not None:
+                    status["frozen_protocol_sha256"] = frozen_reference["frozen_protocol_sha256"]
+                    status["design_version"] = frozen_reference["design_version"]
+                    status["post_hoc_amendment"] = frozen_reference["post_hoc_amendment"]
+                self._write_status(dest, status)
+                if blocked:
+                    diagnostics = blocked.diagnostics
+                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "exposure_misclassification_diagnostics.json"), _bytes(diagnostics))
+                    report = render_exposure_misclassification_report(None, diagnostics, frozen_reference)
+                else:
+                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "exposure_misclassification_qba.json"), _bytes(result))
+                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "exposure_misclassification_qba.svg"), render_exposure_qba_svg(result).encode("utf-8"))
+                    report = render_exposure_misclassification_report(result, frozen_reference=frozen_reference)
+                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "clinician_executive_dossier.html"), report.encode("utf-8"))
+                names = sorted(path.name for path in dest.iterdir() if path.name != "status.json")
+                manifest = {"source_mode": "synthetic_only", "output_paths": names,
+                            "output_sha256": {name: _sha256(dest / name) for name in names}}
+                if frozen_reference is not None:
+                    manifest.update(frozen_reference)
+                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "run_manifest.json"), _bytes(manifest))
+                status.update(state="blocked" if blocked else "completed", stage="blocked" if blocked else "completed",
+                              finished_utc=self._monotonic_terminal_utc_iso(status))
+                if blocked:
+                    status["error_code"] = blocked.code
+                self._write_status(dest, status)
+                if is_synthetic_instance_only():
+                    verify_synthetic_run_dir(dest)
+            except Exception:
+                shutil.rmtree(dest)
+                raise
+            return {**status, "error_code": blocked.code if blocked else None,
+                    "diagnostics": blocked.diagnostics if blocked else result["pba"]["diagnostics"],
+                    "available_artifacts": self.artifacts(run_id)}
+
     def _attach_misclassification_to_upstream(self, upstream_dir: Path, result: dict) -> None:
         """Refresh a passed synthetic run's sensitivity section and both hash maps atomically."""
         from emulatrx_tte.misclassification_qba import render_qba_svg
@@ -5106,6 +5208,18 @@ class TTERunner:
             if status.get("gate_status") == "passed":
                 result["estimates"] = summary
             return result
+        if kind == "exposure_misclassification_qba":
+            from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
+            if not is_exposure_misclassification_qba_enabled():
+                raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
+            result = {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
+            name = ("exposure_misclassification_diagnostics.json" if status.get("gate_status") == "blocked"
+                    else "exposure_misclassification_qba.json")
+            summary = json.loads(self._assert_run_artifact_contained(path, path / name).read_text(encoding="utf-8"))
+            result["diagnostics"] = summary if status.get("gate_status") == "blocked" else summary["pba"]["diagnostics"]
+            if status.get("gate_status") == "passed":
+                result["estimates"] = summary
+            return result
         if kind == "synthetic_tte":
             diagnostic = json.loads((path / "diagnostics" / "diagnostics_summary.json").read_text(encoding="utf-8"))
             _, screening_attrition = _csv_rows(path / "screen" / "eligibility_attrition.csv", limit=30)
@@ -5211,6 +5325,14 @@ class TTERunner:
             names = ["status.json", "run_manifest.json", "clinician_executive_dossier.html"]
             names += (["misclassification_diagnostics.json"] if status.get("gate_status") == "blocked"
                       else ["misclassification_qba.json", "misclassification_qba.svg"])
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
+        if kind == "exposure_misclassification_qba":
+            from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
+            if not is_exposure_misclassification_qba_enabled():
+                raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
+            names = ["status.json", "run_manifest.json", "clinician_executive_dossier.html"]
+            names += (["exposure_misclassification_diagnostics.json"] if status.get("gate_status") == "blocked"
+                      else ["exposure_misclassification_qba.json", "exposure_misclassification_qba.svg"])
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "ltmle":
             from emulatrx_tte._common import is_ltmle_enabled
@@ -5555,6 +5677,7 @@ class TTERunner:
 
     def artifact_path(self, run_id, name):
         run_dir = self._path(run_id)
+        run_status = self._status(run_dir)
         if is_synthetic_instance_only():
             verify_synthetic_run_dir(run_dir)
         err_code = "SYNTHETIC_INSTANCE_ONLY" if is_synthetic_instance_only() else "PATH_TRAVERSAL_BLOCKED"
@@ -5570,6 +5693,10 @@ class TTERunner:
                 from emulatrx_tte.misclassification_qba import is_outcome_misclassification_qba_enabled
                 if not is_outcome_misclassification_qba_enabled():
                     raise ContractError("OUTCOME_MISCLASSIFICATION_QBA_DISABLED", "Outcome misclassification QBA is disabled")
+            if run_status.get("kind") == "exposure_misclassification_qba":
+                from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
+                if not is_exposure_misclassification_qba_enabled():
+                    raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
         if name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
         if name in ("subgroup_hte.json", "subgroup_hte.svg"):
@@ -5578,6 +5705,10 @@ class TTERunner:
             from emulatrx_tte.misclassification_qba import is_outcome_misclassification_qba_enabled
             if not is_outcome_misclassification_qba_enabled():
                 raise ContractError("OUTCOME_MISCLASSIFICATION_QBA_DISABLED", "Outcome misclassification QBA is disabled")
+        if name in ("exposure_misclassification_qba.json", "exposure_misclassification_qba.svg", "exposure_misclassification_diagnostics.json"):
+            from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
+            if not is_exposure_misclassification_qba_enabled():
+                raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
         candidate = run_dir / name
         resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):

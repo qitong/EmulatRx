@@ -1,0 +1,18 @@
+{
+  "data_mode": "synthetic_only",
+  "t_star": 365,
+  "observed_counts": {"y1_e1": 300, "y1_e0": 200, "y0_e1": 1700, "y0_e0": 1800},
+  "qba_grid": {"se_y1": [0.85, 0.9], "se_y0": [0.85, 0.9], "sp_y1": [0.95, 0.98], "sp_y0": [0.95, 0.98]},
+  "pba_priors": {
+    "se_y1": {"family": "trapezoidal", "min": 0.85, "mode_low": 0.88, "mode_high": 0.92, "max": 0.95},
+    "se_y0": {"family": "trapezoidal", "min": 0.85, "mode_low": 0.88, "mode_high": 0.92, "max": 0.95},
+    "sp_y1": {"family": "beta", "alpha": 98, "beta": 2},
+    "sp_y0": {"family": "beta", "alpha": 98, "beta": 2}
+  },
+  "outcome_correlation_mode": "correlated_differential",
+  "rho_se": 0.8,
+  "rho_sp": 0.8,
+  "min_compatible_draw_fraction": 0.8,
+  "seed": 20261226,
+  "mc_iterations": 10000
+}

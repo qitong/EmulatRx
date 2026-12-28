@@ -84,6 +84,7 @@ CANONICAL_TOOLS = (
     "run_grace_period_ccw",
     "run_sequential_target_trials",
     "run_outcome_misclassification_qba",
+    "run_exposure_misclassification_qba",
     "run_gformula_synthetic",
     "run_ltmle_synthetic",
     "get_tte_run_status",
@@ -110,6 +111,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-gformula-v1",
     "emulatrx://schemas/tte-ltmle-v1",
     "emulatrx://schemas/tte-misclassification-v1",
+    "emulatrx://schemas/tte-exposure-misclassification-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -1486,6 +1488,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def run_outcome_misclassification_qba(protocol: dict, upstream_run_id: str | None = None) -> dict:
         return runner.run_outcome_misclassification_qba(protocol, upstream_run_id=upstream_run_id)
 
+    @mcp.tool(description="Run synthetic-only time-zero binary exposure misclassification QBA/PBA from unweighted 2x2 integer counts and outcome-stratified Se/Sp priors.")
+    def run_exposure_misclassification_qba(protocol: dict, upstream_run_id: str | None = None) -> dict:
+        return runner.run_exposure_misclassification_qba(protocol, upstream_run_id=upstream_run_id)
+
     @mcp.tool(description="Run synthetic-only longitudinal parametric g-formula and persist aggregate artifacts.")
     def run_gformula_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
         return runner.run_gformula_synthetic(protocol,seed=seed,cases=cases,cohort_csv=cohort_csv)
@@ -1584,7 +1590,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
-        if kind == "outcome_misclassification_qba":
+        if kind in ("outcome_misclassification_qba", "exposure_misclassification_qba"):
             return runner.get(run_id)
         if kind == "ltmle":
             _sequential_read_guard(run_id)
@@ -1784,6 +1790,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-misclassification-v1", mime_type="application/schema+json")
     def tte_misclassification_schema() -> str:
         return _read_repo_text("schemas", "tte-misclassification-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-exposure-misclassification-v1", mime_type="application/schema+json")
+    def tte_exposure_misclassification_schema() -> str:
+        return _read_repo_text("schemas", "tte-exposure-misclassification-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:
