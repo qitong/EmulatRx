@@ -22,6 +22,7 @@ COPY schemas/tte-gformula-v1.schema.json ./schemas/tte-gformula-v1.schema.json
 COPY schemas/tte-ltmle-v1.schema.json ./schemas/tte-ltmle-v1.schema.json
 COPY examples/tte_ltmle_v1.json ./examples/tte_ltmle_v1.json
 COPY examples/tte_misclassification_v1.json ./examples/tte_misclassification_v1.json
+COPY examples/tte_exposure_misclassification_v1.json ./examples/tte_exposure_misclassification_v1.json
 COPY schemas ./schemas
 USER 10001:10001
 EXPOSE 8000
