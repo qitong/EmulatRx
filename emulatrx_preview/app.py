@@ -48,6 +48,12 @@ from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
 from .dualmode_views import render_dualmode_run_view, workbench_home_view
 from .design_freeze import freeze as freeze_synthetic_design, preflight as preflight_synthetic_design, run_frozen as run_frozen_synthetic_design
 from .isolation_guard import (
+    DEFAULT_CONTAINER_DATA_DIR,
+    DEFAULT_CONTAINER_RUNS_DIR,
+    DEFAULT_OFFLINE_RCT_CATALOG,
+    DEFAULT_SYNTH_ISOLATED_DATA_DIR,
+    DEFAULT_SYNTH_ISOLATED_ROOT,
+    DEFAULT_SYNTH_ISOLATED_SECRETS_DIR,
     is_retention_dry_run_enabled,
     is_startup_purge_disabled,
     is_synthetic_instance_only,
@@ -168,9 +174,48 @@ NOTICE = (
 DEFAULT_PROTOCOL = json.loads(
     (Path(__file__).resolve().parents[1] / "examples" / "tte_preview_v1.json").read_text(encoding="utf-8")
 )
-DEPENDENCY_COMMIT = os.environ.get("EMULATRX_TTE_DEPENDENCY_COMMIT", "development checkout")
+UNKNOWN_COMMIT_PLACEHOLDER = "unknown"
+_BUILD_COMMIT_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
+
+def _resolve_build_commit(env_var: str, *, env: dict[str, str] | None = None) -> str:
+    """Resolve a deterministic build/dependency commit identifier without leaking local paths."""
+    src = env if env is not None else os.environ
+    raw = src.get(env_var)
+    if not isinstance(raw, str):
+        return UNKNOWN_COMMIT_PLACEHOLDER
+    cleaned = raw.strip()
+    if _BUILD_COMMIT_RE.fullmatch(cleaned):
+        return cleaned.lower()
+    return UNKNOWN_COMMIT_PLACEHOLDER
+
+
+def build_version_info(*, env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return deterministic version verification fields for authenticated endpoints."""
+    return {
+        "code_commit": _resolve_build_commit("EMULATRX_CODE_COMMIT", env=env),
+        "tte_dependency_commit": _resolve_build_commit("EMULATRX_TTE_DEPENDENCY_COMMIT", env=env),
+    }
+
+
+DEFAULT_LOCAL_RUNS_DIR = "/tmp/emulatrx-tte-preview-runs"
+
+
+def resolve_app_runs_dir(*, env: dict[str, str] | None = None) -> str:
+    """Resolve runs root, aligning synthetic-only mode to DEFAULT_CONTAINER_RUNS_DIR (/data/tte)."""
+    src = env if env is not None else os.environ
+    raw = src.get("EMULATRX_RUNS_DIR")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if is_synthetic_instance_only(env=src):
+        return DEFAULT_CONTAINER_RUNS_DIR
+    return DEFAULT_LOCAL_RUNS_DIR
+
+
+CODE_COMMIT = _resolve_build_commit("EMULATRX_CODE_COMMIT")
+DEPENDENCY_COMMIT = _resolve_build_commit("EMULATRX_TTE_DEPENDENCY_COMMIT")
 validate_synthetic_instance_env()
-runner = TTERunner(os.environ.get("EMULATRX_RUNS_DIR", "/tmp/emulatrx-tte-preview-runs"))
+runner = TTERunner(resolve_app_runs_dir())
 
 
 def _is_token_material(value) -> bool:
@@ -306,7 +351,7 @@ figure{{display:inline-block;vertical-align:top;max-width:48.5%;min-width:320px;
 @media print{{body{{background:white;color:#111}}main{{border:0;box-shadow:none;max-width:none;margin:0;padding:0}}.notice{{background:white;border:1px solid #aaa}}.actions,.run-overview nav,.print-hide,.wb-topbar,.stepper{{display:none!important}}details{{border:0;padding:0}}details>summary{{display:none}}details>*{{display:block}}figure{{break-inside:avoid}}.scroll{{overflow:visible}}table{{font-size:9pt}}td,th{{white-space:normal;padding:4px}}}}
 </style></head><body><main>
 <h1>EmulatRx · 目标试验模拟（TTE）双轨研究工作台</h1><div class="notice"><strong>方法学与数据隐私边界：</strong>{html.escape(NOTICE)}</div>
-<details class="version-note print-hide"><summary>代码版本与确定性统计引擎来源</summary><p>底层加权门禁与竞争风险生存估计 100% 由确定性 <code>emulatrx_tte</code> 计算；源提交 <code>{html.escape(DEPENDENCY_COMMIT)}</code>。</p></details>{body}</main></body></html>"""
+<details class="version-note print-hide"><summary>代码版本与确定性统计引擎来源</summary><p>底层加权门禁与竞争风险生存估计 100% 由确定性 <code>emulatrx_tte</code> 计算；服务构建提交 <code>{html.escape(_resolve_build_commit("EMULATRX_CODE_COMMIT"))}</code>，依赖引擎提交 <code>{html.escape(_resolve_build_commit("EMULATRX_TTE_DEPENDENCY_COMMIT"))}</code>。</p></details>{body}</main></body></html>"""
     return HTMLResponse(
         document,
         status_code=status,
@@ -369,6 +414,7 @@ async def api_workbench_bootstrap(request):
     eff_ttl, _eff_pa, _eff_hc = resolve_retention_window_parameters(
         default_retention_seconds=DEFAULT_RUNTIME_RETENTION_SECONDS,
     )
+    version_info = build_version_info()
     return JSONResponse(
         {
             "llm_status": get_llm_status(),
@@ -380,6 +426,22 @@ async def api_workbench_bootstrap(request):
             "startup_purge_disabled": is_startup_purge_disabled(),
             "retention_dry_run": is_retention_dry_run_enabled(),
             "retention_seconds": eff_ttl,
+            "code_commit": version_info["code_commit"],
+            "tte_dependency_commit": version_info["tte_dependency_commit"],
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def api_version(request):
+    version_info = build_version_info()
+    return JSONResponse(
+        {
+            "service": "emulatrx-dualmode-tte-workbench",
+            "code_commit": version_info["code_commit"],
+            "tte_dependency_commit": version_info["tte_dependency_commit"],
+            "synthetic_instance_only": is_synthetic_instance_only(),
+            "startup_purge_disabled": is_startup_purge_disabled(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -1639,6 +1701,7 @@ inner = Starlette(
         Route("/healthz", health),
         Route("/", home),
         Route("/dual", home),
+        Route("/api/version", api_version),
         Route("/api/workbench/bootstrap", api_workbench_bootstrap),
         Route("/api/samples/{sample_id}/download", api_download_sample),
         Route("/api/sessions/upload", api_upload_or_load_session, methods=["POST"]),
