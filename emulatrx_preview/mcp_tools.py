@@ -1773,6 +1773,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(artifact_name):
+            assert_transportability_enabled()
         _sequential_read_guard(run_id)
         path = _artifact_file(run_id, artifact_name)
         name = str(path.relative_to(runner._path(run_id)))
@@ -1780,6 +1783,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(name):
+            assert_transportability_enabled()
         _sequential_read_guard(run_id)
         return runner.read_artifact(run_id, name, offset=offset, limit=limit)
 

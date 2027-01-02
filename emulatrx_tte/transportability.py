@@ -94,6 +94,10 @@ ALLOWED_SAMPLING_DESIGNS = frozenset(
 )
 ALLOWED_TREATMENT_WEIGHTINGS = frozenset(("none", "iptw"))
 NUMERIC_POSITIVITY_FLOOR = 1e-6
+SMALL_CELL_THRESHOLD = 5
+SMALL_CELL_MASK = "<5"
+COMPLEMENTARY_MASK = "suppressed"
+MAX_DISPLAY_JOINT_CELLS = 512
 
 METHODOLOGY_REFERENCES = (
     {
@@ -126,6 +130,16 @@ def assert_transportability_enabled() -> None:
             "TRANSPORTABILITY_DISABLED",
             "Target-population transportability module is disabled (EMULATRX_ENABLE_TRANSPORTABILITY=0)",
         )
+
+
+def is_transportability_artifact_name(name: str | None) -> bool:
+    """Return True when an artifact path or name explicitly targets a transportability_* artifact."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    normalized = name.strip().replace("\\", "/")
+    base = Path(normalized).name.lower()
+    first = normalized.lstrip("/").lower()
+    return base.startswith("transportability_") or first.startswith("transportability_")
 
 
 def _safe_public(value: object) -> object:
@@ -807,18 +821,85 @@ def _predict_logistic_model(model: dict, X: np.ndarray) -> np.ndarray:
     return expit(np.clip(X_aug @ model["beta"], -35.0, 35.0))
 
 
+def _mask_partition_counts(raw_counts: list[int]) -> tuple[list[int | str], bool]:
+    """Apply primary (<5) and complementary masking across a partition of counts while preserving exact 0."""
+    primary_idxs = [idx for idx, count in enumerate(raw_counts) if 1 <= count < SMALL_CELL_THRESHOLD]
+    if not primary_idxs:
+        return list(raw_counts), False
+    masked: list[int | str] = list(raw_counts)
+    for idx in primary_idxs:
+        masked[idx] = SMALL_CELL_MASK
+    candidates = [idx for idx, count in enumerate(raw_counts) if count >= SMALL_CELL_THRESHOLD]
+    if candidates:
+        comp_idx = min(candidates, key=lambda idx: (raw_counts[idx], idx))
+        masked[comp_idx] = COMPLEMENTARY_MASK
+    return masked, True
+
+
+def _apply_arm_small_cell_masking(
+    s_totals_masked: list[int | str],
+    raw_a1: list[int],
+    raw_a0: list[int],
+) -> tuple[list[int | str], list[int | str], bool]:
+    """Mask treated/control arm counts consistently within each stratum and across strata totals."""
+    a1_out: list[int | str] = list(raw_a1)
+    a0_out: list[int | str] = list(raw_a0)
+    any_masked = False
+
+    # 1. Within-stratum primary + complementary arm masking & parent-total propagation.
+    for idx, (s_val, c1, c0) in enumerate(zip(s_totals_masked, raw_a1, raw_a0)):
+        parent_masked = isinstance(s_val, str)
+        small_1 = 1 <= c1 < SMALL_CELL_THRESHOLD
+        small_0 = 1 <= c0 < SMALL_CELL_THRESHOLD
+        if parent_masked or small_1 or small_0:
+            any_masked = True
+            if small_1:
+                a1_out[idx] = SMALL_CELL_MASK
+            elif c1 >= SMALL_CELL_THRESHOLD:
+                a1_out[idx] = COMPLEMENTARY_MASK
+            if small_0:
+                a0_out[idx] = SMALL_CELL_MASK
+            elif c0 >= SMALL_CELL_THRESHOLD:
+                a0_out[idx] = COMPLEMENTARY_MASK
+
+    # 2. Across-strata complementary masking so column totals cannot invert a single masked stratum arm.
+    for raw_col, out_col in ((raw_a1, a1_out), (raw_a0, a0_out)):
+        masked_idxs = [idx for idx, val in enumerate(out_col) if isinstance(val, str)]
+        if not masked_idxs:
+            continue
+        has_large_masked = any(raw_col[idx] >= SMALL_CELL_THRESHOLD for idx in masked_idxs)
+        unmasked_large = [
+            idx for idx, val in enumerate(out_col) if isinstance(val, int) and val >= SMALL_CELL_THRESHOLD
+        ]
+        if (len(masked_idxs) == 1 or not has_large_masked) and unmasked_large:
+            comp_idx = min(unmasked_large, key=lambda idx: (raw_col[idx], idx))
+            out_col[comp_idx] = COMPLEMENTARY_MASK
+            any_masked = True
+
+    return a1_out, a0_out, any_masked
+
+
+def _mask_single_count(count: int) -> int | str:
+    """Mask an isolated nonzero <5 count while preserving exact 0 and >=5."""
+    if 1 <= count < SMALL_CELL_THRESHOLD:
+        return SMALL_CELL_MASK
+    return count
+
+
 def _check_overlap_and_positivity(
     source_rows: list[dict],
     target_rows: list[dict],
     cov_specs: list[dict],
-) -> tuple[list[dict], dict]:
-    """Enumerate discrete & continuous source-target covariate support and collect missing-reference subgroups."""
+) -> tuple[list[dict], dict, dict]:
+    """Enumerate ALL discrete & continuous source-target covariate support and apply small-cell masking."""
     n1 = len(source_rows)
     n0 = len(target_rows)
-    missing_subgroups: list[dict] = []
-    strata_by_covariate: dict[str, list[dict]] = {}
+    missing_subgroups_raw: list[dict] = []
+    strata_raw_by_covariate: dict[str, list[dict]] = {}
     continuous_support: dict[str, dict] = {}
     discrete_covs: list[dict] = []
+    source_small_cell_masked = False
+    target_small_cell_masked = False
 
     for spec in cov_specs:
         cname = spec["name"]
@@ -834,33 +915,30 @@ def _check_overlap_and_positivity(
                     "INVALID_TRANSPORTABILITY_COHORT",
                     f"Categorical covariate '{cname}' exceeds 20 distinct levels ({len(all_levels)})",
                 )
-            rows_summary: list[dict] = []
+            rows_raw: list[dict] = []
             for lvl in all_levels:
                 t_n = sum(1 for v in tgt_vals if v == lvl)
                 s_n = sum(1 for v in src_vals if v == lvl)
                 s_a1 = sum(1 for v, a in zip(src_vals, src_trts) if v == lvl and a == 1)
                 s_a0 = sum(1 for v, a in zip(src_vals, src_trts) if v == lvl and a == 0)
                 overlap_ok = (t_n == 0) or (s_n > 0 and s_a1 > 0 and s_a0 > 0)
-                rows_summary.append(
+                rows_raw.append(
                     {
                         "level": lvl,
                         "source_n": s_n,
-                        "source_proportion": round(s_n / n1, 6),
                         "source_treated_n": s_a1,
                         "source_control_n": s_a0,
                         "target_n": t_n,
-                        "target_proportion": round(t_n / n0, 6),
                         "overlap_ok": overlap_ok,
                     }
                 )
                 if t_n > 0 and s_n == 0:
-                    missing_subgroups.append(
+                    missing_subgroups_raw.append(
                         {
                             "scope": "marginal",
                             "subgroup": {cname: lvl},
                             "label": f"{cname}={lvl}",
                             "target_n": t_n,
-                            "target_proportion": round(t_n / n0, 6),
                             "source_n": 0,
                             "source_treated_n": 0,
                             "source_control_n": 0,
@@ -868,20 +946,19 @@ def _check_overlap_and_positivity(
                         }
                     )
                 elif t_n > 0 and (s_a1 == 0 or s_a0 == 0):
-                    missing_subgroups.append(
+                    missing_subgroups_raw.append(
                         {
                             "scope": "marginal",
                             "subgroup": {cname: lvl},
                             "label": f"{cname}={lvl}",
                             "target_n": t_n,
-                            "target_proportion": round(t_n / n0, 6),
                             "source_n": s_n,
                             "source_treated_n": s_a1,
                             "source_control_n": s_a0,
                             "reason": "ZERO_SOURCE_TREATMENT_ARM_SUPPORT",
                         }
                     )
-            strata_by_covariate[cname] = rows_summary
+            strata_raw_by_covariate[cname] = rows_raw
         else:
             s_arr = np.array([float(r[cname]) for r in source_rows], dtype=np.float64)
             a_arr = np.array([int(r["treatment"]) for r in source_rows], dtype=np.int64)
@@ -895,22 +972,23 @@ def _check_overlap_and_positivity(
             arm_lo = max(float(np.min(s1_arr)), float(np.min(s0_arr)))
             arm_hi = min(float(np.max(s1_arr)), float(np.max(s0_arr)))
             outside_arm_n = int(np.sum((t_arr < arm_lo) | (t_arr > arm_hi)))
+            if 1 <= outside_src_n < SMALL_CELL_THRESHOLD or 1 <= outside_arm_n < SMALL_CELL_THRESHOLD:
+                target_small_cell_masked = True
             continuous_support[cname] = {
                 "source_range": [round(src_min, 6), round(src_max, 6)],
                 "source_common_arm_range": [round(arm_lo, 6), round(arm_hi, 6)],
                 "target_range": [round(tgt_min, 6), round(tgt_max, 6)],
-                "target_outside_source_n": outside_src_n,
-                "target_outside_arm_n": outside_arm_n,
+                "target_outside_source_n": _mask_single_count(outside_src_n),
+                "target_outside_arm_n": _mask_single_count(outside_arm_n),
                 "overlap_ok": outside_src_n == 0 and outside_arm_n == 0,
             }
             if outside_src_n > 0:
-                missing_subgroups.append(
+                missing_subgroups_raw.append(
                     {
                         "scope": "continuous_range",
                         "subgroup": {cname: f"outside_[{src_min:.6g},{src_max:.6g}]"},
                         "label": f"{cname} 超出源样本支持区间 [{src_min:.6g}, {src_max:.6g}]",
                         "target_n": outside_src_n,
-                        "target_proportion": round(outside_src_n / n0, 6),
                         "source_n": 0,
                         "source_treated_n": 0,
                         "source_control_n": 0,
@@ -920,13 +998,12 @@ def _check_overlap_and_positivity(
                     }
                 )
             elif outside_arm_n > 0:
-                missing_subgroups.append(
+                missing_subgroups_raw.append(
                     {
                         "scope": "continuous_range",
                         "subgroup": {cname: f"outside_arm_overlap_[{arm_lo:.6g},{arm_hi:.6g}]"},
                         "label": f"{cname} 超出源样本双臂重叠区间 [{arm_lo:.6g}, {arm_hi:.6g}]",
                         "target_n": outside_arm_n,
-                        "target_proportion": round(outside_arm_n / n0, 6),
                         "source_n": 0,
                         "source_treated_n": 0,
                         "source_control_n": 0,
@@ -936,8 +1013,10 @@ def _check_overlap_and_positivity(
                     }
                 )
 
-    # Check joint discrete cells when >=2 discrete covariates are present.
-    joint_cells: list[dict] = []
+    # Evaluate ALL observed joint discrete target cells unconditionally (never skip above 256 cells!).
+    joint_cells_raw: list[dict] = []
+    joint_cells_evaluated = 0
+    joint_cells_missing_count = 0
     if len(discrete_covs) >= 2:
         d_names = [c["name"] for c in discrete_covs]
         src_counts: dict[tuple[str, ...], list[int]] = {}
@@ -953,44 +1032,160 @@ def _check_overlap_and_positivity(
         for r in target_rows:
             key = tuple(_canonical_level(r[c]) for c in d_names)
             tgt_counts[key] = tgt_counts.get(key, 0) + 1
-        if len(tgt_counts) <= 256:
-            for key in sorted(tgt_counts):
-                t_n = tgt_counts[key]
-                s_n, s_a1, s_a0 = src_counts.get(key, [0, 0, 0])
-                subgroup_map = dict(zip(d_names, key))
-                label = ", ".join(f"{k}={v}" for k, v in subgroup_map.items())
-                joint_cells.append(
+        joint_cells_evaluated = len(tgt_counts)
+        for key in sorted(tgt_counts):
+            t_n = tgt_counts[key]
+            s_n, s_a1, s_a0 = src_counts.get(key, [0, 0, 0])
+            subgroup_map = dict(zip(d_names, key))
+            label = ", ".join(f"{k}={v}" for k, v in subgroup_map.items())
+            joint_cells_raw.append(
+                {
+                    "subgroup": subgroup_map,
+                    "label": label,
+                    "source_n": s_n,
+                    "source_treated_n": s_a1,
+                    "source_control_n": s_a0,
+                    "target_n": t_n,
+                    "overlap_ok": s_n > 0 and s_a1 > 0 and s_a0 > 0,
+                }
+            )
+            if s_n == 0 or s_a1 == 0 or s_a0 == 0:
+                joint_cells_missing_count += 1
+                missing_subgroups_raw.append(
                     {
+                        "scope": "joint",
                         "subgroup": subgroup_map,
                         "label": label,
+                        "target_n": t_n,
                         "source_n": s_n,
                         "source_treated_n": s_a1,
                         "source_control_n": s_a0,
-                        "target_n": t_n,
-                        "overlap_ok": s_n > 0 and s_a1 > 0 and s_a0 > 0,
+                        "reason": "ZERO_SOURCE_SUPPORT" if s_n == 0 else "ZERO_SOURCE_TREATMENT_ARM_SUPPORT",
                     }
                 )
-                if s_n == 0 or s_a1 == 0 or s_a0 == 0:
-                    missing_subgroups.append(
-                        {
-                            "scope": "joint",
-                            "subgroup": subgroup_map,
-                            "label": label,
-                            "target_n": t_n,
-                            "target_proportion": round(t_n / n0, 6),
-                            "source_n": s_n,
-                            "source_treated_n": s_a1,
-                            "source_control_n": s_a0,
-                            "reason": "ZERO_SOURCE_SUPPORT" if s_n == 0 else "ZERO_SOURCE_TREATMENT_ARM_SUPPORT",
-                        }
-                    )
 
+    # Apply primary (<5) + complementary masking consistently across marginal strata and joint cells.
+    strata_masked_stage: dict[str, tuple[list[dict], list[int | str], list[int | str], list[int | str], list[int | str]]] = {}
+    for cname, rows_raw in strata_raw_by_covariate.items():
+        s_masked, s_small = _mask_partition_counts([r["source_n"] for r in rows_raw])
+        t_masked, t_small = _mask_partition_counts([r["target_n"] for r in rows_raw])
+        a1_masked, a0_masked, arm_small = _apply_arm_small_cell_masking(
+            s_masked,
+            [r["source_treated_n"] for r in rows_raw],
+            [r["source_control_n"] for r in rows_raw],
+        )
+        if s_small or arm_small:
+            source_small_cell_masked = True
+        if t_small:
+            target_small_cell_masked = True
+        strata_masked_stage[cname] = (rows_raw, s_masked, a1_masked, a0_masked, t_masked)
+
+    joint_cells: list[dict] = []
+    joint_masked_tgt_levels: dict[str, set[str]] = {}
+    joint_masked_src_levels: dict[str, set[str]] = {}
+    if joint_cells_raw:
+        js_masked, js_small = _mask_partition_counts([r["source_n"] for r in joint_cells_raw])
+        jt_masked, jt_small = _mask_partition_counts([r["target_n"] for r in joint_cells_raw])
+        ja1_masked, ja0_masked, jarm_small = _apply_arm_small_cell_masking(
+            js_masked,
+            [r["source_treated_n"] for r in joint_cells_raw],
+            [r["source_control_n"] for r in joint_cells_raw],
+        )
+        if js_small or jarm_small:
+            source_small_cell_masked = True
+        if jt_small:
+            target_small_cell_masked = True
+        for idx, row in enumerate(joint_cells_raw):
+            if isinstance(jt_masked[idx], str):
+                for cname, lvl in row["subgroup"].items():
+                    joint_masked_tgt_levels.setdefault(cname, set()).add(lvl)
+            if isinstance(js_masked[idx], str) or isinstance(ja1_masked[idx], str) or isinstance(ja0_masked[idx], str):
+                for cname, lvl in row["subgroup"].items():
+                    joint_masked_src_levels.setdefault(cname, set()).add(lvl)
+        for idx, row in enumerate(joint_cells_raw[:MAX_DISPLAY_JOINT_CELLS]):
+            joint_cells.append(
+                {
+                    "subgroup": row["subgroup"],
+                    "label": row["label"],
+                    "source_n": js_masked[idx],
+                    "source_treated_n": ja1_masked[idx],
+                    "source_control_n": ja0_masked[idx],
+                    "target_n": jt_masked[idx],
+                    "overlap_ok": row["overlap_ok"],
+                }
+            )
+
+    # Check if any missing_reference_subgroups entry itself triggers small-cell masking.
+    for item in missing_subgroups_raw:
+        if 1 <= item["target_n"] < SMALL_CELL_THRESHOLD:
+            target_small_cell_masked = True
+        if (
+            1 <= item["source_n"] < SMALL_CELL_THRESHOLD
+            or 1 <= item["source_treated_n"] < SMALL_CELL_THRESHOLD
+            or 1 <= item["source_control_n"] < SMALL_CELL_THRESHOLD
+        ):
+            source_small_cell_masked = True
+
+    # Finalize strata_by_covariate with side-consistent proportion suppression & joint-to-marginal protection.
+    strata_by_covariate: dict[str, list[dict]] = {}
+    for cname, (rows_raw, s_masked, a1_masked, a0_masked, t_masked) in strata_masked_stage.items():
+        jm_t = joint_masked_tgt_levels.get(cname, set())
+        jm_s = joint_masked_src_levels.get(cname, set())
+        final_rows: list[dict] = []
+        for idx, row in enumerate(rows_raw):
+            lvl = row["level"]
+            s_val = COMPLEMENTARY_MASK if (lvl in jm_s and isinstance(s_masked[idx], int) and s_masked[idx] >= SMALL_CELL_THRESHOLD) else s_masked[idx]
+            a1_val = COMPLEMENTARY_MASK if (lvl in jm_s and isinstance(a1_masked[idx], int) and a1_masked[idx] >= SMALL_CELL_THRESHOLD) else a1_masked[idx]
+            a0_val = COMPLEMENTARY_MASK if (lvl in jm_s and isinstance(a0_masked[idx], int) and a0_masked[idx] >= SMALL_CELL_THRESHOLD) else a0_masked[idx]
+            t_val = COMPLEMENTARY_MASK if (lvl in jm_t and isinstance(t_masked[idx], int) and t_masked[idx] >= SMALL_CELL_THRESHOLD) else t_masked[idx]
+            s_prop = None if (source_small_cell_masked or isinstance(s_val, str)) else round(row["source_n"] / n1, 6)
+            t_prop = None if (target_small_cell_masked or isinstance(t_val, str)) else round(row["target_n"] / n0, 6)
+            final_rows.append(
+                {
+                    "level": lvl,
+                    "source_n": s_val,
+                    "source_proportion": s_prop,
+                    "source_treated_n": a1_val,
+                    "source_control_n": a0_val,
+                    "target_n": t_val,
+                    "target_proportion": t_prop,
+                    "overlap_ok": row["overlap_ok"],
+                }
+            )
+        strata_by_covariate[cname] = final_rows
+
+    # Finalize missing_reference_subgroups: ALWAYS preserve exact 0 for source_n/arms, mask 1..4 cleanly.
+    missing_subgroups: list[dict] = []
+    for item in missing_subgroups_raw:
+        t_raw = item["target_n"]
+        s_raw = item["source_n"]
+        a1_raw = item["source_treated_n"]
+        a0_raw = item["source_control_n"]
+        entry = {
+            **item,
+            "target_n": _mask_single_count(t_raw),
+            "target_proportion": None if (target_small_cell_masked or 1 <= t_raw < SMALL_CELL_THRESHOLD) else round(t_raw / n0, 6),
+            "source_n": _mask_single_count(s_raw),
+            "source_treated_n": _mask_single_count(a1_raw),
+            "source_control_n": _mask_single_count(a0_raw),
+        }
+        missing_subgroups.append(entry)
+
+    masking_info = {
+        "applied": bool(source_small_cell_masked or target_small_cell_masked),
+        "threshold": SMALL_CELL_THRESHOLD,
+        "source_masked": bool(source_small_cell_masked),
+        "target_masked": bool(target_small_cell_masked),
+    }
     overlap_diag = {
         "strata_by_covariate": strata_by_covariate,
         "continuous_support": continuous_support,
         "joint_discrete_cells": joint_cells,
+        "joint_cells_evaluated": joint_cells_evaluated,
+        "joint_cells_missing_count": joint_cells_missing_count,
+        "joint_discrete_cells_truncated": joint_cells_evaluated > MAX_DISPLAY_JOINT_CELLS,
     }
-    return missing_subgroups, overlap_diag
+    return missing_subgroups, overlap_diag, masking_info
 
 
 def _build_design_matrices(
@@ -1242,17 +1437,21 @@ def analyze_transportability(
     warning_card = _dual_exchangeability_warning(target_sampling_design)
 
     # Step 1: Exact overlap & positivity check BEFORE any weighting or effect estimation!
-    missing_subgroups, overlap_diag = _check_overlap_and_positivity(src_clean, tgt_clean, cov_specs)
+    missing_subgroups, overlap_diag, masking_info = _check_overlap_and_positivity(src_clean, tgt_clean, cov_specs)
+    src_masked = masking_info["source_masked"]
+    tgt_masked = masking_info["target_masked"]
+    any_small_masked = masking_info["applied"]
 
     base_diagnostics = {
         "data_mode": "synthetic_only",
         "outcome_horizon_days": float(protocol["outcome_horizon_days"]),
         "sample_sizes": {
-            "source_n": n1,
-            "source_treated_n": n1_a1,
-            "source_control_n": n1_a0,
-            "target_n": n0,
+            "source_n": COMPLEMENTARY_MASK if src_masked else n1,
+            "source_treated_n": COMPLEMENTARY_MASK if src_masked else n1_a1,
+            "source_control_n": COMPLEMENTARY_MASK if src_masked else n1_a0,
+            "target_n": COMPLEMENTARY_MASK if tgt_masked else n0,
         },
+        "small_cell_masking": masking_info,
         "protocol_gates": {
             "min_ess_transport": min_ess_gate,
             "max_transport_weight": max_weight_gate,
@@ -1358,42 +1557,73 @@ def analyze_transportability(
                 lvl_map.setdefault(_canonical_level(r[cname]), []).append(float(wval))
             stratum_weights[cname] = {lvl: round(float(np.mean(vals)), 6) for lvl, vals in sorted(lvl_map.items())}
 
-    weight_diag = {
-        "ess_transport": round(ess_transport, 6),
-        "ess_transport_ratio": round(ess_ratio, 6),
-        "min_ess_transport_threshold": min_ess_gate,
-        "max_transport_weight_observed": round(max_w, 6),
-        "raw_odds_weight_max": round(float(np.max(raw_odds_w)), 6),
-        "max_transport_weight_threshold": max_weight_gate,
-        "min_transport_weight_observed": round(min_w, 6),
-        "mean_transport_weight": round(mean_w, 6),
-        "p95_transport_weight": round(q95_w, 6),
-        "p99_transport_weight": round(q99_w, 6),
-        "min_sampling_propensity_source": round(float(np.min(point["p_s_src"])), 8),
-        "max_sampling_propensity_source": round(float(np.max(point["p_s_src"])), 8),
-        "min_source_treatment_propensity": round(float(np.min(point["e_hat"])), 8),
-        "max_source_treatment_propensity": round(float(np.max(point["e_hat"])), 8),
-        "stratum_weights": stratum_weights,
-    }
+    if any_small_masked:
+        weight_diag = {
+            "small_cell_masked": True,
+            "ess_transport": None,
+            "ess_transport_ratio": None,
+            "min_ess_transport_threshold": min_ess_gate,
+            "max_transport_weight_observed": None,
+            "raw_odds_weight_max": None,
+            "max_transport_weight_threshold": max_weight_gate,
+            "min_transport_weight_observed": None,
+            "mean_transport_weight": None,
+            "p95_transport_weight": None,
+            "p99_transport_weight": None,
+            "min_sampling_propensity_source": None,
+            "max_sampling_propensity_source": None,
+            "min_source_treatment_propensity": None,
+            "max_source_treatment_propensity": None,
+            "stratum_weights": {cname: {lvl: None for lvl in smap} for cname, smap in stratum_weights.items()},
+        }
+    else:
+        weight_diag = {
+            "small_cell_masked": False,
+            "ess_transport": round(ess_transport, 6),
+            "ess_transport_ratio": round(ess_ratio, 6),
+            "min_ess_transport_threshold": min_ess_gate,
+            "max_transport_weight_observed": round(max_w, 6),
+            "raw_odds_weight_max": round(float(np.max(raw_odds_w)), 6),
+            "max_transport_weight_threshold": max_weight_gate,
+            "min_transport_weight_observed": round(min_w, 6),
+            "mean_transport_weight": round(mean_w, 6),
+            "p95_transport_weight": round(q95_w, 6),
+            "p99_transport_weight": round(q99_w, 6),
+            "min_sampling_propensity_source": round(float(np.min(point["p_s_src"])), 8),
+            "max_sampling_propensity_source": round(float(np.max(point["p_s_src"])), 8),
+            "min_source_treatment_propensity": round(float(np.min(point["e_hat"])), 8),
+            "max_source_treatment_propensity": round(float(np.max(point["e_hat"])), 8),
+            "stratum_weights": stratum_weights,
+        }
     covariate_balance = _compute_source_target_smd(X_src, X_tgt, w_iosw, feature_names)
+    if any_small_masked:
+        for row in covariate_balance:
+            row["small_cell_masked"] = True
+            if src_masked:
+                row["source_unweighted_mean"] = None
+            if tgt_masked:
+                row["target_mean"] = None
+                row["source_iosw_weighted_mean"] = None
+            row["abs_smd_unweighted"] = None
+            row["abs_smd_iosw_weighted"] = None
 
     gate_failures: list[dict] = []
     ess_ok = ess_transport >= min_ess_gate
     weight_ok = max_w <= max_weight_gate
     if not ess_ok:
-        gate_failures.append(
-            {
-                "code": "TRANSPORT_ESS_BELOW_MIN",
-                "detail": f"Kish ESS_transport={ess_transport:.3f} 低于协议预设下限 min_ess_transport={min_ess_gate:.3f}",
-            }
+        detail = (
+            f"Kish ESS_transport 低于协议预设下限 min_ess_transport={min_ess_gate:.3f}（存在 <5 小单元格，精确值已遮蔽）"
+            if any_small_masked
+            else f"Kish ESS_transport={ess_transport:.3f} 低于协议预设下限 min_ess_transport={min_ess_gate:.3f}"
         )
+        gate_failures.append({"code": "TRANSPORT_ESS_BELOW_MIN", "detail": detail})
     if not weight_ok:
-        gate_failures.append(
-            {
-                "code": "TRANSPORT_WEIGHT_EXCEEDS_MAX",
-                "detail": f"最大迁移权重 max(w_IOSW)={max_w:.6f} 超过协议预设上限 max_transport_weight={max_weight_gate:.6f}",
-            }
+        detail = (
+            f"最大迁移权重超过协议预设上限 max_transport_weight={max_weight_gate:.6f}（存在 <5 小单元格，精确值已遮蔽）"
+            if any_small_masked
+            else f"最大迁移权重 max(w_IOSW)={max_w:.6f} 超过协议预设上限 max_transport_weight={max_weight_gate:.6f}"
         )
+        gate_failures.append({"code": "TRANSPORT_WEIGHT_EXCEEDS_MAX", "detail": detail})
 
     if gate_failures:
         diagnostics = _safe_public(
@@ -1684,6 +1914,26 @@ def render_transportability_svg(result: dict) -> str:
     return _safe_public("".join(parts))
 
 
+def _fmt_masked_count(value: object) -> str:
+    if value == COMPLEMENTARY_MASK:
+        return "已互补遮蔽"
+    if value == SMALL_CELL_MASK:
+        return "&lt;5"
+    return html.escape(str(value))
+
+
+def _fmt_masked_prop(value: object, digits: int = 3) -> str:
+    if value is None:
+        return "已遮蔽"
+    return f"{float(value):.{digits}f}"
+
+
+def _fmt_masked_float(value: object, digits: int = 4) -> str:
+    if value is None:
+        return "已遮蔽"
+    return f"{float(value):.{digits}f}"
+
+
 def render_transportability_report(result: dict | None, diagnostics: dict | None = None) -> str:
     """Render standalone offline zero-CDN Chinese HTML report (passed or fail-closed blocked)."""
     if result is None and diagnostics is None:
@@ -1699,6 +1949,7 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
     sampling_notice = str(diag["sampling_design_notice"])
     sizes = diag["sample_sizes"]
     gates = diag["protocol_gates"]
+    mask_meta = diag.get("small_cell_masking") or {"applied": False}
 
     red_box = (
         '<section id="dual-exchangeability-warning" style="border:2px solid #b91c1c;background:#fef2f2;color:#7f1d1d;padding:14px 16px;margin:16px 0;border-radius:6px">'
@@ -1727,8 +1978,8 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
             overlap_rows_html.append(
                 "<tr>"
                 f"<td>{html.escape(cname)}={html.escape(str(st['level']))}</td>"
-                f"<td>{st['source_n']} ({st['source_proportion']:.3f}; A=1:{st['source_treated_n']}, A=0:{st['source_control_n']})</td>"
-                f"<td>{st['target_n']} ({st['target_proportion']:.3f})</td>"
+                f"<td>{_fmt_masked_count(st['source_n'])} ({_fmt_masked_prop(st['source_proportion'])}; A=1:{_fmt_masked_count(st['source_treated_n'])}, A=0:{_fmt_masked_count(st['source_control_n'])})</td>"
+                f"<td>{_fmt_masked_count(st['target_n'])} ({_fmt_masked_prop(st['target_proportion'])})</td>"
                 f"<td>{html.escape(badge)}</td>"
                 "</tr>"
             )
@@ -1738,16 +1989,22 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
             "<tr>"
             f"<td>{html.escape(cname)}（连续）</td>"
             f"<td>[{cinfo['source_range'][0]}, {cinfo['source_range'][1]}]</td>"
-            f"<td>[{cinfo['target_range'][0]}, {cinfo['target_range'][1]}]（越界 {cinfo['target_outside_source_n']} 人）</td>"
+            f"<td>[{cinfo['target_range'][0]}, {cinfo['target_range'][1]}]（越界 {_fmt_masked_count(cinfo['target_outside_source_n'])} 人）</td>"
             f"<td>{html.escape(badge)}</td>"
             "</tr>"
         )
+    mask_notice_html = (
+        "<p><strong>小单元格保护：</strong>存在 1–4 人的非零单元格，已对主单元格（&lt;5）、互补单元格及可反推的样本总数、比例与权重明细同步遮蔽；精确零值（0）保留用于零重叠门禁说明。</p>"
+        if mask_meta.get("applied")
+        else ""
+    )
     overlap_section = (
         '<section id="overlap-diagnostics"><h2>源–目标协变量正性重叠诊断</h2>'
-        f"<p>源样本 S=1（N={sizes['source_n']}，A=1:{sizes['source_treated_n']}，A=0:{sizes['source_control_n']}）"
-        f" vs 目标样本 S=0（N={sizes['target_n']}）；协议门禁："
+        f"<p>源样本 S=1（N={_fmt_masked_count(sizes['source_n'])}，A=1:{_fmt_masked_count(sizes['source_treated_n'])}，A=0:{_fmt_masked_count(sizes['source_control_n'])}）"
+        f" vs 目标样本 S=0（N={_fmt_masked_count(sizes['target_n'])}）；协议门禁："
         f"<code>min_ess_transport={gates['min_ess_transport']:g}</code>，"
         f"<code>max_transport_weight={gates['max_transport_weight']:g}</code>。</p>"
+        f"{mask_notice_html}"
         "<table><thead><tr><th>协变量 / 亚群</th><th>源样本 S=1 分布</th><th>目标样本 S=0 分布</th><th>重叠状态</th></tr></thead>"
         f"<tbody>{''.join(overlap_rows_html)}</tbody></table></section>"
     )
@@ -1766,8 +2023,8 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
                 "<tr>"
                 f"<td><code>{html.escape(str(m['label']))}</code></td>"
                 f"<td>{html.escape(str(m['scope']))}</td>"
-                f"<td>{m['target_n']} ({m['target_proportion']:.3f})</td>"
-                f"<td>{m['source_n']} (A=1:{m['source_treated_n']}, A=0:{m['source_control_n']})</td>"
+                f"<td>{_fmt_masked_count(m['target_n'])} ({_fmt_masked_prop(m['target_proportion'])})</td>"
+                f"<td>{_fmt_masked_count(m['source_n'])} (A=1:{_fmt_masked_count(m['source_treated_n'])}, A=0:{_fmt_masked_count(m['source_control_n'])})</td>"
                 f"<td><code>{html.escape(str(m['reason']))}</code></td>"
                 "</tr>"
                 for m in missing_list
@@ -1780,11 +2037,17 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
         wdiag = diag.get("weight_diagnostics")
         weight_block = ""
         if isinstance(wdiag, dict):
-            weight_block = (
-                "<h3>权重与有效样本量诊断</h3>"
-                f"<p>Kish <code>ESS_transport = {wdiag['ess_transport']:.3f}</code>（协议下限 {wdiag['min_ess_transport_threshold']:g}）；"
-                f"<code>max(w_IOSW) = {wdiag['max_transport_weight_observed']:.6f}</code>（协议上限 {wdiag['max_transport_weight_threshold']:g}）。</p>"
-            )
+            if wdiag.get("small_cell_masked"):
+                weight_block = (
+                    "<h3>权重与有效样本量诊断</h3>"
+                    f"<p>Kish <code>ESS_transport</code> 与 <code>max(w_IOSW)</code> 精确值因小单元格保护已遮蔽（协议下限 {wdiag['min_ess_transport_threshold']:g}；上限 {wdiag['max_transport_weight_threshold']:g}）。</p>"
+                )
+            else:
+                weight_block = (
+                    "<h3>权重与有效样本量诊断</h3>"
+                    f"<p>Kish <code>ESS_transport = {wdiag['ess_transport']:.3f}</code>（协议下限 {wdiag['min_ess_transport_threshold']:g}）；"
+                    f"<code>max(w_IOSW) = {wdiag['max_transport_weight_observed']:.6f}</code>（协议上限 {wdiag['max_transport_weight_threshold']:g}）。</p>"
+                )
         main_section = (
             '<section id="transport-blocked" style="border:2px solid #dc2626;background:#fff5f5;padding:14px 16px;margin:16px 0;border-radius:6px">'
             f'<h2 style="color:#991b1b">可迁移性门禁阻断（<code>{err_code}</code> · exit 3）</h2>'
@@ -1816,30 +2079,41 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
         smd_rows_html = "".join(
             "<tr>"
             f"<td><code>{html.escape(str(r['feature']))}</code></td>"
-            f"<td>{r['source_unweighted_mean']:.4f}</td>"
-            f"<td>{r['source_iosw_weighted_mean']:.4f}</td>"
-            f"<td>{r['target_mean']:.4f}</td>"
-            f"<td>{r['abs_smd_unweighted']:.4f}</td>"
-            f"<td>{r['abs_smd_iosw_weighted']:.4f}</td>"
+            f"<td>{_fmt_masked_float(r['source_unweighted_mean'])}</td>"
+            f"<td>{_fmt_masked_float(r['source_iosw_weighted_mean'])}</td>"
+            f"<td>{_fmt_masked_float(r['target_mean'])}</td>"
+            f"<td>{_fmt_masked_float(r['abs_smd_unweighted'])}</td>"
+            f"<td>{_fmt_masked_float(r['abs_smd_iosw_weighted'])}</td>"
             "</tr>"
             for r in diag.get("covariate_balance", [])
         )
         stratum_w_parts = []
         for cname, smap in sorted(wdiag.get("stratum_weights", {}).items()):
-            pairs = "，".join(f"{cname}={k}: {v:.6f}" for k, v in sorted(smap.items()))
+            pairs = "，".join(
+                f"{cname}={k}: {'已遮蔽' if v is None else f'{v:.6f}'}" for k, v in sorted(smap.items())
+            )
             stratum_w_parts.append(pairs)
         stratum_w_line = (
             f"<p><strong>分层 IOSW 权重：</strong>{html.escape('；'.join(stratum_w_parts))}</p>"
             if stratum_w_parts
             else ""
         )
+        if wdiag.get("small_cell_masked"):
+            weight_summary_p = (
+                f"<p>Kish <code>ESS_transport</code> 与 <code>max(w_IOSW)</code> 均已通过协议门禁（&ge; {wdiag['min_ess_transport_threshold']:g} / &le; {wdiag['max_transport_weight_threshold']:g}；因存在 &lt;5 小单元格，精确权重与 ESS 数值已遮蔽）；"
+                f"三外推估计器最大 RD 差异 <code>{result['estimator_agreement']['max_abs_rd_divergence']:.6f}</code>。</p>"
+            )
+        else:
+            weight_summary_p = (
+                f"<p>Kish <code>ESS_transport = {wdiag['ess_transport']:.3f}</code>（占比 {wdiag['ess_transport_ratio']:.3f}，门禁 &ge; {wdiag['min_ess_transport_threshold']:g}）；"
+                f"<code>max(w_IOSW) = {wdiag['max_transport_weight_observed']:.6f}</code>（门禁 &le; {wdiag['max_transport_weight_threshold']:g}）；"
+                f"三外推估计器最大 RD 差异 <code>{result['estimator_agreement']['max_abs_rd_divergence']:.6f}</code>。</p>"
+            )
         svg_markup = render_transportability_svg(result)
         main_section = (
             '<section id="transport-estimates">'
             f'<h2>四估计并排对照（{html.escape(scope_label)}）</h2>'
-            f"<p>Kish <code>ESS_transport = {wdiag['ess_transport']:.3f}</code>（占比 {wdiag['ess_transport_ratio']:.3f}，门禁 &ge; {wdiag['min_ess_transport_threshold']:g}）；"
-            f"<code>max(w_IOSW) = {wdiag['max_transport_weight_observed']:.6f}</code>（门禁 &le; {wdiag['max_transport_weight_threshold']:g}）；"
-            f"三外推估计器最大 RD 差异 <code>{result['estimator_agreement']['max_abs_rd_divergence']:.6f}</code>。</p>"
+            f"{weight_summary_p}"
             f"{stratum_w_line}"
             "<table><thead><tr><th>估计器</th><th>治疗组风险</th><th>对照组风险</th><th>风险差 RD</th><th>95% Bootstrap CI</th><th>风险比 RR</th></tr></thead>"
             f"<tbody>{''.join(est_rows_html)}</tbody></table>"

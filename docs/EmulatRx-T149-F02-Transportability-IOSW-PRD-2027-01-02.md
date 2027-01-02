@@ -52,9 +52,9 @@
 | 入口 | 命令 / 路由 / 工具 | 安全与失败关闭契约 |
 | --- | --- | --- |
 | CLI (`emulatrx_tte.cli` / `__main__`) | `validate-transportability-protocol --protocol <json>`；`synth-transportability --protocol <json> --out <dir>`；`transportability`（别名 `transport-iosw`）`--protocol <json> --out <dir> [--source-cohort <csv>] [--target-cohort <csv>]` | 静态违规/非合成/post-$t_0$/缺门禁/`OUTPUT_EXISTS` → `exit 2` 零写盘；正性或 ESS/权重阻断 → `exit 3` 仅诊断与红灯报告。 |
-| REST / Web | `POST /api/v1/tte/transportability/run-synthetic`（强制 `_check_same_origin` CSRF 校验，跨源返回 `403 ORIGIN_MISMATCH`）；通用 `/runs/{run_id}`、`/report`、`/executive-dossier`、`/artifacts/{name}`、`/api/runs/{run_id}/manifest` | 绑定租户鉴权；非合成 `403`；协议/post-$t_0$/缺门禁/逐行键 `422`；门禁阻断 `409`；回滚关闭 `503`；Scope-A 清单零逐行数据导出。 |
-| MCP (HTTP & stdio) | 规范工具 `run_transportability_iosw`（注册于 `emulatrx_tte/mcp_server.py` 与 `emulatrx_preview/mcp_tools.py`）；只读资源 `emulatrx://schemas/tte-transportability-v1` | 与 REST 共用 `synthetic_only` 边界、租户锁、`isolation_guard` 卷核验及独立回滚开关。 |
-| 回滚开关 | `EMULATRX_ENABLE_TRANSPORTABILITY=0`（默认 `1`，严格布尔解析） | 即时关闭 CLI（`exit 2`）、REST（`HTTP 503`）、MCP 工具及已有运行/报告/工件读取（`TRANSPORTABILITY_DISABLED`）。 |
+| REST / Web | `POST /api/v1/tte/transportability/run-synthetic`（强制 `_check_same_origin` CSRF 校验，跨源返回 `403 ORIGIN_MISMATCH`）；专用只读路由 `GET /api/v1/tte/transportability/runs/{run_id}`（及 `/report`、`/manifest`、`/artifacts/{name}`）；通用多态路由 `/runs/{run_id}`、`/report`、`/executive-dossier`、`/artifacts/{name}`、`/api/runs/{run_id}/manifest` | 绑定租户鉴权；非合成 `403`；协议/post-$t_0$/缺门禁/逐行键 `422`；门禁阻断 `409`；回滚关闭 `503`（专用路由与 `transportability_*` 工件名在校验 `run_id` 前即拦截，共享多态 `run_id` 路由按 `kind` 隔离以避免误伤非迁移性运行）；Scope-A 清单零逐行数据导出。 |
+| MCP (HTTP & stdio) | 规范工具 `run_transportability_iosw`（注册于 `emulatrx_tte/mcp_server.py` 与 `emulatrx_preview/mcp_tools.py`）；只读资源 `emulatrx://schemas/tte-transportability-v1` | 与 REST 共用 `synthetic_only` 边界、租户锁、`isolation_guard` 卷核验及独立回滚开关（`export_tte_artifact`/`read_tte_artifact` 对 `transportability_*` 工件名在 `run_id` 解析前拦截；通用多态读取按 `kind` 隔离）。 |
+| 回滚开关 | `EMULATRX_ENABLE_TRANSPORTABILITY=0`（默认 `1`，严格布尔解析） | 即时关闭所有可迁移性 CLI 子命令（在读文件前 `exit 2`）、专用 REST POST/GET 路由与 `transportability_*` 工件读取（在解析请求体或 `run_id` 前 `HTTP 503`）、MCP 工具及已有 `transportability_iosw` 运行读取（`TRANSPORTABILITY_DISABLED`），同时不影响非迁移性运行正常读取。 |
 
 ## 4. 原子 Feature List 与验收矩阵（`SYN-TRN-01..04`）
 

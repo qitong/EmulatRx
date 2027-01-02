@@ -451,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
             from .exposure_misclassification_qba import run_exposure_misclassification_qba
             result, exit_code = run_exposure_misclassification_qba(args.protocol, args.out), 0
         elif args.command == "validate-transportability-protocol":
-            from .transportability import validate_transportability_protocol
+            from .transportability import assert_transportability_enabled, validate_transportability_protocol
+            assert_transportability_enabled()
             _, protocol = read_strict_json(args.protocol)
             validate_transportability_protocol(protocol)
             result, exit_code = {"status": "valid", "data_mode": "synthetic_only"}, 0

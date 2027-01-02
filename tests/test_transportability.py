@@ -542,6 +542,401 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
             self.assertIn("test_transportability.py", inv["patterns"])
             self.assertTrue(any(tid.startswith("test_transportability.") for tid in inv["test_ids"]))
 
+    def test_r1_blocking_1_joint_zero_overlap_above_256_target_cells(self) -> None:
+        """Exact Round-1 Blocking #1 reproducer: 3x7 categorical design (343 > 256 target cells), source missing (6,6,6)."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["effect_modifier_covariates"] = [
+            {"name": "C1", "type": "categorical", "assessed_day_offset": 0},
+            {"name": "C2", "type": "categorical", "assessed_day_offset": 0},
+            {"name": "C3", "type": "categorical", "assessed_day_offset": 0},
+        ]
+        proto["bootstrap_iterations"] = 20
+
+        source_rows: list[dict] = []
+        target_rows: list[dict] = []
+        src_idx = 0
+        tgt_idx = 0
+        for c1 in range(7):
+            for c2 in range(7):
+                for c3 in range(7):
+                    tgt_idx += 1
+                    target_rows.append(
+                        {
+                            "synthetic_case_id": f"SYN-S0-{tgt_idx:04d}",
+                            "C1": str(c1),
+                            "C2": str(c2),
+                            "C3": str(c3),
+                        }
+                    )
+                    if (c1, c2, c3) == (6, 6, 6):
+                        continue
+                    for arm in (0, 1):
+                        src_idx += 1
+                        source_rows.append(
+                            {
+                                "synthetic_case_id": f"SYN-S1-{src_idx:04d}",
+                                "treatment": arm,
+                                "outcome": (src_idx + arm) % 2,
+                                "C1": str(c1),
+                                "C2": str(c2),
+                                "C3": str(c3),
+                            }
+                        )
+
+        with self.assertRaises(GateBlockedError) as cm:
+            analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+        self.assertEqual(cm.exception.code, "TRANSPORT_POSITIVITY_VIOLATION")
+        diag = cm.exception.diagnostics
+        self.assertFalse(diag["positivity_ok"])
+        self.assertFalse(diag["transported_estimates_emitted"])
+        self.assertFalse(diag["auto_trimming_applied"])
+        self.assertEqual(diag["overlap_diagnostics"]["joint_cells_evaluated"], 343)
+        self.assertEqual(diag["overlap_diagnostics"]["joint_cells_missing_count"], 1)
+        self.assertEqual(len(diag["missing_reference_subgroups"]), 1)
+        missing = diag["missing_reference_subgroups"][0]
+        self.assertEqual(missing["scope"], "joint")
+        self.assertEqual(missing["subgroup"], {"C1": "6", "C2": "6", "C3": "6"})
+        self.assertEqual(missing["source_n"], 0)
+        self.assertEqual(missing["source_treated_n"], 0)
+        self.assertEqual(missing["source_control_n"], 0)
+        self.assertEqual(missing["reason"], "ZERO_SOURCE_SUPPORT")
+        self.assertEqual(missing["target_n"], "<5")
+        self.assertIsNone(missing["target_proportion"])
+
+        # Verify CLI also fails closed with exit 3 and emits zero estimate artifacts.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_path = root / "proto_343.json"
+            s_path = root / "src_343.csv"
+            t_path = root / "tgt_343.csv"
+            out_dir = root / "out_343"
+            p_path.write_bytes(json_bytes(proto))
+            s_lines = ["synthetic_case_id,treatment,outcome,C1,C2,C3"] + [
+                f"{r['synthetic_case_id']},{r['treatment']},{r['outcome']},{r['C1']},{r['C2']},{r['C3']}"
+                for r in source_rows
+            ]
+            t_lines = ["synthetic_case_id,C1,C2,C3"] + [
+                f"{r['synthetic_case_id']},{r['C1']},{r['C2']},{r['C3']}"
+                for r in target_rows
+            ]
+            s_path.write_text("\n".join(s_lines) + "\n", encoding="utf-8")
+            t_path.write_text("\n".join(t_lines) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "emulatrx_tte", "transportability",
+                    "--protocol", str(p_path),
+                    "--source-cohort", str(s_path),
+                    "--target-cohort", str(t_path),
+                    "--out", str(out_dir),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["error_code"], "TRANSPORT_POSITIVITY_VIOLATION")
+            self.assertFalse((out_dir / "transportability_estimates.json").exists())
+            self.assertFalse((out_dir / "transportability_comparison.svg").exists())
+
+    def test_r1_blocking_2_early_rollback_before_io_and_run_id_probing(self) -> None:
+        """Round-1 Blocking #2: early rollback on dedicated/artifact/CLI paths + kind-gated isolation for unrelated runs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_proto = root / "does-not-exist.json"
+            off_env = {**os.environ, "EMULATRX_ENABLE_TRANSPORTABILITY": "0"}
+
+            # 1. CLI validate/synth/transportability with nonexistent file -> exit 2 TRANSPORTABILITY_DISABLED (not INPUT_IO_ERROR)
+            for cmd in (
+                [sys.executable, "-m", "emulatrx_tte", "validate-transportability-protocol", "--protocol", str(missing_proto)],
+                [sys.executable, "-m", "emulatrx_tte", "synth-transportability", "--protocol", str(missing_proto), "--out", str(root / "o1")],
+                [sys.executable, "-m", "emulatrx_tte", "transportability", "--protocol", str(missing_proto), "--out", str(root / "o2")],
+            ):
+                with self.subTest(cmd=cmd[3]):
+                    proc = subprocess.run(cmd, cwd=ROOT, env=off_env, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertEqual(json.loads(proc.stderr)["code"], "TRANSPORTABILITY_DISABLED")
+
+            # 2-4. REST + MCP: create one transportability_iosw run and one unrelated exposure_misclassification_qba run while enabled
+            (root / "web").write_text("w" * 40, encoding="utf-8")
+            (root / "mcp").write_text("m" * 40, encoding="utf-8")
+            base_env = {
+                "EMULATRX_RUNS_DIR": str(root / "runs"),
+                "EMULATRX_WEB_PASSWORD_FILE": str(root / "web"),
+                "EMULATRX_MCP_TOKEN_FILE": str(root / "mcp"),
+                "EMULATRX_ALLOWED_HOSTS": "testserver",
+                "EMULATRX_CODE_COMMIT": "c" * 40,
+                "EMULATRX_CODE_DIRTY": "false",
+                "EMULATRX_ENABLE_TRANSPORTABILITY": "1",
+                "EMULATRX_ENABLE_EXPOSURE_MISCLASSIFICATION_QBA": "1",
+            }
+            exp_qba_proto = json.loads(
+                (ROOT / "examples/tte_exposure_misclassification_v1.json").read_text(encoding="utf-8")
+            )
+            with patch.dict(os.environ, base_env):
+                from emulatrx_preview import app
+
+                service = importlib.reload(app)
+                web_auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
+                mcp_auth = {"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"}
+                with TestClient(service.app) as client:
+                    fast_proto = copy.deepcopy(EXAMPLE)
+                    fast_proto["bootstrap_iterations"] = 20
+                    trn_resp = client.post(
+                        "/api/v1/tte/transportability/run-synthetic",
+                        headers={**web_auth, "Origin": "http://testserver"},
+                        json={"protocol": fast_proto},
+                    )
+                    self.assertEqual(trn_resp.status_code, 200, trn_resp.text)
+                    trn_id = trn_resp.json()["run_id"]
+
+                    qba_resp = client.post(
+                        "/api/v1/tte/exposure-misclassification-qba",
+                        headers=web_auth,
+                        json={"protocol": exp_qba_proto},
+                    )
+                    self.assertEqual(qba_resp.status_code, 200, qba_resp.text)
+                    qba_id = qba_resp.json()["run_id"]
+
+                    # While enabled: dedicated transportability GET routes succeed for transportability runs and 404 for other kinds
+                    for path in (
+                        f"/api/v1/tte/transportability/runs/{trn_id}",
+                        f"/api/v1/tte/transportability/runs/{trn_id}/report",
+                        f"/api/v1/tte/transportability/runs/{trn_id}/manifest",
+                        f"/api/v1/tte/transportability/runs/{trn_id}/artifacts/transportability_estimates.json",
+                    ):
+                        with self.subTest(enabled_dedicated=path):
+                            ok = client.get(path, headers=web_auth)
+                            self.assertEqual(ok.status_code, 200, (path, ok.text))
+                    for cross_kind in (
+                        f"/api/v1/tte/transportability/runs/{qba_id}",
+                        f"/api/v1/tte/transportability/runs/{qba_id}/report",
+                        f"/api/v1/tte/transportability/runs/{qba_id}/manifest",
+                        f"/api/v1/tte/transportability/runs/{qba_id}/artifacts/exposure_misclassification_qba.json",
+                    ):
+                        with self.subTest(cross_kind_dedicated=cross_kind):
+                            nf = client.get(cross_kind, headers=web_auth)
+                            self.assertEqual(nf.status_code, 404, (cross_kind, nf.text))
+
+                    # Now disable transportability only (EMULATRX_ENABLE_TRANSPORTABILITY=0)
+                    with patch.dict(os.environ, {"EMULATRX_ENABLE_TRANSPORTABILITY": "0"}):
+                        # 2. Dedicated POST (malformed JSON) & dedicated GET routes (malformed + nonexistent run_id) -> 503 BEFORE probing
+                        post_bad = client.post(
+                            "/api/v1/tte/transportability/run-synthetic",
+                            headers={**web_auth, "Origin": "http://testserver", "Content-Type": "application/json"},
+                            content=b"{not-valid-json",
+                        )
+                        self.assertEqual((post_bad.status_code, post_bad.json()["code"]), (503, "TRANSPORTABILITY_DISABLED"))
+
+                        for path in (
+                            "/api/v1/tte/transportability/runs/malformed!!id",
+                            "/api/v1/tte/transportability/runs/malformed!!id/report",
+                            "/api/v1/tte/transportability/runs/malformed!!id/manifest",
+                            "/api/v1/tte/transportability/runs/malformed!!id/artifacts/transportability_estimates.json",
+                            f"/api/v1/tte/transportability/runs/{'0' * 32}",
+                            f"/api/v1/tte/transportability/runs/{'0' * 32}/manifest",
+                            f"/api/v1/tte/transportability/runs/{trn_id}",
+                        ):
+                            with self.subTest(disabled_dedicated=path):
+                                resp = client.get(path, headers=web_auth)
+                                self.assertEqual(resp.status_code, 503, (path, resp.text))
+                                self.assertEqual(resp.json()["code"], "TRANSPORTABILITY_DISABLED")
+
+                        # 3. Shared REST & MCP artifact reads for transportability_* names -> 503 / TRANSPORTABILITY_DISABLED BEFORE run_id probing
+                        for path in (
+                            "/runs/malformed!!id/artifacts/transportability_estimates.json",
+                            f"/runs/{'0' * 32}/artifacts/transportability_diagnostics.json",
+                            "/runs/malformed!!id/artifacts/transportability_report.html",
+                        ):
+                            with self.subTest(disabled_shared_artifact=path):
+                                resp = client.get(path, headers=web_auth)
+                                self.assertEqual(resp.status_code, 503, (path, resp.text))
+                                self.assertEqual(resp.json()["code"], "TRANSPORTABILITY_DISABLED")
+
+                        for tool_name, arguments in (
+                            ("run_transportability_iosw", {"protocol": {"bad": True}}),
+                            ("export_tte_artifact", {"run_id": "malformed!!id", "artifact_name": "transportability_diagnostics.json"}),
+                            ("export_tte_artifact", {"run_id": "0" * 32, "artifact_name": "transportability_estimates.json"}),
+                            ("read_tte_artifact", {"run_id": "malformed!!id", "name": "transportability_diagnostics.json"}),
+                            ("read_tte_artifact", {"run_id": "0" * 32, "name": "transportability_report.html"}),
+                        ):
+                            with self.subTest(disabled_mcp_early=tool_name, args=arguments):
+                                mcp_resp = client.post(
+                                    "/mcp",
+                                    headers=mcp_auth,
+                                    json={
+                                        "jsonrpc": "2.0",
+                                        "id": 99,
+                                        "method": "tools/call",
+                                        "params": {"name": tool_name, "arguments": arguments},
+                                    },
+                                )
+                                self.assertEqual(mcp_resp.status_code, 200)
+                                self.assertIn("TRANSPORTABILITY_DISABLED", mcp_resp.text)
+                                self.assertNotIn("RUN_NOT_FOUND", mcp_resp.text)
+                                self.assertNotIn("INVALID_RUN_ID", mcp_resp.text)
+
+                        # 4a. Shared polymorphic reads for an existing transportability_iosw run -> 503 / TRANSPORTABILITY_DISABLED
+                        for path in (
+                            f"/runs/{trn_id}",
+                            f"/runs/{trn_id}/report",
+                            f"/runs/{trn_id}/executive-dossier",
+                            f"/api/dual-runs/{trn_id}",
+                            f"/api/runs/{trn_id}/manifest",
+                        ):
+                            with self.subTest(disabled_polymorphic_trn=path):
+                                resp = client.get(path, headers=web_auth)
+                                self.assertEqual(resp.status_code, 503, (path, resp.text))
+                                self.assertEqual(resp.json()["code"], "TRANSPORTABILITY_DISABLED")
+
+                        for tool_name in (
+                            "get_tte_run_status",
+                            "get_tte_run",
+                            "get_tte_result_summary",
+                            "get_tte_artifact_manifest",
+                        ):
+                            with self.subTest(disabled_mcp_trn=tool_name):
+                                mcp_resp = client.post(
+                                    "/mcp",
+                                    headers=mcp_auth,
+                                    json={
+                                        "jsonrpc": "2.0",
+                                        "id": 100,
+                                        "method": "tools/call",
+                                        "params": {"name": tool_name, "arguments": {"run_id": trn_id}},
+                                    },
+                                )
+                                self.assertEqual(mcp_resp.status_code, 200)
+                                self.assertIn("TRANSPORTABILITY_DISABLED", mcp_resp.text)
+
+                        # 4b. Unrelated non-transportability run MUST keep working cleanly when EMULATRX_ENABLE_TRANSPORTABILITY=0
+                        for path in (
+                            f"/runs/{qba_id}",
+                            f"/runs/{qba_id}/report",
+                            f"/api/dual-runs/{qba_id}",
+                            f"/api/runs/{qba_id}/manifest",
+                            f"/runs/{qba_id}/artifacts/exposure_misclassification_qba.json",
+                        ):
+                            with self.subTest(unrelated_rest_still_works=path):
+                                resp = client.get(path, headers=web_auth)
+                                self.assertEqual(resp.status_code, 200, (path, resp.text))
+                                self.assertNotIn("TRANSPORTABILITY_DISABLED", resp.text)
+
+                        for tool_name, arguments in (
+                            ("get_tte_run_status", {"run_id": qba_id}),
+                            ("get_tte_run", {"run_id": qba_id}),
+                            ("get_tte_result_summary", {"run_id": qba_id}),
+                            ("get_tte_artifact_manifest", {"run_id": qba_id}),
+                            ("export_tte_artifact", {"run_id": qba_id, "artifact_name": "exposure_misclassification_qba.json", "mode": "json"}),
+                            ("read_tte_artifact", {"run_id": qba_id, "name": "exposure_misclassification_qba.json"}),
+                        ):
+                            with self.subTest(unrelated_mcp_still_works=tool_name):
+                                mcp_resp = client.post(
+                                    "/mcp",
+                                    headers=mcp_auth,
+                                    json={
+                                        "jsonrpc": "2.0",
+                                        "id": 101,
+                                        "method": "tools/call",
+                                        "params": {"name": tool_name, "arguments": arguments},
+                                    },
+                                )
+                                self.assertEqual(mcp_resp.status_code, 200)
+                                self.assertNotIn("TRANSPORTABILITY_DISABLED", mcp_resp.text)
+                                self.assertNotIn('"isError":true', mcp_resp.text.replace(" ", ""))
+
+    def test_r1_blocking_3_small_cell_primary_and_complementary_masking(self) -> None:
+        """Exact Round-1 Blocking #3 reproducer: 100/100 cohort with target X=1 (n=1) cannot be back-calculated."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["min_ess_transport"] = 10.0
+        proto["max_transport_weight"] = 10.0
+        proto["bootstrap_iterations"] = 20
+
+        # Source: N1=100 (X=0: 50 [A=1:25, A=0:25], X=1: 50 [A=1:25, A=0:25])
+        source_rows: list[dict] = []
+        idx = 0
+        for x_val in (0, 1):
+            for arm in (0, 1):
+                for j in range(25):
+                    idx += 1
+                    outcome = 1 if j < (8 if arm == 0 else (6 if x_val == 0 else 4)) else 0
+                    source_rows.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": outcome,
+                            "X": x_val,
+                        }
+                    )
+        # Target: N0=100 (X=0: 99, X=1: 1)
+        target_rows = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": 1 if i == 1 else 0}
+            for i in range(1, 101)
+        ]
+
+        res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+        diag = res["diagnostics"]
+        self.assertEqual(
+            diag["small_cell_masking"],
+            {"applied": True, "threshold": 5, "source_masked": False, "target_masked": True},
+        )
+        # Redundant target total suppressed so N0 - X0_n subtraction is impossible
+        self.assertEqual(diag["sample_sizes"]["target_n"], "suppressed")
+        x_strata = {row["level"]: row for row in diag["overlap_diagnostics"]["strata_by_covariate"]["X"]}
+        # Primary masking on X=1 (n=1 -> "<5") and complementary masking on X=0 (n=99 -> "suppressed")
+        self.assertEqual(x_strata["1"]["target_n"], "<5")
+        self.assertIsNone(x_strata["1"]["target_proportion"])
+        self.assertEqual(x_strata["0"]["target_n"], "suppressed")
+        self.assertIsNone(x_strata["0"]["target_proportion"])
+        # Derived covariate balance and weight diagnostics cannot invert 1/100 or 1/50
+        bal = diag["covariate_balance"][0]
+        self.assertTrue(bal["small_cell_masked"])
+        self.assertIsNone(bal["target_mean"])
+        self.assertIsNone(bal["source_iosw_weighted_mean"])
+        self.assertIsNone(bal["abs_smd_unweighted"])
+        self.assertIsNone(bal["abs_smd_iosw_weighted"])
+        wdiag = diag["weight_diagnostics"]
+        self.assertTrue(wdiag["small_cell_masked"])
+        self.assertIsNone(wdiag["ess_transport"])
+        self.assertIsNone(wdiag["min_transport_weight_observed"])
+        self.assertIsNone(wdiag["max_transport_weight_observed"])
+        self.assertIsNone(wdiag["max_sampling_propensity_source"])
+        self.assertEqual(wdiag["stratum_weights"]["X"], {"0": None, "1": None})
+
+        # Verify neither JSON nor HTML discloses 1, 99, 0.01, 0.99, 0.02, 1.98, or 0.980392
+        diag_json = json_bytes(diag).decode("utf-8")
+        html_doc = render_transportability_report(res)
+        self.assertIn("&lt;5", html_doc)
+        self.assertIn("已互补遮蔽", html_doc)
+        for forbidden_token in ('"target_n": 1', '"target_n": 99', "0.01", "0.99", "0.02", "1.98", "0.980392"):
+            self.assertNotIn(forbidden_token, diag_json, forbidden_token)
+        for forbidden_html in (">99 (", ">1 (", "N=100）；协议", "0.010", "0.990", "0.020000", "1.980000"):
+            self.assertNotIn(forbidden_html, html_doc, forbidden_html)
+
+        # Also verify exact source_n=0 is preserved in zero-overlap gate even when missing target subgroup has 1..4 subjects
+        zero_small_proto = copy.deepcopy(proto)
+        zero_small_proto["effect_modifier_covariates"] = [{"name": "X", "type": "categorical", "assessed_day_offset": 0}]
+        tgt_zero_small = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": "2" if i <= 2 else ("1" if i <= 52 else "0")}
+            for i in range(1, 101)
+        ]
+        src_cat = [{**r, "X": str(r["X"])} for r in source_rows]
+        with self.assertRaises(GateBlockedError) as cm_zs:
+            analyze_transportability(zero_small_proto, source_rows=src_cat, target_rows=tgt_zero_small)
+        self.assertEqual(cm_zs.exception.code, "TRANSPORT_POSITIVITY_VIOLATION")
+        zs_diag = cm_zs.exception.diagnostics
+        self.assertEqual(zs_diag["sample_sizes"]["target_n"], "suppressed")
+        self.assertEqual(zs_diag["missing_reference_subgroups"][0]["label"], "X=2")
+        self.assertEqual(zs_diag["missing_reference_subgroups"][0]["source_n"], 0)
+        self.assertEqual(zs_diag["missing_reference_subgroups"][0]["target_n"], "<5")
+        self.assertIsNone(zs_diag["missing_reference_subgroups"][0]["target_proportion"])
+        zs_html = render_transportability_report(None, zs_diag)
+        self.assertIn("X=2", zs_html)
+        self.assertIn("&lt;5", zs_html)
+        self.assertIn("0 (A=1:0, A=0:0)", zs_html)
+
 
 if __name__ == "__main__":
     unittest.main()

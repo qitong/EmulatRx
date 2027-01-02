@@ -5700,6 +5700,9 @@ class TTERunner:
 
     def _materialize(self, path: Path, status: dict):
         run_id = status["run_id"]
+        if status.get("kind") == "transportability_iosw":
+            from emulatrx_tte.transportability import assert_transportability_enabled
+            assert_transportability_enabled()
         if status["state"] not in ("completed", "blocked"):
             return status
 
@@ -5861,6 +5864,9 @@ class TTERunner:
             status = _status_override if isinstance(_status_override, dict) else verified_st
         else:
             status = _status_override if isinstance(_status_override, dict) else self._status(path)
+        if status.get("kind") == "transportability_iosw":
+            from emulatrx_tte.transportability import assert_transportability_enabled
+            assert_transportability_enabled()
         if status["state"] not in ("completed", "blocked"):
             return []
         kind = status.get("kind", "synthetic_tte")
@@ -6352,6 +6358,9 @@ class TTERunner:
         with self._tenant_lock(ns, shared=True):
             path = self._path(run_id)
             status = self._status(path)
+            if status.get("kind") == "transportability_iosw":
+                from emulatrx_tte.transportability import assert_transportability_enabled
+                assert_transportability_enabled()
             state = status.get("state")
             if state in ("queued", "running"):
                 raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for handback")
@@ -6420,6 +6429,9 @@ class TTERunner:
         with self._tenant_lock(ns, shared=True):
             path = self._path(run_id)
             status = self._status(path)
+            if status.get("kind") == "transportability_iosw":
+                from emulatrx_tte.transportability import assert_transportability_enabled
+                assert_transportability_enabled()
             state = status.get("state")
             if state in ("queued", "running", "adopting"):
                 return {
@@ -6478,6 +6490,10 @@ class TTERunner:
         ns = self._namespace()
         with self._tenant_lock(ns, shared=False):
             path = self._path(run_id)  # existence and namespace are checked before any ACK state
+            status = self._status(path)
+            if status.get("kind") == "transportability_iosw":
+                from emulatrx_tte.transportability import assert_transportability_enabled
+                assert_transportability_enabled()
             if not isinstance(manifest_sha256, str) or not manifest_sha256:
                 raise ContractError("INVALID_MANIFEST_SHA256", "[INVALID_MANIFEST_SHA256] manifest_sha256 must be a non-empty string")
             if not isinstance(client_note, str) or len(client_note) > 1000:
@@ -6525,6 +6541,9 @@ class TTERunner:
             }
 
     def artifact_path(self, run_id, name):
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(name):
+            assert_transportability_enabled()
         run_dir = self._path(run_id)
         run_status = self._status(run_dir)
         if is_synthetic_instance_only():
@@ -6574,6 +6593,9 @@ class TTERunner:
 
     def read_artifact_snapshot(self, run_id: str, name: str, *, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = MCP_CHUNK_BYTES) -> dict:
         """Read and encode one allowed artifact version under the per-tenant dual lock."""
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(name) or is_transportability_artifact_name(artifact_name):
+            assert_transportability_enabled()
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):
@@ -6608,6 +6630,9 @@ class TTERunner:
             return response
 
     def read_artifact(self, run_id, name, offset=0, limit=MCP_CHUNK_BYTES):
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(name):
+            assert_transportability_enabled()
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):
@@ -6631,6 +6656,9 @@ class TTERunner:
 
     def read_artifact_bytes(self, run_id: str, name: str) -> tuple[bytes, str, str]:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(name):
+            assert_transportability_enabled()
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):

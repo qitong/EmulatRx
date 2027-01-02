@@ -1523,6 +1523,124 @@ async def api_v1_tte_transportability_run_synthetic(request):
         )
 
 
+async def api_v1_tte_transportability_get_run(request):
+    try:
+        from emulatrx_tte.transportability import assert_transportability_enabled
+        assert_transportability_enabled()
+        run_id = request.path_params["run_id"]
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+        if result.get("kind") != "transportability_iosw":
+            raise ContractError("RUN_NOT_FOUND", "Run not found for transportability")
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def api_v1_tte_transportability_get_report(request):
+    try:
+        from emulatrx_tte.transportability import assert_transportability_enabled
+        assert_transportability_enabled()
+        run_id = request.path_params["run_id"]
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            if result.get("kind") != "transportability_iosw":
+                raise ContractError("RUN_NOT_FOUND", "Run not found for transportability")
+            if result.get("state") not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "报告尚未生成。")
+            root = runner._path(run_id, user_namespace=ns)
+            report = runner._assert_run_artifact_contained(root, root / "transportability_report.html")
+            if not report.is_file():
+                raise ContractError("ARTIFACT_NOT_FOUND", "报告不存在或已过期。")
+            raw = report.read_bytes()
+        response = Response(raw, media_type="text/html", headers={"Cache-Control": "no-store"})
+        if request.query_params.get("download") == "1":
+            response.headers["Content-Disposition"] = f'attachment; filename="emulatrx-transportability-iosw-{run_id}.html"'
+        return response
+    except ContractError as exc:
+        if exc.code == "ARTIFACT_NOT_FOUND":
+            return JSONResponse(
+                {"error": "ARTIFACT_NOT_FOUND: 报告不存在或已过期。", "code": "ARTIFACT_NOT_FOUND", "error_code": "ARTIFACT_NOT_FOUND"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def api_v1_tte_transportability_get_manifest(request):
+    try:
+        from emulatrx_tte.transportability import assert_transportability_enabled
+        assert_transportability_enabled()
+        run_id = request.path_params["run_id"]
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            if result.get("kind") != "transportability_iosw":
+                raise ContractError("RUN_NOT_FOUND", "Run not found for transportability")
+            manifest = runner.artifact_manifest(run_id)
+        return JSONResponse(manifest, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def api_v1_tte_transportability_get_artifact(request):
+    try:
+        from emulatrx_tte.transportability import assert_transportability_enabled
+        assert_transportability_enabled()
+        run_id = request.path_params["run_id"]
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            result = runner.get(run_id)
+            if result.get("kind") != "transportability_iosw":
+                raise ContractError("RUN_NOT_FOUND", "Run not found for transportability")
+            raw_bytes, filename, media_type = runner.read_artifact_bytes(
+                run_id,
+                request.path_params["name"],
+            )
+    except ContractError as exc:
+        if exc.code == "ARTIFACT_NOT_FOUND":
+            return JSONResponse(
+                {"error": "ARTIFACT_NOT_FOUND: 产物不存在或不可访问。", "code": "ARTIFACT_NOT_FOUND", "error_code": "ARTIFACT_NOT_FOUND"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        return _contract_error_json(exc)
+    except (OSError, ValueError, KeyError):
+        return JSONResponse(
+            {"error": "RUN_NOT_FOUND: 运行不存在或已清除。", "code": "RUN_NOT_FOUND", "error_code": "RUN_NOT_FOUND"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+    return Response(
+        raw_bytes,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
+
+
 async def api_v1_tte_sequential_run_synthetic(request):
     try:
         payload = await _read_json_body(request, max_bytes=2_100_000)
@@ -1839,6 +1957,9 @@ async def show_report(request):
 
 async def download_artifact(request):
     try:
+        from emulatrx_tte.transportability import assert_transportability_enabled, is_transportability_artifact_name
+        if is_transportability_artifact_name(request.path_params.get("name")):
+            assert_transportability_enabled()
         raw_bytes, filename, media_type = runner.read_artifact_bytes(
             request.path_params["run_id"],
             request.path_params["name"],
@@ -2008,6 +2129,10 @@ inner = Starlette(
         Route("/api/v1/tte/misclassification-qba", api_v1_tte_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/exposure-misclassification-qba", api_v1_tte_exposure_misclassification_qba, methods=["POST"]),
         Route("/api/v1/tte/transportability/run-synthetic", api_v1_tte_transportability_run_synthetic, methods=["POST"]),
+        Route("/api/v1/tte/transportability/runs/{run_id}", api_v1_tte_transportability_get_run, methods=["GET"]),
+        Route("/api/v1/tte/transportability/runs/{run_id}/report", api_v1_tte_transportability_get_report, methods=["GET"]),
+        Route("/api/v1/tte/transportability/runs/{run_id}/manifest", api_v1_tte_transportability_get_manifest, methods=["GET"]),
+        Route("/api/v1/tte/transportability/runs/{run_id}/artifacts/{name:path}", api_v1_tte_transportability_get_artifact, methods=["GET"]),
         Route("/api/v1/tte/sequential/run-synthetic", api_v1_tte_sequential_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", api_v1_tte_wizard_longitudinal, methods=["POST"]),
         Route("/api/v1/tte/wizard-longitudinal/{method}/runs/{run_id}", api_v1_tte_wizard_longitudinal_status, methods=["GET"]),
