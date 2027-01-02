@@ -31,6 +31,8 @@ from emulatrx_tte._convergence import (
     OPTIMIZER_CONVERGENCE_ENV_FLAG,
     OPTIMIZER_CONVERGENCE_ERROR_CODE,
     POLICY_MODE_WARNING_OPTION_B,
+    has_binary_complete_separation_lp,
+    has_multinomial_complete_separation_lp,
     is_strict_optimizer_convergence_enabled,
 )
 from emulatrx_tte.diagnostics import diagnose_cohort
@@ -1190,6 +1192,122 @@ class NumericConvergenceAndPerfGateTests(unittest.TestCase):
         self.assertEqual(rb0["bootstrap_optimizer_failures"][0]["optimizer_status"], 4)
         self.assertTrue(rb0["optimizer_convergence_warnings"])
         self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught))
+
+    def test_round3_b1_small_relative_margin_dual_layer_certificate_and_overlap_guard(self):
+        """Round-3 Blocking 1 regression: dual-layer (1D exact + unbounded min-L1 HiGHS LP +
+        Decimal-60 verification) catches arbitrarily small relative positive margins (binary
+        [-1, 0, 1e-10, 1] x {1, 1e-8, 1e8}, 3-class [-1,0]/[1e-10,2e-10]/[1], multivariate 2D
+        1e-10 gap, and 300-case CLI [-1e-8, 0, 1e-18, 1e-8]) while rejecting overlapping controls."""
+        # 1. Binary 120 rows: x=[-1(30), 0(30), 1e-10(30), 1(30)], y=[0(60), 1(60)]
+        x_base = np.concatenate([np.full(30, -1.0), np.zeros(30), np.full(30, 1e-10), np.ones(30)])
+        y_bin = np.where(np.arange(120) < 60, 0.0, 1.0)
+        for scale in (1.0, 1e-8, 1e8, 1e-100, 1e100):
+            with self.subTest(binary_rel_scale=scale):
+                X = np.column_stack([np.ones(120), x_base * scale])
+                self.assertTrue(has_binary_complete_separation_lp(X, y_bin))
+                if 1e-12 <= scale <= 1e12:
+                    with self.assertRaises(GateBlockedError) as ctx_gf:
+                        gf._fit(X, y_bin, "binary")
+                    self._assert_convergence_blocked(ctx_gf.exception)
+                    self.assertEqual(ctx_gf.exception.diagnostics["optimizer_status"], 4)
+                    with self.assertRaises(GateBlockedError) as ctx_st:
+                        st._logistic_fit(X, y_bin)
+                    self._assert_convergence_blocked(ctx_st.exception)
+                    self.assertEqual(ctx_st.exception.diagnostics["optimizer_status"], 4)
+
+        # 2. 3-class ordered fixture: class 0 at [-1, 0], class 1 at [1e-10, 2e-10], class 2 at [1]
+        x_tri = np.concatenate([
+            np.full(20, -1.0), np.zeros(20),
+            np.full(20, 1e-10), np.full(20, 2e-10),
+            np.ones(40),
+        ])
+        y_tri = np.repeat([0, 1, 2], 40)
+        for scale in (1.0, 1e-8, 1e8):
+            with self.subTest(multinomial_rel_scale=scale):
+                X3 = np.column_stack([np.ones(120), x_tri * scale])
+                self.assertTrue(has_multinomial_complete_separation_lp(X3, y_tri, [0, 1, 2]))
+                with self.assertRaises(GateBlockedError) as ctx_m:
+                    gf._multinomial_fit(X3, y_tri, [1, 2])
+                self._assert_convergence_blocked(ctx_m.exception)
+                self.assertEqual(ctx_m.exception.diagnostics["optimizer_status"], 4)
+
+        # 3. Multivariate 2D small-relative-margin (1e-10) where every 1D column overlaps
+        rng = np.random.default_rng(7)
+        u = rng.uniform(-1.0, 1.0, 120)
+        X2d = np.column_stack([np.ones(120), 0.5 * (x_base + u), 0.5 * (x_base - u)])
+        self.assertGreaterEqual(float(np.max(X2d[y_bin == 0, 1])), float(np.min(X2d[y_bin == 1, 1])))
+        self.assertGreaterEqual(float(np.max(X2d[y_bin == 0, 2])), float(np.min(X2d[y_bin == 1, 2])))
+        self.assertTrue(has_binary_complete_separation_lp(X2d, y_bin))
+        with self.assertRaises(GateBlockedError) as ctx_2d:
+            gf._fit(X2d, y_bin, "binary")
+        self._assert_convergence_blocked(ctx_2d.exception)
+        self.assertEqual(ctx_2d.exception.diagnostics["optimizer_status"], 4)
+
+        u3 = rng.uniform(-1.0, 1.0, 120)
+        X2d3 = np.column_stack([np.ones(120), 0.5 * (x_tri + u3), 0.5 * (x_tri - u3)])
+        self.assertTrue(has_multinomial_complete_separation_lp(X2d3, y_tri, [0, 1, 2]))
+        with self.assertRaises(GateBlockedError) as ctx_2d3:
+            gf._multinomial_fit(X2d3, y_tri, [1, 2])
+        self._assert_convergence_blocked(ctx_2d3.exception)
+        self.assertEqual(ctx_2d3.exception.diagnostics["optimizer_status"], 4)
+
+        # 4. Overlapping negative controls (1D & 2D): control at 0 vs treated at {0, -1e-10, -1e-8} -> MUST return False
+        for treated_val in (0.0, -1e-10, -1e-8):
+            with self.subTest(overlap_treated=treated_val):
+                x_ov = np.concatenate([np.full(30, -1.0), np.zeros(30), np.full(30, treated_val), np.ones(30)])
+                X_ov = np.column_stack([np.ones(120), x_ov])
+                self.assertFalse(has_binary_complete_separation_lp(X_ov, y_bin))
+                gf._fit(X_ov, y_bin, "binary")
+                st._logistic_fit(X_ov, y_bin)
+                X_ov2d = np.column_stack([np.ones(120), 0.5 * (x_ov + u), 0.5 * (x_ov - u)])
+                self.assertFalse(has_binary_complete_separation_lp(X_ov2d, y_bin))
+
+        x_ov3 = np.concatenate([np.full(20, -1.0), np.zeros(20), np.zeros(20), np.full(20, 2e-10), np.ones(40)])
+        X_ov3 = np.column_stack([np.ones(120), x_ov3])
+        self.assertFalse(has_multinomial_complete_separation_lp(X_ov3, y_tri, [0, 1, 2]))
+        gf._multinomial_fit(X_ov3, y_tri, [1, 2])
+
+        # 5. Full 300-case SYN-* g-formula CLI with 4-level tiny_sep (-1e-8, 0, 1e-18, 1e-8) + 2 valid interventions
+        base_gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
+        base_gf_p.update(mc_size=2000, bootstrap_iterations=40, max_extrapolated_trajectory_fraction=0.1)
+        p_gen = self.base / "gf_r3_gen_p.json"
+        p_gen.write_text(json.dumps(base_gf_p), encoding="utf-8")
+        c_raw = self.base / "gf_r3_raw.csv"
+        gf.generate_synthetic_gformula_cohort(p_gen, 42, 300, c_raw)
+
+        r3_p = copy.deepcopy(base_gf_p)
+        r3_p["baseline_covariates"].append({"name": "tiny_sep", "assessed_period_offset": 0})
+        r3_p["interventions"] = [r3_p["interventions"][0], r3_p["interventions"][1]]
+        p_r3 = self.base / "gf_r3_cli_p.json"
+        p_r3.write_text(json.dumps(r3_p), encoding="utf-8")
+
+        c_r3 = self.base / "gf_r3_cli.csv"
+        levels = ["-1e-8", "0", "1e-18", "1e-8"]
+        with c_raw.open("r", encoding="utf-8", newline="") as fin, c_r3.open("w", encoding="utf-8", newline="") as fout:
+            rows = list(csv.DictReader(fin))
+            sids = sorted({r["subject_id"] for r in rows})
+            sid_lvl = {sid: levels[idx % 4] for idx, sid in enumerate(sids)}
+            writer = csv.DictWriter(fout, fieldnames=[*rows[0].keys(), "tiny_sep"], lineterminator="\n")
+            writer.writeheader()
+            for r in rows:
+                lv = sid_lvl[r["subject_id"]]
+                r["tiny_sep"] = lv
+                r["treatment"] = "1" if float(lv) > 5e-19 else "0"
+                writer.writerow(r)
+
+        out_r3 = self.base / "gf_r3_cli_out"
+        proc = self._run_cli(
+            ["run-gformula", "--protocol", str(p_r3), "--cohort", str(c_r3), "--out", str(out_r3)]
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, proc.stderr)
+        self.assertFalse((out_r3 / "gformula_estimates.json").exists())
+        self.assertFalse((out_r3 / "gformula_cif_curves.svg").exists())
+        nc = json.loads((out_r3 / "gformula_natural_course.json").read_text(encoding="utf-8"))
+        self.assertEqual(nc["error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertFalse(nc["optimizer_converged"])
+        self.assertEqual(nc["optimizer_status"], 4)
+        self.assertIsNone(nc["estimates"])
 
 
 if __name__ == "__main__":

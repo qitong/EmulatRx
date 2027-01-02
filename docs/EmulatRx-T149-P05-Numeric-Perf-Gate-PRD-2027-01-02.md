@@ -20,10 +20,17 @@
 - **BFGS 浮点线搜索精度下界与健康零漂移保障**：
   - 在大样本无归一化求和目标下，当每权重平均梯度范数 $\|\nabla L(\beta)\|_\infty / \sum w_i$ 已降至 $\sqrt{2\epsilon_{\text{mach}}} \approx 2 \times 10^{-8} < \text{gtol}=10^{-7}$ 时，二次下降量 $\Delta f < \epsilon_{\text{mach}} f$ 会使 SciPy `BFGS` 报 `status=2`（`precision loss`）。
   - `sequential_trials._logistic_fit` 在健康非分离路径原样保留基线无缩放 BFGS 目标、梯度与容差（`np.logaddexp(0, z) @ w - (y * z) @ w`，`gtol=1e-7, maxiter=300`），仅当 `status=2` 且消息确为 `precision loss`、`0 < nit < maxiter`、参数/目标/梯度全有限、无完全分离且独立重算的每权重梯度范数 $\le \text{gtol}$ 时只读认定其已达浮点线搜索最优下界（绝不改写 `fit.x`），既保证健康队列相对 `origin/main@dc43dd1d` 逐字节零漂移，又对 `maxiter=1`、非零梯度 `status=2`、完全分离及 `NaN/Inf` 严格失败关闭。
-- **与拟合终点无关、对任意正列尺度严格不变的完全线性分离 LP 证书（Albert & Anderson 1984 / HiGHS）**：
-  - 仅检查优化器返回系数 $\hat{\beta}$ 的间隔会在极小协变量尺度（如二元 $X = \pm 10^{-8}$、序贯 $X = \pm 10^{-10}$、三分类 $X = -10^{-4}/0/+10^{-4}$）下因初始梯度低于容差或微弱岭项停在零点附近而被绕过。
-  - `emulatrx_tte/_convergence.py` 提供只读的列范围标准化（保持 $\operatorname{col}(X)$ 线性子空间不变，将非恒定列映射至 $[-1, 1]$）+ 精确数学非分离上界快路径（对已收敛健康内点直接 $O(np)$ 零误差证明不可分离，保持健康性能无退化）+ `scipy.optimize.linprog(..., method="highs")` 最大间隔可行性证书（`w in [-1, 1]^p`，二元要求 $(2y_i - 1)(Z_i \cdot w + b) \ge m$，多分类要求 $(Z_i \cdot W_{y_i} + b_{y_i}) - (Z_i \cdot W_c + b_c) \ge m$），并在 $m^* > 10^{-9}$ 后于标准化矩阵上逐行直接复核严格正间隔，绝不改写健康队列的拟合起点、参数或 `fit.x`。
+- **与拟合终点无关、对任意正列尺度与极小相对间隔严格不变的双层完全线性分离证书（Albert & Anderson 1984 / Konis / HiGHS + Decimal-60）**：
+  - 仅检查优化器返回系数 $\hat{\beta}$ 会在极小尺度（如 $\pm 10^{-8}$、$\pm 10^{-10}$）下因梯度低于容差而绕过；有界系数 LP（$|w|\le 1$ 最大化 $m$）在小相对正间隔（如 `[-1, 0, 1e-10, 1]`）下会因 $m^* = 5\times 10^{-11}$ 低于求解器容差而漏检。
+  - `emulatrx_tte/_convergence.py` 采用双层精确只读证书 + 零误报硬核验：
+    1. **第二层（精确 1D 单变量分离直检，$O(np)$ 优先运行）**：对每列做精确 IEEE-754 类区间极值检查（二元 `max(x_0) < min(x_1)` 或反向；多分类按有序互不相交区间构造显式分段线性 softmax 分离超平面），彻底消除 float64 全精度范围内极小相对间隔（如 `[-1e-8, 0, 1e-18, 1e-8]`）的求解器容差盲区；
+    2. **弱对偶非分离快路径**：在标准化矩阵 $Z$ 上通过只读牛顿精化构造内点对偶概率向量，当弱对偶上界 $m_{\text{upper}} < 10^{-13}$ 时 $O(np^2)$ 零误差证明不可分离（健康 LTMLE/序贯 0 次 LP 调用，绝不改写 `fit.x`）；
+    3. **第一层（多变量无界系数固定间隔 $\ge 1.0$ 最小 $L_1$ 范数 LP，`method="highs"`）**：取消 $|w|\le 1$ 束缚，自然求解多变量极小相对间隔（$10^{-10}\sim 10^{-12}$）的放大分离超平面；
+    4. **零误报硬证书**：无论第一层还是第二层，宣布分离前均将候选超平面映射回原始矩阵 $X$ 并以 60 位高精度 `decimal.Decimal` 逐行核验严格不等式（$\min_i \text{margin}_i > 0$），确保任何重叠数据（如对照 `0` vs 治疗 `0, -1e-10, -1e-8`）100% 返回 `False` 绝不误杀。
   - 同步覆盖 `gformula.py`（二元与多分类）及 `sequential_trials.py`（加权二元），`weighting.py` 已有先验列标准化覆盖。
+- **零漂移 SHA-256 锚点与运行环境绑定说明**：
+  - 浮点 JSON 产物的绝对 SHA-256 摘要随 Python / NumPy / SciPy / BLAS 版本绑定（例如 macOS Python 3.10.13 / NumPy 2.2.6 / SciPy 1.15.3、本机 Python 3.14 与 CI Linux Python 3.11 / NumPy 1.26.0 / SciPy 1.15.1 各自拥有确定性摘要）。
+  - 权威零漂移验收口径为：**同一单线程运行时环境（`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`）下，PR HEAD 与原样 `origin/main@dc43dd1d` 在健康队列上的全部产物逐字节（0-byte / 0-ULP）SHA-256 完全一致**；该不变量已在 `tests/test_tte_numeric_convergence.py` 中自动化校验并在固定依赖镜像的 CI 中持续守卫。
 
 ---
 
@@ -51,7 +58,7 @@
 
 | ID | 交付模块 | 可审验结果 |
 | --- | --- | --- |
-| P05-01 | `emulatrx_tte/_convergence.py` | 单一策略边界（选项 A 默认阻断 + `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` 应急回滚告警）、JSON 安全（无 NaN/Inf）诊断模型与只读列标准化 HiGHS LP 完全分离证书（二元与多分类）。 |
+| P05-01 | `emulatrx_tte/_convergence.py` | 单一策略边界（选项 A 默认阻断 + `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` 应急回滚告警）、JSON 安全（无 NaN/Inf）诊断模型与双层只读完全分离证书（精确 1D 直检 + 弱对偶牛顿快路径 + 无界固定间隔 $\ge 1.0$ 最小 $L_1$ HiGHS LP + 60 位 `Decimal` 原矩阵硬验证）。 |
 | P05-02 | `emulatrx_tte/weighting.py` + `diagnostics.py` + `subgroup_hte.py` + `tests/test_wizard_benchmark_drawer.py`（重锚 `weighting.py` 冻结哈希） | 无截断稳定 log-sum-exp 目标与精确解析梯度（准分离误差 `< 1e-6`）、完全分离与非有限收敛门禁、健康队列零漂移；`subgroup_hte` 主拟合与 bootstrap 重拟合均不静默吞掉优化器失败（默认选项 A 严格模式阻断该子组并置空效应/CI、保留 `<5` 遮蔽与完整 `bootstrap_optimizer_failure_count` / 诊断；`env=0` 回滚保留 80% 放行但仍完整留痕计数、诊断与告警）；其余 6 个冻结文件零改动。 |
 | P05-03 | `emulatrx_tte/gformula.py` + `sequential_trials.py` | `_fit`/`_multinomial_fit`（`L-BFGS-B` + 只读 HiGHS LP 尺度不变分离证书 + 健康基线逐字节零漂移）与 `_logistic_fit`（原样基线无缩放 `BFGS` 逐字节零漂移 + 只读 KKT 精度下界校验 + HiGHS LP 尺度不变分离证书）全覆盖收敛门禁；不改 `gformula.py` `<svg>` 行，原样保留 `#69` 删失 IPCW 修复与 `#70` 原子发布。 |
 | P05-04 | `scripts/tte_numeric_perf_bench.py` | 单线程确定性耗时/峰值 RSS JSON 基准与可配置预算超限可解释失败诊断。 |
