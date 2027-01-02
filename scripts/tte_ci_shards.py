@@ -608,6 +608,8 @@ def discover_ids():
         raise ValueError("test inventory is empty, duplicated or failed discovery")
     if not any(item.endswith(".test_syn_l4_01_eic_coverage_r200") for item in ids):
         raise ValueError("L4 R=200 coverage calibration is missing")
+    if not any(item.startswith("test_tte_numeric_convergence.") for item in ids):
+        raise ValueError("numeric convergence acceptance suite (SYN-NUM-01..04) is missing")
     return sorted(ids)
 
 

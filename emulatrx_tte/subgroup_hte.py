@@ -243,7 +243,7 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         return row
     try:
         w, ess0, ess1, smd, constant, e = _fit(X, arm, positivity_eps)
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError, _GateBlockedError):
         reasons.append("PROPENSITY_SEPARATION")
         return row
     row.update(ess_control=round(ess0, 6) if n0 >= 5 else None,

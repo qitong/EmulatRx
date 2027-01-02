@@ -1,0 +1,743 @@
+"""SYN-NUM-01..04: Numerical convergence gates, unclipped log-sum-exp exact gradients,
+reversible Option A/B convergence policy, deterministic hot-path benchmark, and CI orphan guard.
+"""
+
+from __future__ import annotations
+
+import copy
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import warnings
+
+import numpy as np
+import pandas as pd
+from scipy.special import logit, softmax
+
+from emulatrx_tte import gformula as gf
+from emulatrx_tte import ltmle as lt
+from emulatrx_tte import sequential_trials as st
+from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
+from emulatrx_tte._convergence import (
+    OPTIMIZER_CONVERGENCE_ENV_FLAG,
+    OPTIMIZER_CONVERGENCE_ERROR_CODE,
+    POLICY_MODE_WARNING_OPTION_B,
+    is_strict_optimizer_convergence_enabled,
+)
+from emulatrx_tte.diagnostics import diagnose_cohort
+from emulatrx_tte.synthetic import generate_synthetic_cohort
+from emulatrx_tte.weighting import (
+    _standardize_design_matrix,
+    binary_logistic_nll_and_grad,
+    compute_weights,
+    fit_binary_logistic_mle,
+    fit_multinomial_logistic_mle,
+    multinomial_logistic_nll_and_grad,
+)
+from scripts import tte_ci_shards
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE_PROTOCOL = ROOT / "examples" / "tte_competing_risk_v1.json"
+GFORMULA_PROTOCOL = ROOT / "examples" / "tte_gformula_v1.json"
+SEQUENTIAL_PROTOCOL = ROOT / "examples" / "tte_sequential_v1.json"
+LTMLE_PROTOCOL = ROOT / "examples" / "tte_ltmle_v1.json"
+
+
+def _central_fd_grad(fn, theta: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    grad = np.zeros_like(theta, dtype=np.float64)
+    for j in range(theta.size):
+        tp = theta.copy()
+        tm = theta.copy()
+        tp[j] += eps
+        tm[j] -= eps
+        grad[j] = (fn(tp)[0] - fn(tm)[0]) / (2.0 * eps)
+    return grad
+
+
+def _legacy_clipped_multinomial_nll_and_grad(
+    X_aug: np.ndarray,
+    arm_idx: np.ndarray,
+    num_arms: int,
+    theta: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Reference replica of pre-fix hard-clipped [-35, 35] objective with unmasked gradient."""
+    n, d = X_aug.shape
+    Y = np.eye(num_arms, dtype=np.float64)[arm_idx]
+    B = theta.reshape((num_arms - 1, d))
+    logits = np.zeros((n, num_arms), dtype=np.float64)
+    logits[:, 1:] = np.clip(X_aug @ B.T, -35.0, 35.0)
+    mx = np.max(logits, axis=1, keepdims=True)
+    log_probs = logits - np.log(np.sum(np.exp(logits - mx), axis=1, keepdims=True)) - mx
+    nll = -float(np.sum(Y * log_probs))
+    probs = softmax(logits, axis=1)
+    grad_B = (probs[:, 1:] - Y[:, 1:]).T @ X_aug
+    return nll, grad_B.ravel()
+
+
+class NumericConvergenceAndPerfGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+
+    def _run_cli(self, args: list[str], *, env_extra: dict[str, str] | None = None):
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-m", "emulatrx_tte", *args],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+
+    def test_syn_num_01_quasi_sep_gradient_exact_binary_intercept_and_zero_drift(self):
+        """SYN-NUM-01 (Positive): quasi-separated gradient error < 1e-6, exact 50/50 intercept, healthy zero-drift."""
+        # 1. 3-arm N=120 quasi-separated fixture (max|eta| > 35, >= 100 entries exceeding +-35)
+        rng = np.random.default_rng(42)
+        n, p, K = 120, 4, 3
+        X = rng.standard_normal((n, p))
+        X_aug = np.column_stack([np.ones(n, dtype=np.float64), X])
+        arm_idx = rng.integers(0, K, size=n)
+        d = p + 1
+        theta = rng.standard_normal((K - 1) * d) * 28.0
+        eta = X_aug @ theta.reshape((K - 1, d)).T
+        self.assertGreater(float(np.max(np.abs(eta))), 35.0)
+        self.assertGreaterEqual(int(np.sum(np.abs(eta) > 35.0)), 100)
+
+        _, old_grad = _legacy_clipped_multinomial_nll_and_grad(X_aug, arm_idx, K, theta)
+        old_fd = _central_fd_grad(
+            lambda th: _legacy_clipped_multinomial_nll_and_grad(X_aug, arm_idx, K, th),
+            theta,
+        )
+        old_err = float(np.max(np.abs(old_grad - old_fd)))
+        self.assertGreater(old_err, 10.0)
+
+        _, new_grad = multinomial_logistic_nll_and_grad(X_aug, arm_idx, K, theta)
+        new_fd = _central_fd_grad(
+            lambda th: multinomial_logistic_nll_and_grad(X_aug, arm_idx, K, th),
+            theta,
+        )
+        new_err = float(np.max(np.abs(new_grad - new_fd)))
+        self.assertLess(new_err, 1e-6, f"Expected log-sum-exp grad error < 1e-6, got {new_err}")
+
+        # Binary quasi-separated gradient check (max|eta| > 35)
+        y_bin = (arm_idx > 0).astype(np.float64)
+        beta_q = rng.standard_normal(d) * 25.0
+        self.assertGreater(float(np.max(np.abs(X_aug @ beta_q))), 35.0)
+        _, bg_ana = binary_logistic_nll_and_grad(X_aug, y_bin, beta_q)
+        bg_fd = _central_fd_grad(lambda b: binary_logistic_nll_and_grad(X_aug, y_bin, b), beta_q)
+        self.assertLess(float(np.max(np.abs(bg_ana - bg_fd))), 1e-6)
+
+        # 2. Binary intercept-only N=100 (50/50) -> exact p_hat=0.5, beta=0, sum(T - p_hat)=0
+        y_50 = np.array([0.0] * 50 + [1.0] * 50, dtype=np.float64)
+        for X_const in (np.zeros((100, 1), dtype=np.float64), np.empty((100, 0), dtype=np.float64)):
+            p_hat = fit_binary_logistic_mle(X_const, y_50)
+            np.testing.assert_allclose(p_hat, 0.5, atol=1e-15)
+            np.testing.assert_allclose(logit(p_hat), 0.0, atol=1e-15)
+            self.assertAlmostEqual(float(np.sum(y_50 - p_hat)), 0.0, places=14)
+
+        # 3. Healthy SYN-* static 2-arm OW exact balance + deterministic bytes
+        synth_dir = self.base / "synth_2arm"
+        generate_synthetic_cohort(EXAMPLE_PROTOCOL, seed=42, cases=400, out_dir=synth_dir)
+        diag_a = self.base / "diag_a"
+        diag_b = self.base / "diag_b"
+        res_a, code_a = diagnose_cohort(EXAMPLE_PROTOCOL, synth_dir / "cohort.csv", weight_method="overlap", out_dir=diag_a)
+        res_b, code_b = diagnose_cohort(EXAMPLE_PROTOCOL, synth_dir / "cohort.csv", weight_method="overlap", out_dir=diag_b)
+        self.assertEqual((code_a, code_b), (0, 0))
+        self.assertEqual(res_a["gate_status"], "passed")
+        for fname in ("diagnostics_summary.json", "weighted_cohort.csv", "balance_diagnostics.csv"):
+            self.assertEqual((diag_a / fname).read_bytes(), (diag_b / fname).read_bytes())
+        sum_2 = json.loads((diag_a / "diagnostics_summary.json").read_text(encoding="utf-8"))
+        self.assertLess(sum_2["max_abs_smd_weighted"], 1e-12)
+        self.assertNotIn("optimizer_convergence_warnings", sum_2)
+
+        # Healthy 3-arm generalized_overlap exact score equation + determinism
+        proto_3 = json.loads(EXAMPLE_PROTOCOL.read_text(encoding="utf-8"))
+        proto_3["treatment_strategies"].append({"id": "strategy_alt", "label": "Alt", "role": "experimental"})
+        proto_3["estimand"]["target_estimand"] = "GENERALIZED_ATO"
+        p3_path = self.base / "proto_3.json"
+        p3_path.write_text(json.dumps(proto_3), encoding="utf-8")
+        synth_3 = self.base / "synth_3"
+        generate_synthetic_cohort(p3_path, seed=99, cases=600, out_dir=synth_3)
+        df3 = pd.read_csv(synth_3 / "cohort.csv")
+        covs3 = [c["name"] for c in proto_3["covariates"]]
+        X3 = df3[covs3].to_numpy(dtype=np.float64)
+        arm_map3 = {s["id"]: i for i, s in enumerate(proto_3["treatment_strategies"])}
+        a3 = df3["treatment_arm"].map(arm_map3).to_numpy(dtype=np.int64)
+        w3 = compute_weights(X3, a3, list(arm_map3.keys()), weight_method="generalized_overlap")
+        self.assertTrue(w3.optimizer_converged)
+        self.assertEqual(w3.optimizer_diagnostics, ())
+        X3_aug = np.column_stack([np.ones(len(X3)), _standardize_design_matrix(X3)])
+        Y3 = np.eye(3, dtype=np.float64)[a3]
+        score_3 = (w3.propensity_matrix[:, 1:] - Y3[:, 1:]).T @ X3_aug
+        self.assertLess(float(np.max(np.abs(score_3))), 1e-10)
+
+        # 4. Healthy L2 / L3 / L4 synthetic cohorts pass deterministically with zero convergence warnings
+        # L2 Sequential
+        seq_p = json.loads(SEQUENTIAL_PROTOCOL.read_text(encoding="utf-8"))
+        seq_p.update(enrollment_periods=4, trial_followup_periods=3)
+        seq_p_path = self.base / "seq_p.json"
+        seq_p_path.write_text(json.dumps(seq_p), encoding="utf-8")
+        seq_c = self.base / "seq_c.csv"
+        st.synth_sequential(seq_p_path, 42, 350, seq_c)
+        st.run_sequential(seq_p_path, seq_c, self.base / "seq_1")
+        st.run_sequential(seq_p_path, seq_c, self.base / "seq_2")
+        for fname in ("sequential_estimates.json", "sequential_cif_comparison.svg"):
+            self.assertEqual((self.base / "seq_1" / fname).read_bytes(), (self.base / "seq_2" / fname).read_bytes())
+        seq_est = json.loads((self.base / "seq_1" / "sequential_estimates.json").read_text(encoding="utf-8"))
+        self.assertNotIn("optimizer_convergence_warnings", seq_est)
+
+        # L3 g-formula
+        gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
+        gf_p.update(mc_size=2000, bootstrap_iterations=40, max_extrapolated_trajectory_fraction=0.1)
+        gf_p_path = self.base / "gf_p.json"
+        gf_p_path.write_text(json.dumps(gf_p), encoding="utf-8")
+        gf_c = self.base / "gf_c.csv"
+        gf.generate_synthetic_gformula_cohort(gf_p_path, 42, 300, gf_c)
+        gf_data = gf.read_gformula_cohort(gf_c, gf_p)
+        gf_r1 = gf.analyze_gformula(gf_data, gf_p, bootstrap=False)
+        gf_r2 = gf.analyze_gformula(gf_data, gf_p, bootstrap=False)
+        self.assertEqual(gf_r1["gate_status"], "passed")
+        self.assertEqual(json_bytes(gf_r1), json_bytes(gf_r2))
+        self.assertNotIn("optimizer_convergence_warnings", gf_r1)
+
+        # L4 LTMLE
+        lt_p = json.loads(LTMLE_PROTOCOL.read_text(encoding="utf-8"))
+        lt_p["positivity_gate"] = {"max_cumulative_ipw": 500.0, "min_effective_sample_size": 15.0}
+        lt_p_path = self.base / "lt_p.json"
+        lt_p_path.write_text(json.dumps(lt_p), encoding="utf-8")
+        lt_c = self.base / "lt_c.csv"
+        lt.generate_synthetic_ltmle_cohort(lt_p_path, 42, 600, lt_c)
+        lt_data = lt.read_ltmle_cohort(lt_c, lt_p)
+        lt_r1 = lt.analyze_ltmle(lt_data, lt_p, bootstrap=False)
+        lt_r2 = lt.analyze_ltmle(lt_data, lt_p, bootstrap=False)
+        self.assertEqual(lt_r1["diagnostics"]["gate_status"], "passed")
+        self.assertEqual(json_bytes(lt_r1), json_bytes(lt_r2))
+
+    def test_syn_num_02_deterministic_single_thread_benchmark_and_budget_gate(self):
+        """SYN-NUM-02 (Boundary): single-thread JSON benchmark report & explainable budget violation."""
+        out_ok = self.base / "bench_ok.json"
+        proc_ok = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "tte_numeric_perf_bench.py"), "--seed", "42", "--out-json", str(out_ok)],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        report = json.loads(out_ok.read_text(encoding="utf-8"))
+        self.assertEqual(report["data_mode"], "synthetic_only")
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["budget_passed"])
+        self.assertEqual(
+            report["thread_env"],
+            {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+        )
+        self.assertGreater(report["total_wall_ms"], 0.0)
+        self.assertGreater(report["peak_rss_mib"], 0.0)
+        for key in (
+            "weighting_3arm_generalized_overlap",
+            "gformula_longitudinal_fit_and_sim",
+            "sequential_trials_stacked_estimate",
+        ):
+            self.assertIn(key, report["workloads"])
+            self.assertGreater(report["workloads"][key]["wall_ms"], 0.0)
+            self.assertTrue(report["workloads"][key]["converged"])
+        self.assertLess(report["workloads"]["weighting_3arm_generalized_overlap"]["quasi_sep_max_grad_abs_error"], 1e-6)
+        raw_txt = out_ok.read_text(encoding="utf-8")
+        self.assertNotIn("SYN-", raw_txt)
+        self.assertNotIn("SIM-", raw_txt)
+
+        # Low-budget fixture triggers deterministic exit 3 + explainable violations
+        low_budget = self.base / "low_budget.json"
+        low_budget.write_text(
+            json.dumps(
+                {
+                    "max_total_wall_ms": 0.001,
+                    "max_peak_rss_mib": 0.001,
+                    "workloads": {"weighting_3arm_generalized_overlap": {"max_wall_ms": 0.001}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_fail = self.base / "bench_fail.json"
+        proc_fail = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "tte_numeric_perf_bench.py"),
+                "--seed",
+                "42",
+                "--budget-json",
+                str(low_budget),
+                "--out-json",
+                str(out_fail),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(proc_fail.returncode, 3, proc_fail.stderr)
+        self.assertIn("PERF_BUDGET_EXCEEDED", proc_fail.stderr)
+        fail_report = json.loads(out_fail.read_text(encoding="utf-8"))
+        self.assertEqual(fail_report["status"], "budget_exceeded")
+        self.assertFalse(fail_report["budget_passed"])
+        viol_metrics = {(v["metric"], v["workload"]) for v in fail_report["violations"]}
+        self.assertIn(("total_wall_ms", "all"), viol_metrics)
+        self.assertIn(("peak_rss_mib", "all"), viol_metrics)
+        self.assertIn(("wall_ms", "weighting_3arm_generalized_overlap"), viol_metrics)
+        for v in fail_report["violations"]:
+            self.assertGreater(v["excess"], 0.0)
+            self.assertTrue(v["explanation"])
+
+        # Invalid negative budget -> exit 2
+        bad_budget = self.base / "bad_budget.json"
+        bad_budget.write_text(json.dumps({"max_total_wall_ms": -5.0}), encoding="utf-8")
+        proc_bad = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "tte_numeric_perf_bench.py"), "--budget-json", str(bad_budget)],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc_bad.returncode, 2)
+        self.assertIn("INVALID_PERF_BUDGET", proc_bad.stderr)
+
+    def _assert_convergence_blocked(self, exc: GateBlockedError):
+        self.assertEqual(exc.code, OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertEqual(exc.exit_code, 3)
+        diag = getattr(exc, "diagnostics", None)
+        self.assertIsInstance(diag, dict)
+        self.assertFalse(diag["optimizer_converged"])
+        for key in ("nit", "grad_norm", "optimizer_status", "optimizer_message"):
+            self.assertIn(key, diag)
+        # Must be strictly JSON-serializable without NaN/Inf
+        encoded = json_bytes(diag)
+        self.assertTrue(len(encoded) > 0)
+
+    def test_syn_num_03_fail_closed_exit_3_zero_effect_output_and_non_syn_guard(self):
+        """SYN-NUM-03 (Negative/Gate): complete separation, maxiter=1, and NaN/Inf -> exit 3 & zero effect files; non-SYN rejected."""
+        # --- A. Complete linear separation (SYN-SEP-*) across all 3 estimators + CLI ---
+        # A1. Weighting (binary diagnose CLI + 3-arm direct & CLI)
+        sep_rows = []
+        for i in range(80):
+            x_age = -2.0 + 4.0 * (i / 79.0)
+            arm = "strategy_active" if x_age > 0.0 else "strategy_control"
+            sep_rows.append(
+                {
+                    "synthetic_case_id": f"SYN-SEP-{i + 1:04d}",
+                    "treatment_arm": arm,
+                    "duration_day": 120.0 + (i % 30),
+                    "event_code": 1 if i % 5 == 0 else (2 if i % 7 == 0 else 0),
+                    "x_age_std": round(x_age, 6),
+                    "x_biomarker_std": round(float((i % 9) - 4) * 0.25, 6),
+                    "x_comorbidity_bin": i % 2,
+                    "x_high_risk_bin": (i // 2) % 2,
+                }
+            )
+        sep_csv = self.base / "syn_sep_weighting.csv"
+        with sep_csv.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(sep_rows[0].keys()), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(sep_rows)
+
+        diag_sep_out = self.base / "diag_sep_out"
+        r_diag = self._run_cli(
+            [
+                "diagnose",
+                "--protocol",
+                str(EXAMPLE_PROTOCOL),
+                "--cohort",
+                str(sep_csv),
+                "--weight-method",
+                "overlap",
+                "--out",
+                str(diag_sep_out),
+            ]
+        )
+        self.assertEqual(r_diag.returncode, 3, r_diag.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, r_diag.stderr)
+        self.assertFalse((diag_sep_out / "weighted_cohort.csv").exists())
+        self.assertFalse((diag_sep_out / "estimates.json").exists())
+        diag_sep_sum = json.loads((diag_sep_out / "diagnostics_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(diag_sep_sum["gate_status"], "blocked")
+        self.assertFalse(diag_sep_sum["optimizer_converged"])
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, {f["code"] for f in diag_sep_sum["gate_failures"]})
+
+        # 3-arm complete separation CLI
+        proto_3 = json.loads(EXAMPLE_PROTOCOL.read_text(encoding="utf-8"))
+        proto_3["treatment_strategies"].append({"id": "strategy_alt", "label": "Alt", "role": "experimental"})
+        proto_3["estimand"]["target_estimand"] = "GENERALIZED_ATO"
+        p3_path = self.base / "p3_sep.json"
+        p3_path.write_text(json.dumps(proto_3), encoding="utf-8")
+        sep3_rows = []
+        for i, row in enumerate(sep_rows):
+            r = dict(row)
+            x_val = float(row["x_age_std"])
+            r["treatment_arm"] = "strategy_control" if x_val < -0.6 else ("strategy_active" if x_val < 0.6 else "strategy_alt")
+            sep3_rows.append(r)
+        sep3_csv = self.base / "syn_sep_3arm.csv"
+        with sep3_csv.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(sep3_rows[0].keys()), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(sep3_rows)
+        diag_sep3_out = self.base / "diag_sep3_out"
+        r_diag3 = self._run_cli(
+            [
+                "diagnose",
+                "--protocol",
+                str(p3_path),
+                "--cohort",
+                str(sep3_csv),
+                "--weight-method",
+                "generalized_overlap",
+                "--out",
+                str(diag_sep3_out),
+            ]
+        )
+        self.assertEqual(r_diag3.returncode, 3, r_diag3.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, r_diag3.stderr)
+        self.assertFalse((diag_sep3_out / "weighted_cohort.csv").exists())
+
+        # A2. g-formula CLI complete separation (SYN-SEP-*)
+        gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
+        gf_p.update(mc_size=2000, bootstrap_iterations=40)
+        gf_p_path = self.base / "gf_sep_p.json"
+        gf_p_path.write_text(json.dumps(gf_p), encoding="utf-8")
+        gf_sep_csv = self.base / "gf_sep_cohort.csv"
+        with gf_sep_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(
+                f,
+                fieldnames=["subject_id", "period", "treatment", "event", "censored", "baseline_risk", "biomarker"],
+                lineterminator="\n",
+            )
+            w.writeheader()
+            for i in range(60):
+                for k in range(3):
+                    bm = -1.5 + 3.0 * ((i + 0.1 * k) / 60.0)
+                    trt = 1 if bm >= 0.0 else 0
+                    ev = 1 if (k == 2 and i % 6 == 0) else 0
+                    w.writerow(
+                        {
+                            "subject_id": f"SYN-SEP-{i + 1:04d}",
+                            "period": k,
+                            "treatment": trt,
+                            "event": ev,
+                            "censored": 0,
+                            "baseline_risk": float(i % 2),
+                            "biomarker": round(bm, 6),
+                        }
+                    )
+        gf_sep_out = self.base / "gf_sep_out"
+        r_gf = self._run_cli(
+            ["run-gformula", "--protocol", str(gf_p_path), "--cohort", str(gf_sep_csv), "--out", str(gf_sep_out)]
+        )
+        self.assertEqual(r_gf.returncode, 3, r_gf.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, r_gf.stderr)
+        self.assertFalse((gf_sep_out / "gformula_estimates.json").exists())
+        self.assertFalse((gf_sep_out / "gformula_cif_curves.svg").exists())
+        gf_nc = json.loads((gf_sep_out / "gformula_natural_course.json").read_text(encoding="utf-8"))
+        self.assertEqual(gf_nc["error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertFalse(gf_nc["optimizer_converged"])
+        self.assertIsNone(gf_nc["estimates"])
+
+        # A3. sequential_trials CLI complete separation (SYN-SEP-*)
+        seq_p = json.loads(SEQUENTIAL_PROTOCOL.read_text(encoding="utf-8"))
+        seq_p.update(enrollment_periods=2, trial_followup_periods=2)
+        seq_p_path = self.base / "seq_sep_p.json"
+        seq_p_path.write_text(json.dumps(seq_p), encoding="utf-8")
+        seq_sep_csv = self.base / "seq_sep_cohort.csv"
+        with seq_sep_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(
+                f,
+                fieldnames=["subject_id", "period", "treatment", "event", "censored", "visit_observed", "baseline_risk"],
+                lineterminator="\n",
+            )
+            w.writeheader()
+            for i in range(80):
+                # Strict complete separation at enrollment starts: baseline_risk > 0 iff treatment == 1
+                if i < 40:
+                    risk = -2.0 + 1.5 * (i / 39.0)
+                    for t in range(3):
+                        w.writerow(
+                            {
+                                "subject_id": f"SYN-SEP-{i + 1:04d}",
+                                "period": t,
+                                "treatment": 0,
+                                "event": 1 if (t == 2 and i < 10) else 0,
+                                "censored": 0,
+                                "visit_observed": 1,
+                                "baseline_risk": round(risk, 6),
+                            }
+                        )
+                else:
+                    risk = 0.5 + 1.5 * ((i - 40) / 39.0)
+                    init_t = 0 if i < 60 else 1
+                    for t in range(3):
+                        trt = 1 if t >= init_t else 0
+                        # Keep period 0 untreated subjects at risk <= 0 so starts remain strictly separated
+                        r_val = round(-0.2 - 0.01 * i, 6) if (t == 0 and init_t == 1) else round(risk, 6)
+                        w.writerow(
+                            {
+                                "subject_id": f"SYN-SEP-{i + 1:04d}",
+                                "period": t,
+                                "treatment": trt,
+                                "event": 1 if (t == 2 and i < 50) else 0,
+                                "censored": 0,
+                                "visit_observed": 1,
+                                "baseline_risk": r_val,
+                            }
+                        )
+        seq_sep_out = self.base / "seq_sep_out"
+        r_seq = self._run_cli(
+            ["run-sequential", "--protocol", str(seq_p_path), "--cohort", str(seq_sep_csv), "--out", str(seq_sep_out)]
+        )
+        self.assertEqual(r_seq.returncode, 3, r_seq.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, r_seq.stderr)
+        self.assertFalse((seq_sep_out / "sequential_estimates.json").exists())
+        self.assertFalse((seq_sep_out / "sequential_cif_comparison.svg").exists())
+        seq_diag = json.loads((seq_sep_out / "sequential_diagnostics.json").read_text(encoding="utf-8"))
+        self.assertEqual(seq_diag["error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertFalse(seq_diag["optimizer_converged"])
+
+        # --- B. maxiter=1 forcing res.success == False across all 3 estimators ---
+        rng = np.random.default_rng(123)
+        Xh = rng.standard_normal((120, 3))
+        Xh_aug = np.column_stack([np.ones(120), Xh])
+        yh = (rng.random(120) < 1.0 / (1.0 + np.exp(-(0.8 * Xh[:, 0] - 0.6 * Xh[:, 1])))).astype(float)
+        ah = rng.integers(0, 3, size=120)
+
+        for label, fn in (
+            ("weighting.bin.maxiter1", lambda: fit_binary_logistic_mle(Xh, yh, max_iter=1)),
+            ("weighting.multi.maxiter1", lambda: fit_multinomial_logistic_mle(Xh, ah, 3, max_iter=1)),
+            ("gformula.bin.maxiter1", lambda: gf._fit(Xh_aug, yh, "binary", maxiter=1)),
+            ("gformula.multi.maxiter1", lambda: gf._multinomial_fit(Xh_aug, ah, [1, 2], maxiter=1)),
+            ("sequential.bin.maxiter1", lambda: st._logistic_fit(Xh_aug, yh, maxiter=1)),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(GateBlockedError) as ctx:
+                    fn()
+                self._assert_convergence_blocked(ctx.exception)
+                self.assertEqual(ctx.exception.diagnostics["nit"], 1)
+
+        # Also verify run_gformula & run_sequential write ZERO effect outputs on maxiter=1
+        gf_h_csv = self.base / "gf_h.csv"
+        gf.generate_synthetic_gformula_cohort(gf_p_path, 42, 200, gf_h_csv)
+        orig_gf_fit = gf._fit
+        with mock.patch.object(gf, "_fit", side_effect=lambda X, y, kind: orig_gf_fit(X, y, kind, maxiter=1)):
+            gf_m1_out = self.base / "gf_m1_out"
+            with self.assertRaises(GateBlockedError) as ctx_gf:
+                gf.run_gformula(gf_p_path, gf_h_csv, gf_m1_out)
+            self._assert_convergence_blocked(ctx_gf.exception)
+            self.assertFalse((gf_m1_out / "gformula_estimates.json").exists())
+            self.assertFalse((gf_m1_out / "gformula_cif_curves.svg").exists())
+
+        seq_h_csv = self.base / "seq_h.csv"
+        st.synth_sequential(seq_p_path, 42, 250, seq_h_csv)
+        orig_seq_fit = st._logistic_fit
+        with mock.patch.object(st, "_logistic_fit", side_effect=lambda X, y, w=None: orig_seq_fit(X, y, w, maxiter=1)):
+            seq_m1_out = self.base / "seq_m1_out"
+            with self.assertRaises(GateBlockedError) as ctx_seq:
+                st.run_sequential(seq_p_path, seq_h_csv, seq_m1_out)
+            self._assert_convergence_blocked(ctx_seq.exception)
+            self.assertFalse((seq_m1_out / "sequential_estimates.json").exists())
+            self.assertFalse((seq_m1_out / "sequential_cif_comparison.svg").exists())
+
+        # --- C. Injected NaN / Inf across all 3 estimators ---
+        X_nan = Xh.copy()
+        X_nan[0, 0] = np.nan
+        X_inf = Xh.copy()
+        X_inf[0, 0] = np.inf
+        X_aug_nan = np.column_stack([np.ones(120), X_nan])
+        X_aug_inf = np.column_stack([np.ones(120), X_inf])
+        for label, fn in (
+            ("weighting.bin.nan", lambda: fit_binary_logistic_mle(X_nan, yh)),
+            ("weighting.multi.inf", lambda: fit_multinomial_logistic_mle(X_inf, ah, 3)),
+            ("gformula.bin.nan", lambda: gf._fit(X_aug_nan, yh, "binary")),
+            ("gformula.multi.inf", lambda: gf._multinomial_fit(X_aug_inf, ah, [1, 2])),
+            ("sequential.bin.nan", lambda: st._logistic_fit(X_aug_nan, yh)),
+            ("sequential.bin.inf_w", lambda: st._logistic_fit(Xh_aug, yh, np.full(120, np.inf))),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(GateBlockedError) as ctx:
+                    fn()
+                self._assert_convergence_blocked(ctx.exception)
+                self.assertFalse(ctx.exception.diagnostics["grad_norm_finite"])
+                self.assertEqual(ctx.exception.diagnostics["optimizer_status"], 3)
+
+        # --- D. Non-SYN-* inputs continue fail-closed exit 2 rejection ---
+        bad_gf_csv = self.base / "real_gf.csv"
+        bad_gf_csv.write_text(
+            "subject_id,period,treatment,event,censored,baseline_risk,biomarker\nREAL-001,0,0,0,0,0.0,0.5\n",
+            encoding="utf-8",
+        )
+        r_bad_gf = self._run_cli(
+            ["run-gformula", "--protocol", str(gf_p_path), "--cohort", str(bad_gf_csv), "--out", str(self.base / "bad_gf_out")]
+        )
+        self.assertEqual(r_bad_gf.returncode, 2)
+        self.assertIn("GFORMULA_SYNTHETIC_ONLY", r_bad_gf.stderr)
+        self.assertFalse((self.base / "bad_gf_out").exists())
+
+        bad_seq_csv = self.base / "real_seq.csv"
+        bad_seq_csv.write_text(
+            "subject_id,period,treatment,event,censored,visit_observed,baseline_risk\nPATIENT-001,0,0,0,0,1,0.0\n",
+            encoding="utf-8",
+        )
+        r_bad_seq = self._run_cli(
+            ["run-sequential", "--protocol", str(seq_p_path), "--cohort", str(bad_seq_csv), "--out", str(self.base / "bad_seq_out")]
+        )
+        self.assertEqual(r_bad_seq.returncode, 2)
+        self.assertIn("SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", r_bad_seq.stderr)
+        self.assertFalse((self.base / "bad_seq_out").exists())
+
+        bad_w_csv = self.base / "real_w.csv"
+        bad_w_csv.write_text(
+            "subject_id,treatment_arm,duration_day,event_code,x_age_std,x_biomarker_std,x_comorbidity_bin,x_high_risk_bin\n"
+            "PATIENT-001,strategy_control,100,0,0.1,0.2,0,1\n",
+            encoding="utf-8",
+        )
+        r_bad_w = self._run_cli(
+            [
+                "diagnose",
+                "--protocol",
+                str(EXAMPLE_PROTOCOL),
+                "--cohort",
+                str(bad_w_csv),
+                "--weight-method",
+                "overlap",
+                "--out",
+                str(self.base / "bad_w_out"),
+            ],
+            env_extra={"EMULATRX_SYNTHETIC_INSTANCE_ONLY": "1"},
+        )
+        self.assertEqual(r_bad_w.returncode, 2)
+        self.assertIn("SYNTHETIC_INSTANCE_ONLY", r_bad_w.stderr)
+        self.assertFalse((self.base / "bad_w_out").exists())
+
+    def test_syn_num_04_reversible_option_b_rollback_and_ci_anti_orphan_guard(self):
+        """SYN-NUM-04 (Rollback & Orphan Guard): EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0 degrades cleanly + 0 CI orphans."""
+        # Invalid boolean flag fails closed
+        with mock.patch.dict(os.environ, {OPTIMIZER_CONVERGENCE_ENV_FLAG: "not_a_bool"}):
+            with self.assertRaises(ContractError) as ctx_flag:
+                is_strict_optimizer_convergence_enabled()
+            self.assertEqual(ctx_flag.exception.code, "INVALID_CONVERGENCE_POLICY_FLAG")
+
+        # Prepare small healthy cohorts for Option B maxiter=1 rollback tests across all 3 estimators
+        rng = np.random.default_rng(77)
+        X_sep = np.linspace(-2.0, 2.0, 60).reshape(-1, 1)
+        arm_sep = np.where(X_sep[:, 0] < -0.6, 0, np.where(X_sep[:, 0] < 0.6, 1, 2))
+
+        with mock.patch.dict(os.environ, {OPTIMIZER_CONVERGENCE_ENV_FLAG: "0"}):
+            self.assertFalse(is_strict_optimizer_convergence_enabled())
+
+            # 1. Weighting Option B rollback: warns + optimizer_converged=False (never silently pretending success)
+            with warnings.catch_warnings(record=True) as caught_w:
+                warnings.simplefilter("always")
+                wres = compute_weights(X_sep, arm_sep, ["a0", "a1", "a2"], weight_method="generalized_overlap")
+            self.assertFalse(wres.optimizer_converged)
+            self.assertTrue(len(wres.optimizer_diagnostics) >= 1)
+            self.assertEqual(wres.optimizer_diagnostics[0]["policy_mode"], POLICY_MODE_WARNING_OPTION_B)
+            self.assertFalse(wres.optimizer_diagnostics[0]["optimizer_converged"])
+            self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught_w))
+
+            # diagnose_cohort surfaces optimizer_converged=False in diagnostics_summary.json
+            synth_dir = self.base / "rb_synth"
+            generate_synthetic_cohort(EXAMPLE_PROTOCOL, seed=42, cases=250, out_dir=synth_dir)
+            orig_bin_fit = fit_binary_logistic_mle
+            with mock.patch(
+                "emulatrx_tte.weighting.fit_binary_logistic_mle",
+                side_effect=lambda X, y, **kw: orig_bin_fit(X, y, max_iter=1),
+            ):
+                with warnings.catch_warnings(record=True) as caught_d:
+                    warnings.simplefilter("always")
+                    diag_rb_out = self.base / "diag_rb_out"
+                    _dres, _dcode = diagnose_cohort(
+                        EXAMPLE_PROTOCOL,
+                        synth_dir / "cohort.csv",
+                        weight_method="overlap",
+                        out_dir=diag_rb_out,
+                    )
+            self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught_d))
+            diag_rb_sum = json.loads((diag_rb_out / "diagnostics_summary.json").read_text(encoding="utf-8"))
+            self.assertFalse(diag_rb_sum["optimizer_converged"])
+            self.assertTrue(diag_rb_sum["optimizer_convergence_warnings"])
+
+            # 2. g-formula Option B rollback: warns + optimizer_converged=False + red banner in HTML
+            gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
+            gf_p.update(mc_size=2000, bootstrap_iterations=40, max_extrapolated_trajectory_fraction=0.1)
+            gf_p_path = self.base / "gf_rb_p.json"
+            gf_p_path.write_text(json.dumps(gf_p), encoding="utf-8")
+            gf_csv = self.base / "gf_rb.csv"
+            gf.generate_synthetic_gformula_cohort(gf_p_path, 42, 250, gf_csv)
+            orig_gf_fit = gf._fit
+            gf_rb_out = self.base / "gf_rb_out"
+            with mock.patch.object(gf, "_fit", side_effect=lambda X, y, kind: orig_gf_fit(X, y, kind, maxiter=1)):
+                with warnings.catch_warnings(record=True) as caught_gf:
+                    warnings.simplefilter("always")
+                    try:
+                        gf.run_gformula(gf_p_path, gf_csv, gf_rb_out)
+                    except GateBlockedError as exc:
+                        # Calibration or positivity gate may still block; optimizer gate must NOT have raised!
+                        self.assertNotEqual(exc.code, OPTIMIZER_CONVERGENCE_ERROR_CODE)
+            self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught_gf))
+            gf_rb_nc = json.loads((gf_rb_out / "gformula_natural_course.json").read_text(encoding="utf-8"))
+            self.assertFalse(gf_rb_nc["optimizer_converged"])
+            self.assertTrue(gf_rb_nc["optimizer_convergence_warnings"])
+            gf_rb_html = (gf_rb_out / "gformula_report.html").read_text(encoding="utf-8")
+            self.assertIn("optimizer_converged=false", gf_rb_html)
+
+            # 3. sequential_trials Option B rollback: warns + optimizer_converged=False + red banner in HTML
+            seq_p = json.loads(SEQUENTIAL_PROTOCOL.read_text(encoding="utf-8"))
+            seq_p.update(enrollment_periods=3, trial_followup_periods=3)
+            seq_p_path = self.base / "seq_rb_p.json"
+            seq_p_path.write_text(json.dumps(seq_p), encoding="utf-8")
+            seq_csv = self.base / "seq_rb.csv"
+            st.synth_sequential(seq_p_path, 42, 300, seq_csv)
+            orig_seq_fit = st._logistic_fit
+            seq_rb_out = self.base / "seq_rb_out"
+            with mock.patch.object(st, "_logistic_fit", side_effect=lambda X, y, w=None: orig_seq_fit(X, y, w, maxiter=1)):
+                with warnings.catch_warnings(record=True) as caught_seq:
+                    warnings.simplefilter("always")
+                    try:
+                        st.run_sequential(seq_p_path, seq_csv, seq_rb_out)
+                    except GateBlockedError as exc:
+                        self.assertNotEqual(exc.code, OPTIMIZER_CONVERGENCE_ERROR_CODE)
+            self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught_seq))
+            seq_rb_diag = json.loads((seq_rb_out / "sequential_diagnostics.json").read_text(encoding="utf-8"))
+            self.assertFalse(seq_rb_diag["optimizer_converged"])
+            self.assertTrue(seq_rb_diag["optimizer_convergence_warnings"])
+            seq_rb_html = (seq_rb_out / "sequential_report.html").read_text(encoding="utf-8")
+            if (seq_rb_out / "sequential_estimates.json").exists():
+                self.assertIn("optimizer_converged=false", seq_rb_html)
+                seq_rb_est = json.loads((seq_rb_out / "sequential_estimates.json").read_text(encoding="utf-8"))
+                self.assertFalse(seq_rb_est["optimizer_converged"])
+                self.assertTrue(seq_rb_est["optimizer_convergence_warnings"])
+
+        # 4. CI anti-orphan guard registration (scripts/tte_ci_shards.py)
+        covered_files = tte_ci_shards.assert_no_orphan_test_files()
+        self.assertIn("test_tte_numeric_convergence.py", covered_files)
+        all_ids = tte_ci_shards.discover_ids()
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        num_ids = [tid for tid in all_ids if tid.startswith("test_tte_numeric_convergence.")]
+        self.assertGreaterEqual(len(num_ids), 4)
+        self.assertTrue(any("test_syn_num_01_" in tid for tid in num_ids))
+        self.assertTrue(any("test_syn_num_02_" in tid for tid in num_ids))
+        self.assertTrue(any("test_syn_num_03_" in tid for tid in num_ids))
+        self.assertTrue(any("test_syn_num_04_" in tid for tid in num_ids))
+
+
+if __name__ == "__main__":
+    unittest.main()
