@@ -22,10 +22,12 @@ import pandas as pd
 from scipy.optimize import OptimizeResult, minimize
 from scipy.special import expit, logit, softmax
 
+from emulatrx_tte import cli as tte_cli
 from emulatrx_tte import gformula as gf
 from emulatrx_tte import ltmle as lt
 from emulatrx_tte import sequential_trials as st
 from emulatrx_tte import subgroup_hte as sh
+from emulatrx_tte import weighting as wt
 from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
 from emulatrx_tte._convergence import (
     OPTIMIZER_CONVERGENCE_ENV_FLAG,
@@ -40,6 +42,8 @@ from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.subgroup_hte import analyze_subgroup_hte, assert_no_row_level_data, render_subgroup_svg
 from emulatrx_tte.synthetic import generate_synthetic_cohort
 from emulatrx_tte.weighting import (
+    _exact_binary_grad,
+    _exact_multinomial_grad,
     _standardize_design_matrix,
     binary_logistic_nll_and_grad,
     compute_weights,
@@ -1327,6 +1331,199 @@ class NumericConvergenceAndPerfGateTests(unittest.TestCase):
         self.assertFalse(nc["optimizer_converged"])
         self.assertEqual(nc["optimizer_status"], 4)
         self.assertIsNone(nc["estimates"])
+
+    def test_a2_finding_01_large_n_2400_fsum_recheck_and_anti_false_pass(self):
+        """A2-FINDING-01 regression (PR #77 x PR #78): preserve strict original acceptance tolerance
+        orig_tol = max(tol, 1e-14 * n), using trigger_tol = max(orig_tol, 1e-12 * n) strictly to
+        trigger exact math.fsum gradient verification/polish. Proves BOTH:
+          1) Anti-false-block: n=2400 cond~1.0 grouped binary cohorts (real & simulated +4.76e-11
+             BLAS dgemv summation jitter) converge with nit << 100 and exact grad_fsum <= orig_tol;
+          2) Anti-false-pass: synthetic mid-band cohort with orig_tol < grad_fsum <= trigger_tol
+             (~1.909e-10 in (2.4e-11, 2.4e-9]) NEVER passes early (even under lucky BLAS cancellation),
+             strictly triggers GateBlockedError / CLI exit 3 with zero effect output, and n=2400
+             complete separation remains strictly blocked."""
+        n = 2400
+        orig_tol = max(1e-13, 1e-14 * float(n))  # 2.4e-11
+        trigger_tol = max(orig_tol, 1e-12 * float(n))  # 2.4e-9
+
+        def _make_grouped_2x2(n00: int, n01: int, n10: int, n11: int) -> tuple[np.ndarray, np.ndarray]:
+            x = np.concatenate([np.zeros(n00), np.ones(n10), np.zeros(n01), np.ones(n11)])
+            y = np.concatenate([np.zeros(n00 + n10), np.ones(n01 + n11)])
+            return x[:, None], y
+
+        # 1. Anti-false-block: real grouped n=2400 cohorts mimicking PR #78 observational_confounded bootstrap
+        #    (S=0 stacked above S=1 so partial sums climb to O(n) in BLAS dgemv)
+        real_cases = [
+            (840, 945, 207, 408),  # Apple Silicon Accelerate seed=17 repro
+            (648, 1003, 593, 156),  # Apple Silicon Accelerate seed=31 repro
+            (900, 300, 300, 900),  # exact symmetric cond=1.0
+            (720, 480, 360, 840),  # mildly confounded cond=1.0
+        ]
+        for counts in real_cases:
+            with self.subTest(anti_false_block_counts=counts):
+                X_g, y_g = _make_grouped_2x2(*counts)
+                X_aug = np.column_stack([np.ones(n), _standardize_design_matrix(X_g)])
+                self.assertLess(float(np.linalg.cond(X_aug)), 1.05)
+                recorded: list[dict] = []
+                orig_handler = wt.handle_optimizer_convergence
+
+                def _spy_handler(**kwargs):
+                    recorded.append(dict(kwargs))
+                    return orig_handler(**kwargs)
+
+                with mock.patch.object(wt, "handle_optimizer_convergence", side_effect=_spy_handler):
+                    wres = compute_weights(X_g, y_g.astype(np.int64), ["target", "source"], weight_method="overlap")
+                self.assertTrue(wres.optimizer_converged)
+                self.assertEqual(wres.optimizer_diagnostics, ())
+                self.assertEqual(len(recorded), 1)
+                self.assertTrue(recorded[0]["converged"])
+                self.assertLess(recorded[0]["nit"], 20)
+                self.assertLessEqual(recorded[0]["grad_norm"], orig_tol)
+                p_hat = wres.propensity_matrix[:, 1]
+                exact_gn = float(np.max(np.abs(_exact_binary_grad(X_aug, p_hat - y_g))))
+                self.assertLessEqual(exact_gn, orig_tol)
+                # Verify exact theoretical 2x2 MLE probabilities (zero drift)
+                n00, n01, n10, n11 = counts
+                self.assertAlmostEqual(float(np.mean(p_hat[X_g[:, 0] == 0.0])), n01 / (n00 + n01), places=12)
+                self.assertAlmostEqual(float(np.mean(p_hat[X_g[:, 0] == 1.0])), n11 / (n10 + n11), places=12)
+
+        # 2. Cross-platform deterministic BLAS ULP jitter simulation (+4.76e-11 > orig_tol=2.4e-11):
+        #    reproduces ARM64 dgemv rounding oscillation even on x86_64 CI and proves math.fsum passes cleanly.
+        X_sym, y_sym = _make_grouped_2x2(900, 300, 300, 900)
+        X_sym_aug = np.column_stack([np.ones(n), _standardize_design_matrix(X_sym)])
+        orig_nll_grad = wt.binary_logistic_nll_and_grad
+        jitter_calls = {"injected": 0}
+
+        def _noisy_blas_nll_grad(Xa: np.ndarray, yy: np.ndarray, b: np.ndarray):
+            nll_v, g_v = orig_nll_grad(Xa, yy, b)
+            if float(np.max(np.abs(g_v))) <= orig_tol:
+                jitter_calls["injected"] += 1
+                g_v = g_v + np.array([4.762402e-11, -3.14e-11], dtype=np.float64)
+            return nll_v, g_v
+
+        recorded_noisy: list[dict] = []
+        orig_handler = wt.handle_optimizer_convergence
+        with mock.patch.object(wt, "binary_logistic_nll_and_grad", side_effect=_noisy_blas_nll_grad), mock.patch.object(
+            wt,
+            "handle_optimizer_convergence",
+            side_effect=lambda **kw: (recorded_noisy.append(dict(kw)), orig_handler(**kw))[1],
+        ):
+            p_noisy = fit_binary_logistic_mle(X_sym, y_sym)
+        self.assertGreaterEqual(jitter_calls["injected"], 1)
+        self.assertEqual(len(recorded_noisy), 1)
+        self.assertTrue(recorded_noisy[0]["converged"])
+        self.assertLess(recorded_noisy[0]["nit"], 20)
+        self.assertLessEqual(recorded_noisy[0]["grad_norm"], orig_tol)
+        self.assertLessEqual(float(np.max(np.abs(_exact_binary_grad(X_sym_aug, p_noisy - y_sym)))), orig_tol)
+
+        # 3. Anti-false-pass (mid-band counterexample): orig_tol < grad_fsum <= trigger_tol MUST NOT pass!
+        #    On symmetric (900, 300, 300, 900) n=2400, nit=4 yields deterministic exact grad_fsum ~ 1.909e-10,
+        #    strictly inside (orig_tol=2.4e-11, trigger_tol=2.4e-9].
+        with self.assertRaises(GateBlockedError) as ctx_mid:
+            fit_binary_logistic_mle(X_sym, y_sym, max_iter=4)
+        self._assert_convergence_blocked(ctx_mid.exception)
+        self.assertEqual(ctx_mid.exception.diagnostics["optimizer_status"], 1)
+        self.assertEqual(ctx_mid.exception.diagnostics["nit"], 4)
+        mid_gn = float(ctx_mid.exception.diagnostics["grad_norm"])
+        self.assertGreater(mid_gn, orig_tol)
+        self.assertLessEqual(mid_gn, trigger_tol)
+
+        # Unconstrained max_iter=100 must NOT stop early at nit=4 (proves in-loop trigger band refuses early pass)
+        recorded_full: list[dict] = []
+        with mock.patch.object(
+            wt,
+            "handle_optimizer_convergence",
+            side_effect=lambda **kw: (recorded_full.append(dict(kw)), orig_handler(**kw))[1],
+        ):
+            fit_binary_logistic_mle(X_sym, y_sym, max_iter=100)
+        self.assertTrue(recorded_full[0]["converged"])
+        self.assertGreaterEqual(recorded_full[0]["nit"], 5)
+        self.assertLessEqual(recorded_full[0]["grad_norm"], orig_tol)
+
+        # Even if BLAS falsely under-reports grad_blas <= orig_tol (lucky cancellation) when true grad_fsum
+        # is in (orig_tol, trigger_tol], math.fsum verification STILL blocks!
+        def _underreporting_blas_nll_grad(Xa: np.ndarray, yy: np.ndarray, b: np.ndarray):
+            nll_v, g_v = orig_nll_grad(Xa, yy, b)
+            gn = float(np.max(np.abs(g_v)))
+            if orig_tol < gn <= trigger_tol:
+                g_v = np.full_like(g_v, 5.0e-12)
+            return nll_v, g_v
+
+        with mock.patch.object(wt, "binary_logistic_nll_and_grad", side_effect=_underreporting_blas_nll_grad):
+            with self.assertRaises(GateBlockedError) as ctx_lucky:
+                fit_binary_logistic_mle(X_sym, y_sym, max_iter=4)
+        self._assert_convergence_blocked(ctx_lucky.exception)
+        self.assertGreater(float(ctx_lucky.exception.diagnostics["grad_norm"]), orig_tol)
+        self.assertLessEqual(float(ctx_lucky.exception.diagnostics["grad_norm"]), trigger_tol)
+
+        # End-to-end CLI exit 3 with ZERO effect output when optimizer exhausts inside (orig_tol, trigger_tol]
+        proto_2400 = json.loads(EXAMPLE_PROTOCOL.read_text(encoding="utf-8"))
+        proto_2400["covariates"] = [{"name": "x_age_std", "type": "binary", "assessed_day_offset": 0}]
+        p_mid_path = self.base / "a2_midband_proto.json"
+        p_mid_path.write_text(json.dumps(proto_2400), encoding="utf-8")
+        c_mid_path = self.base / "a2_midband_cohort.csv"
+        with c_mid_path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["synthetic_case_id", "treatment_arm", "duration_day", "event_code", "x_age_std"],
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            for idx in range(n):
+                writer.writerow(
+                    {
+                        "synthetic_case_id": f"SYN-A2-{idx + 1:04d}",
+                        "treatment_arm": "strategy_active" if int(y_sym[idx]) == 1 else "strategy_control",
+                        "duration_day": 180.0,
+                        "event_code": 1 if (idx % 10 == 0) else 0,
+                        "x_age_std": int(X_sym[idx, 0]),
+                    }
+                )
+        out_mid = self.base / "a2_midband_out"
+        orig_fit_bin = wt.fit_binary_logistic_mle
+        with mock.patch.object(
+            wt,
+            "fit_binary_logistic_mle",
+            side_effect=lambda X, y, **kw: orig_fit_bin(X, y, max_iter=4),
+        ):
+            rc_mid = tte_cli.main(
+                [
+                    "diagnose",
+                    "--protocol",
+                    str(p_mid_path),
+                    "--cohort",
+                    str(c_mid_path),
+                    "--weight-method",
+                    "overlap",
+                    "--out",
+                    str(out_mid),
+                ]
+            )
+        self.assertEqual(rc_mid, 3)
+        self.assertFalse((out_mid / "weighted_cohort.csv").exists())
+        self.assertFalse((out_mid / "estimates.json").exists())
+        mid_diag = json.loads((out_mid / "diagnostics_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(mid_diag["gate_status"], "blocked")
+        self.assertFalse(mid_diag["optimizer_converged"])
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, {g["code"] for g in mid_diag["gate_failures"]})
+
+        # 4. Large-n=2400 complete separation MUST STILL strictly block (optimizer_status=4)
+        X_sep_2400 = np.concatenate([np.zeros(1200), np.ones(1200)])[:, None]
+        y_sep_2400 = np.concatenate([np.zeros(1200), np.ones(1200)])
+        with self.assertRaises(GateBlockedError) as ctx_sep_2400:
+            fit_binary_logistic_mle(X_sep_2400, y_sep_2400)
+        self._assert_convergence_blocked(ctx_sep_2400.exception)
+        self.assertEqual(ctx_sep_2400.exception.diagnostics["optimizer_status"], 4)
+
+        # 5. Large-n=2400 3-arm sorted multinomial converges cleanly with exact math.fsum score <= orig_gtol
+        rng3 = np.random.default_rng(42)
+        X_m3 = rng3.integers(0, 2, size=n).astype(float)[:, None]
+        arm_m3 = np.concatenate([np.zeros(800, dtype=np.int64), np.ones(800, dtype=np.int64), np.full(800, 2, dtype=np.int64)])
+        ps_m3 = fit_multinomial_logistic_mle(X_m3, arm_m3, 3)
+        X_m3_aug = np.column_stack([np.ones(n), _standardize_design_matrix(X_m3)])
+        Y_m3 = np.eye(3, dtype=np.float64)[arm_m3]
+        exact_m3 = float(np.max(np.abs(_exact_multinomial_grad(X_m3_aug, ps_m3[:, 1:] - Y_m3[:, 1:]))))
+        self.assertLessEqual(exact_m3, max(1e-11, 1e-13 * float(n), 1e-9))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit, logsumexp, softmax
@@ -139,6 +140,39 @@ def multinomial_logistic_nll_and_grad(
     return nll, grad_B.ravel()
 
 
+def _exact_binary_grad(X_aug: np.ndarray, resid: np.ndarray) -> np.ndarray:
+    """Exact IEEE-754 math.fsum gradient X_aug.T @ resid, immune to BLAS dgemv summation drift."""
+    return np.array(
+        [math.fsum((X_aug[:, j] * resid).tolist()) for j in range(X_aug.shape[1])],
+        dtype=np.float64,
+    )
+
+
+def _exact_binary_nll(X_aug: np.ndarray, y: np.ndarray, beta: np.ndarray) -> float:
+    """Exact IEEE-754 math.fsum binary logistic negative log-likelihood for near-ULP line search."""
+    eta = X_aug @ beta
+    nll_terms = np.where(
+        eta >= 0.0,
+        np.logaddexp(0.0, -eta) + (1.0 - y) * eta,
+        np.logaddexp(0.0, eta) - y * eta,
+    )
+    return float(math.fsum(nll_terms.tolist()))
+
+
+def _exact_multinomial_grad(X_aug: np.ndarray, diff: np.ndarray) -> np.ndarray:
+    """Exact IEEE-754 math.fsum gradient (diff.T @ X_aug).ravel(), immune to BLAS dgemm summation drift."""
+    km1 = diff.shape[1]
+    d = X_aug.shape[1]
+    out = np.empty(km1 * d, dtype=np.float64)
+    idx = 0
+    for k in range(km1):
+        dk = diff[:, k]
+        for j in range(d):
+            out[idx] = math.fsum((dk * X_aug[:, j]).tolist())
+            idx += 1
+    return out
+
+
 def _has_binary_complete_separation(eta: np.ndarray, y: np.ndarray) -> bool:
     """Exact Albert & Anderson (1984) Theorem 1 complete-separation certificate for binary logistic MLE."""
     if eta.size == 0 or not np.all(np.isfinite(eta)):
@@ -237,8 +271,10 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
     beta = np.zeros(p + 1, dtype=np.float64)
 
     nll, grad = binary_logistic_nll_and_grad(X_aug, y_f, beta)
-    ulp_tol = max(tol, 1e-14 * float(n))
+    orig_tol = max(tol, 1e-14 * float(n))
+    trigger_tol = max(orig_tol, 1e-12 * float(n))
     nit = 0
+    last_step_norm = float("inf")
     converged = False
     status = 1
     message = f"Maximum iterations ({max_iter}) reached before convergence"
@@ -254,12 +290,30 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
             message = "Complete linear separation detected (no finite unpenalized binary logistic MLE)"
             break
         grad_norm = float(np.max(np.abs(grad)))
-        if grad_norm <= tol or (nit > 0 and grad_norm <= ulp_tol):
-            converged = True
-            status = 0
-            message = "Optimization terminated successfully"
-            break
+        accept_tol = orig_tol if nit > 0 else tol
         prob = expit(eta)
+        grad_for_step = grad
+        used_exact_grad = False
+        exact_grad_norm = grad_norm
+        if grad_norm <= trigger_tol or (nit > 0 and last_step_norm <= 1e-12):
+            exact_grad = _exact_binary_grad(X_aug, prob - y_f)
+            if np.all(np.isfinite(exact_grad)):
+                exact_grad_norm = float(np.max(np.abs(exact_grad)))
+                if exact_grad_norm <= accept_tol:
+                    grad = exact_grad
+                    grad_norm = exact_grad_norm
+                    converged = True
+                    status = 0
+                    message = "Optimization terminated successfully"
+                    break
+                if float(np.max(np.abs(grad - exact_grad))) > 0.05 * exact_grad_norm:
+                    grad_for_step = exact_grad
+                    used_exact_grad = True
+            elif grad_norm <= accept_tol:
+                converged = True
+                status = 0
+                message = "Optimization terminated successfully"
+                break
         w = prob * (1.0 - prob)
         if float(np.max(w)) < 1e-15:
             status = 2
@@ -267,9 +321,9 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
             break
         hess = (X_aug * np.maximum(w, 1e-14)[:, None]).T @ X_aug
         try:
-            step = np.linalg.solve(hess, grad)
+            step = np.linalg.solve(hess, grad_for_step)
         except np.linalg.LinAlgError:
-            step, *_ = np.linalg.lstsq(hess + 1e-12 * np.eye(p + 1), grad, rcond=None)
+            step, *_ = np.linalg.lstsq(hess + 1e-12 * np.eye(p + 1), grad_for_step, rcond=None)
         if not np.all(np.isfinite(step)):
             status = 3
             message = "Non-finite Newton step encountered"
@@ -278,15 +332,25 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
         # Backtracking line search on exact unclipped log-sum-exp NLL
         alpha = 1.0
         accepted = False
+        nll_exact_ref = _exact_binary_nll(X_aug, y_f, beta) if used_exact_grad else nll
         while alpha >= 1e-10:
             cand = beta - alpha * step
             cand_nll, cand_grad = binary_logistic_nll_and_grad(X_aug, y_f, cand)
-            if np.isfinite(cand_nll) and np.all(np.isfinite(cand_grad)) and cand_nll <= nll + 1e-12:
-                beta = cand
-                nll = cand_nll
-                grad = cand_grad
-                accepted = True
-                break
+            if np.isfinite(cand_nll) and np.all(np.isfinite(cand_grad)):
+                nll_ok = cand_nll <= nll + 1e-12
+                if (not nll_ok) and used_exact_grad:
+                    cand_nll_exact = _exact_binary_nll(X_aug, y_f, cand)
+                    cand_exact_grad = _exact_binary_grad(X_aug, expit(X_aug @ cand) - y_f)
+                    if np.isfinite(cand_nll_exact) and np.all(np.isfinite(cand_exact_grad)):
+                        cand_exact_gn = float(np.max(np.abs(cand_exact_grad)))
+                        nll_ok = cand_nll_exact <= nll_exact_ref + 1e-12 and cand_exact_gn < exact_grad_norm
+                if nll_ok:
+                    beta = cand
+                    nll = cand_nll
+                    grad = cand_grad
+                    last_step_norm = float(np.max(np.abs(alpha * step)))
+                    accepted = True
+                    break
             alpha *= 0.5
         nit += 1
         if not accepted:
@@ -304,6 +368,14 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
     )
     grad_norm_final = float(np.max(np.abs(grad_final))) if np.all(np.isfinite(grad_final)) else float("nan")
     param_norm_final = float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float("nan")
+    accept_tol_final = orig_tol if nit > 0 else tol
+    if finite_all and (
+        grad_norm_final <= trigger_tol
+        or (nit > 0 and last_step_norm <= 1e-12)
+    ):
+        exact_final = _exact_binary_grad(X_aug, expit(eta_final) - y_f)
+        if np.all(np.isfinite(exact_final)):
+            grad_norm_final = float(np.max(np.abs(exact_final)))
 
     if not finite_all:
         converged = False
@@ -313,7 +385,7 @@ def fit_binary_logistic_mle(X: np.ndarray, y: np.ndarray, *, max_iter: int = 100
         converged = False
         status = 4
         message = "Complete linear separation detected (no finite unpenalized binary logistic MLE)"
-    elif grad_norm_final <= (ulp_tol if nit > 0 else tol):
+    elif grad_norm_final <= accept_tol_final:
         converged = True
         status = 0
         message = "Optimization terminated successfully"
@@ -430,9 +502,15 @@ def fit_multinomial_logistic_mle(
         and np.all(np.isfinite(logits_cur))
     )
     grad_norm = float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else float("nan")
-    ulp_gtol = max(gtol, 1e-13 * float(n))
+    orig_gtol = max(gtol, 1e-13 * float(n))
+    trigger_gtol = max(orig_gtol, 1e-12 * float(n))
     separated = bool(finite_all and _has_multinomial_complete_separation(logits_cur, arm_arr, Y))
-    converged = bool(res.success and finite_all and (not separated) and grad_norm <= max(ulp_gtol, 1e-9))
+    bfgs_accept_gtol = max(orig_gtol, 1e-9)
+    if finite_all and (not separated) and res.success and bfgs_accept_gtol < grad_norm <= trigger_gtol:
+        exact_m_grad = _exact_multinomial_grad(X_aug, softmax(logits_cur, axis=1)[:, 1:] - Y[:, 1:])
+        if np.all(np.isfinite(exact_m_grad)):
+            grad_norm = float(np.max(np.abs(exact_m_grad)))
+    converged = bool(res.success and finite_all and (not separated) and grad_norm <= bfgs_accept_gtol)
 
     # When BFGS hits float64 Wolfe line-search precision loss (status==2) near a genuine interior optimum,
     # refine with exact block Newton polish to achieve machine-precision score balance without altering MLE.
@@ -445,15 +523,32 @@ def fit_multinomial_logistic_mle(
         and (grad_norm / max(n, 1)) <= 1e-4
     ):
         for _ in range(10):
-            if grad_norm <= ulp_gtol:
-                converged = True
-                status = 0
-                message = "Optimization terminated successfully after exact Newton polish"
-                break
             probs_cur = softmax(logits_cur, axis=1)
+            grad_for_step = grad
+            used_exact_m_grad = False
+            exact_m_gn = grad_norm
+            if grad_norm <= trigger_gtol:
+                exact_m_grad = _exact_multinomial_grad(X_aug, probs_cur[:, 1:] - Y[:, 1:])
+                if np.all(np.isfinite(exact_m_grad)):
+                    exact_m_gn = float(np.max(np.abs(exact_m_grad)))
+                    if exact_m_gn <= orig_gtol:
+                        grad = exact_m_grad
+                        grad_norm = exact_m_gn
+                        converged = True
+                        status = 0
+                        message = "Optimization terminated successfully after exact Newton polish"
+                        break
+                    if float(np.max(np.abs(grad - exact_m_grad))) > 0.05 * exact_m_gn:
+                        grad_for_step = exact_m_grad
+                        used_exact_m_grad = True
+                elif grad_norm <= orig_gtol:
+                    converged = True
+                    status = 0
+                    message = "Optimization terminated successfully after exact Newton polish"
+                    break
             H = _multinomial_hessian(X_aug, probs_cur, num_arms)
             try:
-                step = np.linalg.solve(H, grad)
+                step = np.linalg.solve(H, grad_for_step)
             except np.linalg.LinAlgError:
                 break
             if not np.all(np.isfinite(step)):
@@ -465,14 +560,24 @@ def fit_multinomial_logistic_mle(
                 cand_nll, cand_grad = _obj_and_grad(cand)
                 if np.isfinite(cand_nll) and np.all(np.isfinite(cand_grad)):
                     cand_gn = float(np.max(np.abs(cand_grad)))
-                    if cand_nll <= nll + 1e-11 and cand_gn < grad_norm:
+                    cand_B = cand.reshape((num_arms - 1, d))
+                    cand_logits = np.zeros((n, num_arms), dtype=np.float64)
+                    cand_logits[:, 1:] = X_aug @ cand_B.T
+                    cand_gn_cmp = cand_gn
+                    if used_exact_m_grad and np.all(np.isfinite(cand_logits)):
+                        cand_exact_grad = _exact_multinomial_grad(
+                            X_aug, softmax(cand_logits, axis=1)[:, 1:] - Y[:, 1:]
+                        )
+                        if np.all(np.isfinite(cand_exact_grad)):
+                            cand_gn_cmp = float(np.max(np.abs(cand_exact_grad)))
+                    ref_gn = exact_m_gn if used_exact_m_grad else grad_norm
+                    if cand_nll <= nll + 1e-11 and cand_gn_cmp < ref_gn:
                         theta = cand
                         nll = cand_nll
                         grad = cand_grad
-                        grad_norm = cand_gn
-                        B_cur = theta.reshape((num_arms - 1, d))
-                        logits_cur = np.zeros((n, num_arms), dtype=np.float64)
-                        logits_cur[:, 1:] = X_aug @ B_cur.T
+                        grad_norm = cand_gn_cmp
+                        B_cur = cand_B
+                        logits_cur = cand_logits
                         nit += 1
                         improved = True
                         break
@@ -482,10 +587,20 @@ def fit_multinomial_logistic_mle(
         if np.all(np.isfinite(logits_cur)) and _has_multinomial_complete_separation(logits_cur, arm_arr, Y):
             separated = True
             converged = False
-        elif np.all(np.isfinite(theta)) and np.all(np.isfinite(grad)) and grad_norm <= ulp_gtol:
-            converged = True
-            status = 0
-            message = "Optimization terminated successfully after exact Newton polish"
+        else:
+            if (
+                np.all(np.isfinite(theta))
+                and np.all(np.isfinite(grad))
+                and np.all(np.isfinite(logits_cur))
+                and grad_norm <= trigger_gtol
+            ):
+                exact_m_final = _exact_multinomial_grad(X_aug, softmax(logits_cur, axis=1)[:, 1:] - Y[:, 1:])
+                if np.all(np.isfinite(exact_m_final)):
+                    grad_norm = float(np.max(np.abs(exact_m_final)))
+            if np.all(np.isfinite(theta)) and np.all(np.isfinite(grad)) and grad_norm <= orig_gtol:
+                converged = True
+                status = 0
+                message = "Optimization terminated successfully after exact Newton polish"
 
     finite_all = bool(
         np.all(np.isfinite(theta))
