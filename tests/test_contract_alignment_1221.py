@@ -82,6 +82,11 @@ CLI = {
     "L4": {"validate-ltmle-protocol": {"--protocol"}, "synth-ltmle": {"--protocol", "--out"}, "run-ltmle": {"--protocol", "--cohort", "--out"}},
     "S3": {"validate-misclassification-protocol": {"--protocol"}, "run-misclassification-qba": {"--protocol", "--out"}},
     "S4": {"validate-exposure-misclassification-protocol": {"--protocol"}, "run-exposure-misclassification-qba": {"--protocol", "--out"}},
+    "F02": {
+        "validate-transportability-protocol": {"--protocol"},
+        "synth-transportability": {"--protocol", "--out"},
+        "transportability": {"--protocol", "--out"},
+    },
 }
 ROUTES = {
     "L2": ("/api/v1/tte/sequential/run-synthetic", "run_sequential_target_trials", "EMULATRX_ENABLE_SEQUENTIAL_TRIALS"),
@@ -89,6 +94,7 @@ ROUTES = {
     "L4": ("/api/v1/tte/ltmle/run-synthetic", "run_ltmle_synthetic", "EMULATRX_ENABLE_LTMLE"),
     "S3": ("/api/v1/tte/misclassification-qba", "run_outcome_misclassification_qba", "EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA"),
     "S4": ("/api/v1/tte/exposure-misclassification-qba", "run_exposure_misclassification_qba", "EMULATRX_ENABLE_EXPOSURE_MISCLASSIFICATION_QBA"),
+    "F02": ("/api/v1/tte/transportability/run-synthetic", "run_transportability_iosw", "EMULATRX_ENABLE_TRANSPORTABILITY"),
     "W3": ("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", None, "EMULATRX_ENABLE_WIZARD_LONGITUDINAL"),
 }
 
@@ -155,23 +161,31 @@ class ContractAlignment1221(unittest.TestCase):
         self.assertEqual(len(CANONICAL_TOOLS), len(registry_canonical))
         self.assertEqual(len(LEGACY_TOOL_ALIASES), len(registry_aliases))
         self.assertTrue(registry_canonical.isdisjoint(registry_aliases))
-        self.assertEqual(len(registry_canonical), 28)
-        self.assertEqual(len(md_canonical), 28)
+        self.assertEqual(len(registry_canonical), 29)
+        self.assertEqual(len(md_canonical), 29)
         self.assertEqual(len(md_aliases), 6)
         self.assertEqual(md_aliases, BASELINE_LEGACY_ALIASES)
         self.assertTrue(BASELINE_CANONICAL_TOOLS.issubset(md_canonical))
         self.assertIn("cancel_synthetic_run", md_canonical)
         self.assertIn("run_exposure_misclassification_qba", md_canonical)
+        self.assertIn("run_transportability_iosw", md_canonical)
         self.assertEqual((md_canonical, md_aliases), (html_canonical, html_aliases))
         self.assertEqual((md_canonical, md_aliases), (registry_canonical, registry_aliases))
         self.assertEqual(set(actual), registry_canonical | registry_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}
         self.assertEqual(len(RESOURCE_URIS), len(set(RESOURCE_URIS)))
-        self.assertEqual(len(resources), 11)
+        self.assertEqual(len(resources), 12)
         self.assertEqual(resources, set(RESOURCE_URIS))
         self.assertTrue(BASELINE_RESOURCE_URIS.issubset(resources))
         self.assertTrue(BASELINE_RESOURCE_URIS.issubset(set(RESOURCE_URIS)))
-        for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1", "tte-exposure-misclassification-v1"):
+        for schema in (
+            "tte-sequential-v1",
+            "tte-gformula-v1",
+            "tte-ltmle-v1",
+            "tte-misclassification-v1",
+            "tte-exposure-misclassification-v1",
+            "tte-transportability-v1",
+        ):
             self.assertIn(f"emulatrx://schemas/{schema}", resources)
         paths = {route.path for route in self.service.inner.routes}
         md_section = MD.split("## EmulatRx-1221-CONTRACT", 1)[1]
@@ -294,6 +308,8 @@ class ContractAlignment1221(unittest.TestCase):
         self.assertIn("test_tte_*.py", inventory_script)
         self.assertIn("test_exposure_misclassification_qba.py", inventory_script)
         self.assertRegex(service_job, r"run: .*unittest discover -s tests -p 'test_exposure_misclassification_qba.py' -v")
+        self.assertIn("test_transportability.py", inventory_script)
+        self.assertRegex(service_job, r"run: .*unittest discover -s tests -p 'test_transportability.py' -v")
         self.assertIn("test_wizard_w4.py", inventory_script)
         self.assertIn("tte_ci_shards.py verify", foundation_job)
         self.assertIn("needs: [tte-inventory, tte-shard]", foundation_job)

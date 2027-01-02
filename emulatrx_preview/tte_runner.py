@@ -3979,6 +3979,124 @@ class TTERunner:
                     "diagnostics": blocked.diagnostics if blocked else result["pba"]["diagnostics"],
                     "available_artifacts": self.artifacts(run_id)}
 
+    def run_transportability_iosw(
+        self,
+        protocol: dict,
+        *,
+        source_cohort_csv: str | None = None,
+        target_cohort_csv: str | None = None,
+    ) -> dict:
+        """Run synthetic-only transportability (IOSW/OR/DR) and persist Scope-A aggregate artifacts only."""
+        from emulatrx_tte.transportability import (
+            analyze_transportability,
+            assert_transportability_enabled,
+            render_transportability_report,
+            render_transportability_svg,
+            validate_transportability_protocol,
+        )
+
+        assert_transportability_enabled()
+        if not isinstance(protocol, dict):
+            raise ContractError("TRANSPORTABILITY_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
+        if protocol.get("data_mode") != "synthetic_only":
+            raise ContractError("TRANSPORTABILITY_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
+        if source_cohort_csv is not None and not isinstance(source_cohort_csv, str):
+            raise ContractError("INVALID_TRANSPORTABILITY_COHORT", "source_cohort_csv must be a UTF-8 CSV string")
+        if target_cohort_csv is not None and not isinstance(target_cohort_csv, str):
+            raise ContractError("INVALID_TRANSPORTABILITY_COHORT", "target_cohort_csv must be a UTF-8 CSV string")
+        validate_transportability_protocol(protocol)
+
+        blocked = None
+        result = None
+        try:
+            result = analyze_transportability(
+                protocol,
+                source_csv=source_cohort_csv,
+                target_csv=target_cohort_csv,
+            )
+        except GateBlockedError as exc:
+            blocked = exc
+
+        ns = self._namespace()
+        with self._tenant_lock(ns, shared=False):
+            self._enforce_protected_quota_before_create(ns)
+            run_id, dest = self._allocate_run_dir(ns)
+            now = self._now_utc_iso()
+            try:
+                status = {
+                    "run_id": run_id,
+                    "user_namespace": ns,
+                    "state": "adopting",
+                    "kind": "transportability_iosw",
+                    "project_mode": "synthetic_only",
+                    "source_mode": "synthetic_only",
+                    "gate_status": "blocked" if blocked else "passed",
+                    "stage": "adopting",
+                    "queued_utc": now,
+                    "started_utc": now,
+                }
+                self._write_status(dest, status)
+                if blocked is not None:
+                    diagnostics = blocked.diagnostics
+                    _atomic_write_bytes(
+                        self._assert_run_artifact_contained(dest, dest / "transportability_diagnostics.json"),
+                        _bytes(diagnostics),
+                    )
+                    report_html = render_transportability_report(None, diagnostics)
+                else:
+                    assert result is not None
+                    diagnostics = result["diagnostics"]
+                    _atomic_write_bytes(
+                        self._assert_run_artifact_contained(dest, dest / "transportability_diagnostics.json"),
+                        _bytes(diagnostics),
+                    )
+                    _atomic_write_bytes(
+                        self._assert_run_artifact_contained(dest, dest / "transportability_estimates.json"),
+                        _bytes(result),
+                    )
+                    _atomic_write_bytes(
+                        self._assert_run_artifact_contained(dest, dest / "transportability_comparison.svg"),
+                        render_transportability_svg(result).encode("utf-8"),
+                    )
+                    report_html = render_transportability_report(result)
+                _atomic_write_bytes(
+                    self._assert_run_artifact_contained(dest, dest / "transportability_report.html"),
+                    report_html.encode("utf-8"),
+                )
+                names = sorted(path.name for path in dest.iterdir() if path.name != "status.json")
+                manifest = {
+                    "source_mode": "synthetic_only",
+                    "output_paths": names,
+                    "output_sha256": {name: _sha256(dest / name) for name in names},
+                }
+                _atomic_write_bytes(
+                    self._assert_run_artifact_contained(dest, dest / "run_manifest.json"),
+                    _bytes(manifest),
+                )
+                status.update(
+                    state="blocked" if blocked else "completed",
+                    stage="blocked" if blocked else "completed",
+                    finished_utc=self._monotonic_terminal_utc_iso(status),
+                )
+                if blocked is not None:
+                    status["error_code"] = blocked.code
+                self._write_status(dest, status)
+                if is_synthetic_instance_only():
+                    verify_synthetic_run_dir(dest)
+            except Exception:
+                shutil.rmtree(dest)
+                raise
+
+            payload = {
+                **status,
+                "error_code": blocked.code if blocked else None,
+                "diagnostics": diagnostics,
+                "available_artifacts": self.artifacts(run_id),
+            }
+            if blocked is None:
+                payload["estimates"] = result
+            return payload
+
     def _attach_misclassification_to_upstream(self, upstream_dir: Path, result: dict) -> None:
         """Refresh a passed synthetic run's sensitivity section and both hash maps atomically."""
         from emulatrx_tte.misclassification_qba import render_qba_svg
@@ -5644,6 +5762,16 @@ class TTERunner:
             if status.get("gate_status") == "passed":
                 result["estimates"] = summary
             return result
+        if kind == "transportability_iosw":
+            from emulatrx_tte.transportability import assert_transportability_enabled
+            assert_transportability_enabled()
+            result = {**status, "available_artifacts": self.artifacts(run_id, _status_override=status)}
+            diag_path = self._assert_run_artifact_contained(path, path / "transportability_diagnostics.json")
+            result["diagnostics"] = json.loads(diag_path.read_text(encoding="utf-8"))
+            if status.get("gate_status") == "passed":
+                est_path = self._assert_run_artifact_contained(path, path / "transportability_estimates.json")
+                result["estimates"] = json.loads(est_path.read_text(encoding="utf-8"))
+            return result
         if kind == "synthetic_tte":
             diagnostic = json.loads((path / "diagnostics" / "diagnostics_summary.json").read_text(encoding="utf-8"))
             _, screening_attrition = _csv_rows(path / "screen" / "eligibility_attrition.csv", limit=30)
@@ -5757,6 +5885,13 @@ class TTERunner:
             names = ["status.json", "run_manifest.json", "clinician_executive_dossier.html"]
             names += (["exposure_misclassification_diagnostics.json"] if status.get("gate_status") == "blocked"
                       else ["exposure_misclassification_qba.json", "exposure_misclassification_qba.svg"])
+            return [name for name in names if self._is_contained_regular_artifact(path, name)]
+        if kind == "transportability_iosw":
+            from emulatrx_tte.transportability import assert_transportability_enabled
+            assert_transportability_enabled()
+            names = ["status.json", "run_manifest.json", "transportability_diagnostics.json", "transportability_report.html"]
+            if status.get("gate_status") == "passed":
+                names += ["transportability_estimates.json", "transportability_comparison.svg"]
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "ltmle":
             from emulatrx_tte._common import is_ltmle_enabled
@@ -6411,6 +6546,9 @@ class TTERunner:
                 from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
                 if not is_exposure_misclassification_qba_enabled():
                     raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
+            if run_status.get("kind") == "transportability_iosw":
+                from emulatrx_tte.transportability import assert_transportability_enabled
+                assert_transportability_enabled()
         if name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
         if name in ("subgroup_hte.json", "subgroup_hte.svg"):
@@ -6423,6 +6561,9 @@ class TTERunner:
             from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
             if not is_exposure_misclassification_qba_enabled():
                 raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
+        if name in ("transportability_diagnostics.json", "transportability_estimates.json", "transportability_comparison.svg", "transportability_report.html") or run_status.get("kind") == "transportability_iosw":
+            from emulatrx_tte.transportability import assert_transportability_enabled
+            assert_transportability_enabled()
         candidate = run_dir / name
         resolved = self._assert_run_artifact_contained(run_dir, candidate)
         if name not in self.artifacts(run_id):
@@ -6514,6 +6655,10 @@ class TTERunner:
                 if not is_sequential_trials_enabled():
                     raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "Sequential trials are disabled")
                 return self.artifact_path(run_id, "sequential_report.html").read_text(encoding="utf-8")
+            if status.get("kind") == "transportability_iosw":
+                from emulatrx_tte.transportability import assert_transportability_enabled
+                assert_transportability_enabled()
+                return self.artifact_path(run_id, "transportability_report.html").read_text(encoding="utf-8")
             assert_executive_dossier_enabled()
             result = self.get(run_id)
             if result["state"] not in ("completed", "blocked"):

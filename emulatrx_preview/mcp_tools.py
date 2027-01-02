@@ -23,7 +23,14 @@ from emulatrx_tte import (
     search_candidate_rcts,
     verify_and_enrich_target_rct,
 )
-from emulatrx_tte._common import ContractError, MAX_USER_COHORT_BYTES, is_sequential_trials_enabled, is_gformula_enabled, is_ltmle_enabled
+from emulatrx_tte._common import (
+    ContractError,
+    MAX_USER_COHORT_BYTES,
+    is_gformula_enabled,
+    is_ltmle_enabled,
+    is_sequential_trials_enabled,
+    is_transportability_enabled,
+)
 from emulatrx_tte.ccw import run_ccw_synthetic_pipeline, validate_ccw_protocol_dict
 from emulatrx_tte.cohort_ingest import detect_missing_clinical_semantics, ingest_user_cohort
 from emulatrx_tte.diagnostics import diagnose_cohort
@@ -33,7 +40,7 @@ from emulatrx_tte.executive_dossier import (
     assert_executive_dossier_enabled,
 )
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
-from emulatrx_tte.mcp_server import register_subgroup_hte_tool
+from emulatrx_tte.mcp_server import register_subgroup_hte_tool, register_transportability_tool
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
     _normalize_any_protocol,
@@ -85,6 +92,7 @@ CANONICAL_TOOLS = (
     "run_sequential_target_trials",
     "run_outcome_misclassification_qba",
     "run_exposure_misclassification_qba",
+    "run_transportability_iosw",
     "run_gformula_synthetic",
     "run_ltmle_synthetic",
     "cancel_synthetic_run",
@@ -113,6 +121,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-ltmle-v1",
     "emulatrx://schemas/tte-misclassification-v1",
     "emulatrx://schemas/tte-exposure-misclassification-v1",
+    "emulatrx://schemas/tte-transportability-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -187,6 +196,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     """Register core TTE and subgroup tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
     register_subgroup_hte_tool(mcp, runner)
+    register_transportability_tool(mcp, runner)
 
     def _resolve_file(file_path: str) -> Path:
         candidate = Path(file_path).expanduser().resolve()
@@ -1535,6 +1545,8 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             raise ContractError("GFORMULA_DISABLED", "GFORMULA_DISABLED: module disabled")
         if status.get("kind") == "sequential_trials" and not is_sequential_trials_enabled():
             raise ContractError("SEQUENTIAL_TRIALS_DISABLED", "SEQUENTIAL_TRIALS_DISABLED: Sequential trials are disabled")
+        if status.get("kind") == "transportability_iosw" and not is_transportability_enabled():
+            raise ContractError("TRANSPORTABILITY_DISABLED", "TRANSPORTABILITY_DISABLED: Target-population transportability module is disabled")
 
     @mcp.tool(description="List every allowed run artifact with its full byte count and SHA-256 for Agent verification.")
     def get_tte_artifact_manifest(run_id: str) -> dict:
@@ -1588,6 +1600,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         if kind == "sequential_trials":
             _sequential_read_guard(run_id)
             return root / "sequential_estimates.json", "sequential_trials"
+        if kind == "transportability_iosw":
+            _sequential_read_guard(run_id)
+            return root / "transportability_estimates.json", "transportability_iosw"
         return root / "bundle" / "estimates.json", "static_or_landmark"
 
     @mcp.tool(description="Return the clinician-facing 3-tier summary. Blocked runs omit point estimates.")
@@ -1595,7 +1610,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         root = runner._path(run_id)
         status = verify_synthetic_run_dir(root) if is_synthetic_instance_only() else runner._status(root)
         kind = status.get("kind")
-        if kind in ("outcome_misclassification_qba", "exposure_misclassification_qba"):
+        if kind in ("outcome_misclassification_qba", "exposure_misclassification_qba", "transportability_iosw"):
             return runner.get(run_id)
         if kind == "ltmle":
             _sequential_read_guard(run_id)
@@ -1800,6 +1815,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     def tte_exposure_misclassification_schema() -> str:
         return _read_repo_text("schemas", "tte-exposure-misclassification-v1.schema.json")
 
+    @mcp.resource("emulatrx://schemas/tte-transportability-v1", mime_type="application/schema+json")
+    def tte_transportability_schema() -> str:
+        return _read_repo_text("schemas", "tte-transportability-v1.schema.json")
+
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:
         from emulatrx_tte.sample_cohorts import SAMPLE_COHORT_SPECS, SAMPLE_ID_ALIASES
@@ -1832,6 +1851,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
             "TIPPING_CONTOUR_FEATURE_DISABLED: EMULATRX_ENABLE_TIPPING_CONTOUR=0 disables 2D Ding & VanderWeele tipping-point contour JSON/SVG generation and tipping-contour CLI.\n"
             "Exit 2: protocol contract violation. Fix the protocol and write to a new output directory.\n"
             "Exit 3 POSITIVITY_VIOLATION / ESS_RATIO_BELOW_MIN / SMD_EXCEEDS_MAX / POST_GRACE_SMD_EXCEEDS_MAX: diagnostic gate blocked. Do not report point estimates.\n"
+            "Exit 3 TRANSPORT_POSITIVITY_VIOLATION / TRANSPORT_ESS_OR_WEIGHT_BLOCKED: synthetic transportability zero-overlap or ESS/weight gate blocked. Zero transported estimates emitted; missing-reference subgroups are explicitly listed. TRANSPORTABILITY_DISABLED when EMULATRX_ENABLE_TRANSPORTABILITY=0.\n"
             "PATH_TRAVERSAL_BLOCKED: HTTP file_path must stay inside EMULATRX_MCP_ALLOWED_INGEST_DIR.\n"
             "UPLOAD_TICKET_EXPIRED / UPLOAD_TICKET_INVALID: tickets are single-use and live for 600 seconds.\n"
             "BENCHMARK_UNAVAILABLE_NO_RESULTS_SECTION / BENCHMARK_BLOCKED_PROTOCOL_OR_ENDPOINT_MISMATCH / "
