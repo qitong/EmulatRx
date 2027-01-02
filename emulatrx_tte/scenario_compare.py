@@ -5,10 +5,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 
-from ._common import ContractError, parse_strict_bool_env
+from ._common import ContractError, is_synthetic_instance_only, parse_strict_bool_env
 from .design_freeze import field_diff, frozen_digest, sha256_json
 
 
@@ -41,10 +42,49 @@ def _read_json(path: Path) -> dict:
     return value
 
 
+def _checked_artifact(run_dir: Path, *parts: str) -> Path:
+    """Reject lexical or resolved escapes and symlinks at every run artifact level."""
+    if run_dir.is_symlink():
+        raise ContractError("DESIGN_STORE_INVALID", "Run path contains a symlink")
+    resolved_run = run_dir.resolve()
+    path = run_dir
+    for part in parts:
+        if part in ("", ".", "..") or "/" in part or "\\" in part:
+            raise ContractError("DESIGN_STORE_INVALID", "Invalid artifact path")
+        path = path / part
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_run):
+            raise ContractError("DESIGN_STORE_INVALID", "Run artifact path is unsafe")
+    return path
+
+
+def _verified_diagnostics(run_dir: Path, receipt: dict) -> dict:
+    summary_path = _checked_artifact(run_dir, "diagnostics", "diagnostics_summary.json")
+    manifest_path = _checked_artifact(run_dir, "diagnostics", "run_manifest.json")
+    manifest = _read_json(manifest_path)
+    output_hashes = manifest.get("output_sha256")
+    expected = output_hashes.get("diagnostics_summary.json") if isinstance(output_hashes, dict) else None
+    if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or manifest.get("normalized_protocol_sha256") != receipt["normalized_protocol_sha256"]):
+        raise ContractError("DESIGN_STORE_INVALID", "Diagnostic manifest provenance mismatch")
+    if summary_path.is_symlink() or not summary_path.is_file() or summary_path.stat().st_size > 1_000_000:
+        raise ContractError("DESIGN_STORE_INVALID", "Diagnostic summary is unavailable")
+    try:
+        raw = summary_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ContractError("DESIGN_STORE_INVALID", "Diagnostic summary digest mismatch")
+        summary = json.loads(raw)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ContractError("DESIGN_STORE_INVALID", "Diagnostic summary is invalid") from exc
+    if not isinstance(summary, dict):
+        raise ContractError("DESIGN_STORE_INVALID", "Diagnostic summary is invalid")
+    return {key: summary.get(key) for key in
+            ("ess_diagnostics", "max_abs_smd_weighted", "retained_arm_counts")}
+
+
 def _load_run(run_dir: Path, expected_run_id: str | None = None) -> dict:
     if run_dir.is_symlink() or not run_dir.is_dir():
         raise ContractError("RUN_NOT_FOUND", "Run is unavailable")
-    status = _read_json(run_dir / "status.json")
+    status = _read_json(_checked_artifact(run_dir, "status.json"))
     run_id = status.get("run_id")
     if (not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
             or run_dir.name != run_id or (expected_run_id is not None and expected_run_id != run_id)):
@@ -57,7 +97,7 @@ def _load_run(run_dir: Path, expected_run_id: str | None = None) -> dict:
         raise ContractError("DESIGN_NOT_FROZEN", "Run has not reached a terminal state")
     cohort = _cohort_path(run_dir)
     _assert_syn_ids(cohort)
-    receipt = _read_json(run_dir / "frozen_design.json")
+    receipt = _read_json(_checked_artifact(run_dir, "frozen_design.json"))
     if receipt.get("schema_version") != "emulatrx-design-freeze-v1" or receipt.get("human_confirmed") is not True:
         raise ContractError("DESIGN_NOT_FROZEN", "Design lacks a human-confirmed immutable freeze")
     normalized = receipt.get("normalized_protocol")
@@ -81,13 +121,21 @@ def _load_run(run_dir: Path, expected_run_id: str | None = None) -> dict:
             or receipt.get("seed") != status.get("seed")
             or receipt.get("cases") != status.get("case_count")):
         raise ContractError("DESIGN_STORE_INVALID", "Frozen preflight provenance mismatch")
+    if diagnostics.get("ess_diagnostics") is None or diagnostics.get("max_abs_smd_weighted") is None:
+        fallback = _verified_diagnostics(run_dir, receipt)
+        diagnostics = {**diagnostics,
+                       "ess_diagnostics": diagnostics.get("ess_diagnostics") if diagnostics.get("ess_diagnostics") is not None
+                       else fallback["ess_diagnostics"],
+                       "max_abs_smd_weighted": diagnostics.get("max_abs_smd_weighted") if diagnostics.get("max_abs_smd_weighted") is not None
+                       else fallback["max_abs_smd_weighted"],
+                       "retained_arm_counts": fallback["retained_arm_counts"]}
     return {"run_id": run_id, "frozen_protocol_sha256": digest, "receipt": receipt,
             "diagnostics": diagnostics, "run_dir": run_dir, "cohort_path": cohort}
 
 
 def _cohort_path(run_dir: Path) -> Path:
-    static = run_dir / "cohort" / "cohort.csv"
-    return static if static.is_file() else run_dir / "cohort.csv"
+    static = _checked_artifact(run_dir, "cohort", "cohort.csv")
+    return static if static.is_file() else _checked_artifact(run_dir, "cohort.csv")
 
 
 def _assert_syn_ids(path: Path) -> None:
@@ -116,11 +164,14 @@ def _metric(record: dict) -> dict:
     diagnostics = record["diagnostics"]
     retained = diagnostics.get("eligible_rows")
     arm_counts = diagnostics.get("arm_counts")
+    retained_arm_counts = diagnostics.get("retained_arm_counts")
     # Primary and complementary suppression: once any arm is sparse, suppress
     # the total and both arm counts so the small cell cannot be reconstructed.
     sparse = isinstance(retained, int) and retained < 5
     if isinstance(arm_counts, dict):
         sparse = sparse or any(type(n) in (int, float) and n < 5 for n in arm_counts.values())
+    if isinstance(retained_arm_counts, dict):
+        sparse = sparse or any(type(n) in (int, float) and n < 5 for n in retained_arm_counts.values())
     ess_diag = diagnostics.get("ess_diagnostics") or {}
     ess = None
     if isinstance(ess_diag, dict):
@@ -131,14 +182,16 @@ def _metric(record: dict) -> dict:
             sparse = sparse or any(isinstance(item, dict) and type(item.get("n")) is int and item["n"] < 5
                                    for item in by_arm.values())
             values = [item.get("ess") for item in by_arm.values() if isinstance(item, dict)]
-            if values and len(values) == len(by_arm) and all(type(x) in (int, float) for x in values):
+            if values and len(values) == len(by_arm) and all(type(x) in (int, float) and math.isfinite(x) for x in values):
                 ess = round(sum(values), 6)
-        elif type(ess_diag.get("strategy_1_ess")) in (int, float) and type(ess_diag.get("strategy_0_ess")) in (int, float):
+        elif (type(ess_diag.get("strategy_1_ess")) in (int, float) and math.isfinite(ess_diag["strategy_1_ess"])
+              and type(ess_diag.get("strategy_0_ess")) in (int, float) and math.isfinite(ess_diag["strategy_0_ess"])):
             ess = round(ess_diag["strategy_1_ess"] + ess_diag["strategy_0_ess"], 6)
-        elif type(ess_diag.get("ess")) in (int, float):
+        elif type(ess_diag.get("ess")) in (int, float) and math.isfinite(ess_diag["ess"]):
             ess = ess_diag["ess"]
+    smd = diagnostics.get("max_abs_smd_weighted")
     return {"retained_n": None if sparse else retained, "ess": None if sparse else ess,
-            "max_abs_smd": diagnostics.get("max_abs_smd_weighted"),
+            "max_abs_smd": smd if type(smd) in (int, float) and math.isfinite(smd) else None,
             "gate_status": diagnostics["gate_status"], "small_cell_masked": sparse}
 
 
@@ -186,6 +239,14 @@ def compare_frozen_runs(runner, run_id_a: str, run_id_b: str, *, source_mode: st
     # Construct a read-only path. runner._runs_parent() creates tenant directories.
     base = runner.root if ns == "default" else runner.root / "users" / ns / "runs"
     paths = [base / run_id_a, base / run_id_b]
-    for path in paths:
-        runner._assert_contained(path)
-    return compare_frozen_run_dirs(*paths, source_mode=source_mode)
+    with runner._tenant_lock(ns, shared=True):
+        for path in paths:
+            runner._assert_contained(path)
+            runner._assert_run_artifact_contained(path, path / "status.json")
+            runner._assert_run_artifact_contained(path, path / "frozen_design.json")
+            if path.is_symlink() or not path.is_dir():
+                raise ContractError("RUN_NOT_FOUND", "Run is unavailable")
+            if is_synthetic_instance_only():
+                from emulatrx_preview.isolation_guard import verify_synthetic_run_dir
+                verify_synthetic_run_dir(path)
+        return compare_frozen_run_dirs(*paths, source_mode=source_mode)

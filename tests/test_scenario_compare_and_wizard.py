@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import copy
+import base64
+from contextlib import contextmanager
+import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -126,6 +130,100 @@ class ScenarioCompareWizardTests(unittest.TestCase):
         self.assertTrue(result["directly_comparable"])
         self.assertEqual(result["field_diff"], [])
         self.assertEqual(result["delta_retained_n"], 0)
+        for side in ("design_a", "design_b"):
+            self.assertTrue(math.isfinite(result[side]["ess"]))
+            self.assertTrue(math.isfinite(result[side]["max_abs_smd"]))
+        self.assertTrue(math.isfinite(result["delta_ess"]))
+
+    def test_syn_wiz_03_verified_diagnostic_fallback_sparse_and_symlinks(self):
+        a = self.fixture(31, retained=80, ess=60)
+        b = self.fixture(32, retained=70, ess=42)
+        receipt_path = a / "frozen_design.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["preflight_diagnostics"]["ess_diagnostics"] = None
+        receipt["preflight_diagnostics"]["max_abs_smd_weighted"] = None
+        candidate = {key: receipt[key] for key in ("design_id", "normalized_protocol", "design_declarations", "kind", "seed", "cases")}
+        candidate["diagnostics"] = receipt["preflight_diagnostics"]
+        receipt["preflight_id"] = sha256_json(candidate)
+        receipt_path.write_text(json.dumps(receipt))
+        diagnostics = a / "diagnostics"
+        diagnostics.mkdir()
+        summary_path = diagnostics / "diagnostics_summary.json"
+        manifest_path = diagnostics / "run_manifest.json"
+        summary = {"ess_diagnostics": {"by_arm": {"control": {"ess": 30}, "treated": {"ess": 30}}},
+                   "max_abs_smd_weighted": 0.08, "retained_arm_counts": {"control": 40, "treated": 40},
+                   "estimates": {"outcome_effect": 999}}
+        def publish():
+            raw = json.dumps(summary).encode()
+            summary_path.write_bytes(raw)
+            manifest_path.write_text(json.dumps({"normalized_protocol_sha256": receipt["normalized_protocol_sha256"],
+                "output_sha256": {"diagnostics_summary.json": hashlib.sha256(raw).hexdigest()}}))
+        publish()
+        result = compare_frozen_run_dirs(a, b)
+        self.assertEqual(result["design_a"]["ess"], 60)
+        self.assertEqual(result["design_a"]["max_abs_smd"], 0.08)
+        self.assertNotIn("999", json.dumps(result))
+        summary["retained_arm_counts"]["control"] = 4
+        publish()
+        masked = compare_frozen_run_dirs(a, b)
+        self.assertIsNone(masked["design_a"]["retained_n"])
+        self.assertIsNone(masked["design_a"]["ess"])
+        self.assertIsNone(masked["delta_ess"])
+        summary_path.write_text("{}")
+        with self.assertRaisesRegex(ContractError, "DESIGN_STORE_INVALID"):
+            compare_frozen_run_dirs(a, b)
+        publish()
+        manifest = json.loads(manifest_path.read_text())
+        manifest["normalized_protocol_sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ContractError, "DESIGN_STORE_INVALID"):
+            compare_frozen_run_dirs(a, b)
+        publish()
+        manifest = json.loads(manifest_path.read_text())
+        manifest["output_sha256"] = ["invalid"]
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ContractError, "DESIGN_STORE_INVALID"):
+            compare_frozen_run_dirs(a, b)
+        publish()
+        diagnostics.rename(a / "diagnostics-real")
+        diagnostics.symlink_to(a / "diagnostics-real", target_is_directory=True)
+        with self.assertRaisesRegex(ContractError, "DESIGN_STORE_INVALID"):
+            compare_frozen_run_dirs(a, b)
+
+    def test_syn_wiz_03_cohort_symlink_and_shared_compare_lock(self):
+        a = self.fixture(33, retained=80, ess=60)
+        b = self.fixture(34, retained=70, ess=42)
+        original_lock = self.runner._tenant_lock
+        held = []
+        @contextmanager
+        def tracking_lock(ns, *, shared=False, **kwargs):
+            self.assertTrue(shared)
+            with original_lock(ns, shared=shared, **kwargs):
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+        from emulatrx_tte import scenario_compare
+        original_load = scenario_compare._load_run
+        def tracked_load(*args, **kwargs):
+            self.assertTrue(held)
+            return original_load(*args, **kwargs)
+        with mock.patch.object(self.runner, "_tenant_lock", tracking_lock), mock.patch.object(scenario_compare, "_load_run", tracked_load):
+            self.assertEqual(compare_frozen_runs(self.runner, a.name, b.name)["delta_ess"], -18)
+        (a / "cohort").rename(a / "cohort-real")
+        (a / "cohort").symlink_to(a / "cohort-real", target_is_directory=True)
+        with self.assertRaisesRegex(ContractError, "DESIGN_STORE_INVALID"):
+            compare_frozen_run_dirs(a, b)
+        with self.assertRaises(ContractError):
+            compare_frozen_runs(self.runner, a.name, b.name)
+        (a / "cohort").unlink()
+        a.rename(self.runner.root / "run-real")
+        a.symlink_to(self.runner.root / "run-real", target_is_directory=True)
+        with self.assertRaises(ContractError):
+            compare_frozen_run_dirs(a, b)
+        with self.assertRaises(ContractError):
+            compare_frozen_runs(self.runner, a.name, b.name)
 
     def test_syn_wiz_03_reject_draft_tamper_non_syn_and_non_synthetic(self):
         a = self.fixture(5, retained=80, ess=60)
@@ -252,17 +350,110 @@ class ScenarioCompareWizardTests(unittest.TestCase):
             from emulatrx_preview import app
             importlib.reload(app)
             with mock.patch.object(app, "runner", self.runner), TestClient(app.inner) as client:
-                response = client.post("/api/v1/tte/wizard-subgroup-hte", json={"run_id": run.name,
-                    "bootstrap_iterations": 20, "seed": 42, "data_mode": "synthetic_only"})
+                original_lock = self.runner._tenant_lock
+                original_analyze = app.analyze_subgroup_hte
+                held = []
+                @contextmanager
+                def tracking_lock(ns, *, shared=False, **kwargs):
+                    self.assertTrue(shared)
+                    with original_lock(ns, shared=shared, **kwargs):
+                        held.append(True)
+                        try:
+                            yield
+                        finally:
+                            held.pop()
+                def tracked_analyze(*args, **kwargs):
+                    self.assertTrue(held)
+                    return original_analyze(*args, **kwargs)
+                with mock.patch.object(self.runner, "_tenant_lock", tracking_lock), mock.patch.object(app, "analyze_subgroup_hte", tracked_analyze):
+                    response = client.post("/api/v1/tte/wizard-subgroup-hte", json={"run_id": run.name,
+                        "bootstrap_iterations": 20, "seed": 42, "data_mode": "synthetic_only"})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(json_bytes(response.json()["result"]), cli_bytes)
                 self.assertIn("<svg", response.json()["svg"])
+                status_path = run / "status.json"
+                run_status = json.loads(status_path.read_text())
+                run_status["bootstrap_iterations"] = None
+                status_path.write_text(json.dumps(run_status))
+                with mock.patch.object(app, "analyze_subgroup_hte", return_value=response.json()["result"]) as analyze:
+                    fallback = client.post("/api/v1/tte/wizard-subgroup-hte", json={"run_id": run.name})
+                self.assertEqual(fallback.status_code, 200, fallback.text)
+                self.assertEqual(analyze.call_args.kwargs["bootstrap_iterations"], 100)
+                too_many = client.post("/api/v1/tte/wizard-subgroup-hte", json={"run_id": run.name,
+                    "bootstrap_iterations": 301})
+                self.assertEqual(too_many.status_code, 422)
+                (run / "protocol.json").rename(run / "protocol-missing.json")
+                missing = client.post("/api/v1/tte/wizard-subgroup-hte", json={"run_id": run.name})
+                self.assertEqual(missing.status_code, 404)
+                self.assertEqual(missing.json()["error_code"], "RUN_NOT_FOUND")
                 s4 = json.loads((ROOT / "examples" / "tte_exposure_misclassification_v1.json").read_text())
                 s4["mc_iterations"] = 1000
                 response = client.post("/api/v1/tte/exposure-misclassification-qba", json={"protocol": s4})
                 self.assertEqual(response.status_code, 200, response.text)
                 s4_run = self.runner.root / response.json()["run_id"]
                 self.assertTrue((s4_run / "exposure_misclassification_qba.svg").is_file())
+
+    def test_syn_wiz_01_s4_real_drawer_payload_to_authenticated_rest(self):
+        from starlette.testclient import TestClient
+        s4 = json.loads((ROOT / "examples" / "tte_exposure_misclassification_v1.json").read_text())
+        s4["mc_iterations"] = 1000
+        node_script = r"""
+const fs = require('fs'), vm = require('vm');
+const protocol = JSON.parse(process.argv[1]), behavior = process.argv[2];
+const nodes = {
+  's4-status': { textContent: '' },
+  's4-output': { children: [], replaceChildren() { this.children = []; },
+                 append(child) { this.children.push(child); }, prepend(child) { this.children.unshift(child); } },
+  's4-protocol': { value: JSON.stringify(protocol) },
+};
+let payload;
+const sandbox = {
+  STATE: { mode: 'simulated_cohort' },
+  BOOT: { exposure_misclass_enabled: true },
+  document: { getElementById: id => nodes[id] || null,
+              createElement: tag => ({ tag, style: {}, textContent: '', alt: '', src: '' }) },
+  fetch: async (_url, request) => {
+    payload = JSON.parse(request.body);
+    if (behavior === 'race') sandbox.STATE.mode = 'user_cohort';
+    return { ok: behavior !== 'blocked', status: behavior === 'blocked' ? 409 : 200,
+      json: async () => behavior === 'blocked'
+        ? { gate_status: 'blocked', diagnostics: { gate_failures: [{ code: 'S4_GATE' }] } }
+        : { gate_status: 'passed', run_id: 'a'.repeat(32), diagnostics: { gate_status: 'passed' } } };
+  },
+};
+vm.runInNewContext(fs.readFileSync('emulatrx_preview/wizard_scenario_ui.js', 'utf8'), sandbox);
+sandbox.runWizardS4().then(() => console.log(JSON.stringify({
+  payload, status: nodes['s4-status'].textContent, children: nodes['s4-output'].children.length
+}))).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        def drawer(behavior):
+            result = subprocess.run(["node", "-e", node_script, json.dumps(s4), behavior], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        actual = drawer("passed")
+        self.assertEqual(set(actual["payload"]), {"protocol"})
+        self.assertEqual(actual["payload"]["protocol"]["data_mode"], "synthetic_only")
+        blocked = drawer("blocked")
+        self.assertEqual(blocked["children"], 1)
+        self.assertIn("门禁", blocked["status"])
+        race = drawer("race")
+        self.assertEqual(race["children"], 0)
+        web = self.root / "web"
+        agent = self.root / "agent"
+        web.write_text("w" * 40)
+        agent.write_text("a" * 40)
+        auth = "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()
+        with mock.patch.dict(os.environ, {"EMULATRX_WEB_PASSWORD_FILE": str(web),
+                "EMULATRX_MCP_TOKEN_FILE": str(agent), "EMULATRX_RUNS_DIR": str(self.runner.root),
+                "EMULATRX_ALLOWED_HOSTS": "testserver"}):
+            from emulatrx_preview import app
+            importlib.reload(app)
+            with mock.patch.object(app, "runner", self.runner), TestClient(app.app) as client:
+                response = client.post("/api/v1/tte/exposure-misclassification-qba",
+                                       json=actual["payload"], headers={"Authorization": auth})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["gate_status"], "passed")
 
     def test_syn_wiz_02_hidden_drawers_preserve_gate_alert_nodes(self):
         from emulatrx_preview.dualmode_views import workbench_home_view
@@ -278,3 +469,49 @@ class ScenarioCompareWizardTests(unittest.TestCase):
         script = (ROOT / "emulatrx_preview" / "wizard_scenario_ui.js").read_text()
         self.assertNotIn("scenarioEl('preflight-gate')", script)
         self.assertNotIn("scenarioEl('bm-results-host')", script)
+
+    def test_syn_wiz_02_s2_ab_mode_race_and_ab_table_header(self):
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const make = tag => ({ tag, children: [], textContent: '', style: {},
+  append(...items) { this.children.push(...items); },
+  prepend(item) { this.children.unshift(item); },
+  replaceChildren() { this.children = []; },
+  setAttribute() {} });
+const nodes = {};
+for (const id of ['s2-status', 's2-output', 's2-run-id', 's2-bootstrap',
+                  'ab-status', 'ab-output', 'ab-run-a', 'ab-run-b']) nodes[id] = make(id);
+nodes['s2-run-id'].value = 'a'.repeat(32);
+nodes['s2-bootstrap'].value = '20';
+nodes['ab-run-a'].value = 'a'.repeat(32);
+nodes['ab-run-b'].value = 'b'.repeat(32);
+let race = true;
+const result = { svg: '<svg/>', result: {}, warning: '只展示预检',
+  design_a: {}, design_b: {}, field_diff: [], delta_retained_n: 0, delta_ess: 0 };
+const sandbox = { STATE: { mode: 'simulated_cohort' },
+  BOOT: { subgroup_hte_enabled: true, scenario_compare_enabled: true },
+  document: { getElementById: id => nodes[id] || null, createElement: make },
+  fetch: async () => {
+    if (race) sandbox.STATE.mode = 'user_cohort';
+    return { ok: true, status: 200, json: async () => result };
+  } };
+vm.runInNewContext(fs.readFileSync('emulatrx_preview/wizard_scenario_ui.js', 'utf8'), sandbox);
+(async () => {
+  await sandbox.runWizardS2();
+  const s2Children = nodes['s2-output'].children.length;
+  sandbox.STATE.mode = 'simulated_cohort';
+  await sandbox.runWizardAB();
+  const abChildren = nodes['ab-output'].children.length;
+  race = false;
+  sandbox.STATE.mode = 'simulated_cohort';
+  await sandbox.runWizardAB();
+  const table = nodes['ab-output'].children.find(item => item.tag === 'table');
+  console.log(JSON.stringify({ s2Children, abChildren,
+    header: table.children.find(item => item.tag === 'thead').children[0].children.map(item => item.textContent) }));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        run = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual((result["s2Children"], result["abChildren"]), (0, 0))
+        self.assertEqual(result["header"], ["指标", "设计 A", "设计 B"])

@@ -143,7 +143,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "INVALID_SEQUENTIAL_COHORT", "INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_COHORT", "INVALID_LTMLE_PROTOCOL", "INVALID_LTMLE_COHORT", "MISSING_PRESPECIFIED_CUMULATIVE_IPW_BOUND", "FUTURE_COVARIATE_PROHIBITED", "MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD",
         "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
         "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
-        "INVALID_SUBGROUP_ROLE",
+        "INVALID_SUBGROUP_ROLE", "INVALID_SUBGROUP_BOOTSTRAP",
         "POST_TIME_ZERO_ELIGIBILITY", "MISSING_DESIGN_DECLARATION", "INVALID_DESIGN_WINDOW",
         "HUMAN_CONFIRMATION_REQUIRED", "DESIGN_FREEZE_SYNTHETIC_ONLY",
     ):
@@ -1169,34 +1169,45 @@ async def api_wizard_subgroup_hte(request):
         run_id = payload.get("run_id")
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise ContractError("INVALID_RUN_ID", "Invalid run ID")
+        requested_boots = payload.get("bootstrap_iterations")
+        if requested_boots is not None and (type(requested_boots) is not int or not 20 <= requested_boots <= 300):
+            raise ContractError("INVALID_SUBGROUP_BOOTSTRAP", "Bootstrap iterations must be 20–300")
         ns = runner._namespace()
-        base = runner.root if ns == "default" else runner.root / "users" / ns / "runs"
-        root = base / run_id
-        runner._assert_contained(root)
-        if not root.is_dir() or root.is_symlink():
-            raise ContractError("RUN_NOT_FOUND", "Run is unavailable")
-        try:
-            status = runner._status(root)
-        except (OSError, ValueError) as exc:
-            raise ContractError("RUN_NOT_FOUND", "Run status is unavailable") from exc
-        if (status.get("project_mode") != "synthetic_only"
-                or status.get("source_mode", "synthetic_only") != "synthetic_only"
-                or status.get("kind") != "synthetic_tte"):
-            raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Only synthetic_tte runs are eligible")
-        if status.get("state") != "completed" or status.get("gate_status") != "passed":
-            raise GateBlockedError("SUBGROUP_GATE_BLOCKED", "Overall diagnostic gate did not pass")
-        from emulatrx_tte.protocol import load_and_validate_protocol
-        if is_synthetic_instance_only():
-            from .isolation_guard import verify_synthetic_run_dir
-            verify_synthetic_run_dir(root)
-        protocol_path = runner._assert_run_artifact_contained(root, root / "protocol.json")
-        cohort_path = runner._assert_run_artifact_contained(root, root / "screen" / "eligible_cohort.csv")
-        _, protocol = load_and_validate_protocol(protocol_path)
-        result = analyze_subgroup_hte(
-            protocol, cohort_path, data_mode="synthetic_only", overall_gate_passed=True,
-            seed=payload.get("seed", status.get("seed", 42)),
-            bootstrap_iterations=payload.get("bootstrap_iterations", max(20, min(100, int(status.get("bootstrap_iterations", 100))))),
-        )
+        with runner._tenant_lock(ns, shared=True):
+            base = runner.root if ns == "default" else runner.root / "users" / ns / "runs"
+            root = base / run_id
+            runner._assert_contained(root)
+            if not root.is_dir() or root.is_symlink():
+                raise ContractError("RUN_NOT_FOUND", "Run is unavailable")
+            status_path = runner._assert_run_artifact_contained(root, root / "status.json")
+            if not status_path.is_file():
+                raise ContractError("RUN_NOT_FOUND", "Run status is unavailable")
+            try:
+                status = runner._status(root)
+            except (OSError, ValueError) as exc:
+                raise ContractError("RUN_NOT_FOUND", "Run status is unavailable") from exc
+            if (status.get("project_mode") != "synthetic_only"
+                    or status.get("source_mode", "synthetic_only") != "synthetic_only"
+                    or status.get("kind") != "synthetic_tte"):
+                raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Only synthetic_tte runs are eligible")
+            if status.get("state") != "completed" or status.get("gate_status") != "passed":
+                raise GateBlockedError("SUBGROUP_GATE_BLOCKED", "Overall diagnostic gate did not pass")
+            from emulatrx_tte.protocol import load_and_validate_protocol
+            if is_synthetic_instance_only():
+                from .isolation_guard import verify_synthetic_run_dir
+                verify_synthetic_run_dir(root)
+            protocol_path = runner._assert_run_artifact_contained(root, root / "protocol.json")
+            cohort_path = runner._assert_run_artifact_contained(root, root / "screen" / "eligible_cohort.csv")
+            if not protocol_path.is_file() or not cohort_path.is_file():
+                raise ContractError("RUN_NOT_FOUND", "Screened cohort or protocol is unavailable")
+            _, protocol = load_and_validate_protocol(protocol_path)
+            status_boots = status.get("bootstrap_iterations")
+            fallback_boots = max(20, min(100, status_boots)) if type(status_boots) is int and status_boots > 0 else 100
+            result = analyze_subgroup_hte(
+                protocol, cohort_path, data_mode="synthetic_only", overall_gate_passed=True,
+                seed=payload.get("seed", status.get("seed", 42)),
+                bootstrap_iterations=fallback_boots if requested_boots is None else requested_boots,
+            )
         return JSONResponse({"result": result, "svg": render_subgroup_svg(result)}, headers={"Cache-Control": "no-store"})
     except ContractError as exc:
         return _contract_error_json(exc)

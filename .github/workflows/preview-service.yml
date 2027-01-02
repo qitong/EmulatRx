@@ -26,6 +26,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_wizard_w4.py' -v
       - name: Test synthetic design freeze and time-zero SVG
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_design_freeze.py' -v
+      - name: Test frozen scenario comparison and S2/S4 wizard
+        run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_scenario_compare_and_wizard.py' -v
       - run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_mcp_agent_suite.py' -v
       - name: Test RCT benchmark CLI, REST, MCP, and feature flag
         run: PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -m unittest discover -s tests -p 'test_tte_benchmarking.py' -v
@@ -153,6 +155,7 @@ jobs:
               "benchmark_rct_and_negative_control",
               "run_outcome_misclassification_qba",
               "run_exposure_misclassification_qba",
+              "compare_frozen_synthetic_designs",
           ):
               assert tool_name in mcp_body, tool_name
           res_code, res_body = status_of(urllib.request.Request(f"{base}/mcp", data=b'{"jsonrpc":"2.0","id":2,"method":"resources/list"}', headers=mcp_hdr, method="POST"))
@@ -163,6 +166,7 @@ jobs:
               "emulatrx://guide/error-and-gate-codes", "emulatrx://guides/multiuser-upload-and-stages",
               "emulatrx://schemas/tte-misclassification-v1",
               "emulatrx://schemas/tte-exposure-misclassification-v1",
+              "emulatrx://schemas/tte-scenario-compare-v1",
           ):
               assert uri in res_body, uri
           read_code, read_body = status_of(urllib.request.Request(

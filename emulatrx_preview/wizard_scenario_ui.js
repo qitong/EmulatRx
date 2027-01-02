@@ -15,12 +15,13 @@ function syncScenarioDrawers() {
   }
 }
 
-async function scenarioPost(url, payload) {
+async function scenarioPost(url, payload, { dataMode = true, allowGateBlocked = false } = {}) {
   const response = await fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...payload, data_mode: 'synthetic_only' }),
+    body: JSON.stringify(dataMode ? { ...payload, data_mode: 'synthetic_only' } : payload),
   });
   const data = await response.json();
+  if (allowGateBlocked && response.status === 409 && data.gate_status === 'blocked') return data;
   if (!response.ok) throw new Error(data.error_code || data.code || data.error || `HTTP ${response.status}`);
   return data;
 }
@@ -40,6 +41,7 @@ async function runWizardS2() {
   status.textContent = '正在分析预设亚组…';
   try {
     const data = await scenarioPost('/api/v1/tte/wizard-subgroup-hte', { run_id: runId, bootstrap_iterations: boots });
+    if (STATE.mode !== 'simulated_cohort') return;
     const img = document.createElement('img');
     img.alt = 'S2 预设亚组森林图';
     img.style.maxWidth = '100%';
@@ -48,7 +50,7 @@ async function runWizardS2() {
     pre.textContent = JSON.stringify(data.result, null, 2);
     output.append(img, pre);
     status.textContent = '预设亚组结果已就绪；稀疏格与低 ESS 行由 S2 内核熔断。';
-  } catch (error) { status.textContent = String(error.message || error); }
+  } catch (error) { if (STATE.mode === 'simulated_cohort') status.textContent = String(error.message || error); }
 }
 
 async function runWizardS4() {
@@ -64,7 +66,9 @@ async function runWizardS4() {
   }
   status.textContent = '正在运行 S4 聚合 QBA/PBA…';
   try {
-    const data = await scenarioPost('/api/v1/tte/exposure-misclassification-qba', { protocol });
+    const data = await scenarioPost('/api/v1/tte/exposure-misclassification-qba', { protocol },
+      { dataMode: false, allowGateBlocked: true });
+    if (STATE.mode !== 'simulated_cohort') return;
     const pre = document.createElement('pre');
     pre.textContent = JSON.stringify(data.diagnostics || data, null, 2);
     output.append(pre);
@@ -76,7 +80,7 @@ async function runWizardS4() {
       output.prepend(img);
     }
     status.textContent = data.gate_status === 'passed' ? 'S4 诊断与图件已就绪' : '不可用：S4 门禁未通过';
-  } catch (error) { status.textContent = `不可用：${String(error.message || error)}`; }
+  } catch (error) { if (STATE.mode === 'simulated_cohort') status.textContent = `不可用：${String(error.message || error)}`; }
 }
 
 function scenarioCell(row, value, tag = 'td') {
@@ -98,11 +102,18 @@ async function runWizardAB() {
   status.textContent = '正在核验两份冻结快照…';
   try {
     const result = await scenarioPost('/api/v1/tte/designs/compare', { run_id_a: runA, run_id_b: runB });
+    if (STATE.mode !== 'simulated_cohort') return;
     const notice = document.createElement('p');
     notice.setAttribute('role', 'alert');
     notice.textContent = result.provenance_warning || result.warning;
     output.append(notice);
     const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const header = document.createElement('tr');
+    for (const label of ['指标', '设计 A', '设计 B']) scenarioCell(header, label, 'th');
+    thead.append(header);
+    table.append(thead);
+    const tbody = document.createElement('tbody');
     for (const [label, key] of [
       ['运行 ID', 'run_id'], ['冻结 SHA-256', 'frozen_protocol_sha256'],
       ['保留 N', 'retained_n'], ['加权 ESS', 'ess'],
@@ -112,8 +123,9 @@ async function runWizardAB() {
       scenarioCell(row, label, 'th');
       scenarioCell(row, result.design_a[key]);
       scenarioCell(row, result.design_b[key]);
-      table.append(row);
+      tbody.append(row);
     }
+    table.append(tbody);
     output.append(table);
     const delta = document.createElement('p');
     delta.textContent = `B − A：保留 N ${result.delta_retained_n ?? '已遮蔽'}；ESS ${result.delta_ess ?? '已遮蔽'}`;
@@ -122,7 +134,7 @@ async function runWizardAB() {
     diff.textContent = JSON.stringify(result.field_diff, null, 2);
     output.append(diff);
     status.textContent = '冻结设计预检权衡已就绪';
-  } catch (error) { status.textContent = String(error.message || error); }
+  } catch (error) { if (STATE.mode === 'simulated_cohort') status.textContent = String(error.message || error); }
 }
 
 syncScenarioDrawers();
