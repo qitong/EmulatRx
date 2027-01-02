@@ -154,6 +154,7 @@ _AGGREGATE_AUDIT_ARTIFACTS = (
     "dualmode_report.html",
     "ccw_preview_report.html",
     "benchmark_result.json",
+    "nce_era_guard.json",
     "benchmark_report.json",
 )
 
@@ -540,6 +541,9 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     )
     if not is_alert:
         return False, ""
+    nce_receipt = benchmark_result.get("nce_era_guard")
+    if isinstance(nce_receipt, dict) and nce_receipt.get("alert") and not full_period_red and not window_red:
+        return True, "独立 NCE/年代/访视频次诊断检出偏倚风险；正向一致性徽章已置灰。该诊断不自动校正治疗效应。"
     if full_period_red:
         msg = _pick_scalar_text(
             (nco.get("message_zh"), "benchmark_result.negative_control.message_zh"),
@@ -1443,7 +1447,35 @@ def _render_chapter3_benchmark_html(
         </div>
         """
 
-    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}{nco_time_html}"
+    nce_html = ""
+    nce_receipt = benchmark_result.get("nce_era_guard")
+    if isinstance(nce_receipt, dict):
+        assoc = nce_receipt.get("nce_association") or {}
+        era = nce_receipt.get("calendar_era") or {}
+        assessment = nce_receipt.get("assessment") or {}
+        rows = []
+        for stratum in era.get("strata") or []:
+            cells = stratum.get("cells") or {}
+            def _cell(arm: str) -> str:
+                cell = cells.get(arm) or {}
+                if cell.get("risk") is None:
+                    return _esc(cell.get("events", "—"))
+                return f"{_esc(cell.get('events'))}/{_esc(cell.get('n'))} = {_esc(_fmt_f(cell.get('risk')))}"
+            rows.append(
+                f"<tr><td>{_esc(stratum.get('era'))}</td><td>{_cell('control')}</td>"
+                f"<td>{_cell('treated')}</td><td>{_esc(stratum.get('label'))}</td></tr>"
+            )
+        cls = "blocked-panel" if nce_receipt.get("alert") else "subcard"
+        nce_html = f"""
+        <div class="{cls}" data-nce-era-guard="1">
+          <h3>3.6 基线前 NCE 与日历年代/访视频次双轴诊断</h3>
+          <p>RD_NCE = {_esc(_fmt_f(assoc.get('rd_nce')))}；z = {_esc(_fmt_f(assoc.get('z_statistic')))}；p = {_esc(_fmt_f(assoc.get('p_value')))}。</p>
+          <table><thead><tr><th>年代</th><th>对照</th><th>治疗</th><th>解释</th></tr></thead><tbody>{''.join(rows)}</tbody></table>
+          <p>历史比 RR = {_esc(_fmt_f(era.get('naive_historical_rr')))}；同期比 RR = {_esc(_fmt_f(era.get('concurrent_rr')))}；访视频次比 = {_esc(_fmt_f(assessment.get('visit_rate_ratio')))}。</p>
+          <p>真实事件 RD = {_esc(_fmt_f(assessment.get('true_risk_difference')))}；按访视检出 RD = {_esc(_fmt_f(assessment.get('visit_detected_risk_difference')))}。</p>
+          <p><strong>{_esc(nce_receipt.get('notice_zh'))}</strong> 仅作诊断，未自动扣减或校正治疗效应。</p>
+        </div>"""
+    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}{nco_time_html}{nce_html}"
 
 
 def _validate_ingest_and_rct_display_scalars(
@@ -2506,6 +2538,14 @@ def render_executive_dossier_from_run_dir(
         bench_file = _first_existing_file(run_dir, ("benchmark_result.json", "benchmark_report.json"))
         if bench_file is not None:
             _, eff_benchmark = read_strict_json(bench_file, max_bytes=2 * 1024 * 1024, io_error_code="BENCHMARK_IO_ERROR")
+    nce_file = _first_existing_file(run_dir, ("nce_era_guard.json",))
+    if nce_file is not None:
+        from .nce_era_guard import merge_nce_era_receipt
+        _, nce_receipt = read_strict_json(nce_file, max_bytes=2 * 1024 * 1024, io_error_code="NCE_ERA_IO_ERROR")
+        eff_benchmark = merge_nce_era_receipt(
+            dict(eff_benchmark) if isinstance(eff_benchmark, dict) else {"status": "nce_era_only", "ipd_used": False},
+            nce_receipt,
+        )
 
     man_file = _first_existing_file(run_dir, ("run_manifest.json", "preview_manifest.json", "bundle/run_manifest.json"))
     man_obj = read_strict_json(man_file, max_bytes=512 * 1024)[1] if man_file is not None else {}

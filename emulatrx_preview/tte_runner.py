@@ -5381,6 +5381,7 @@ class TTERunner:
                 "curves/naive_cif_curves.csv",
             ]
             names.append("benchmark_result.json")
+            names.append("nce_era_guard.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "sequential_trials":
             from emulatrx_tte._common import is_sequential_trials_enabled
@@ -5436,11 +5437,13 @@ class TTERunner:
                     if p.is_file() and not p.is_symlink()
                 )
             names.append("benchmark_result.json")
+            names.append("nce_era_guard.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
             "benchmark_result.json",
+            "nce_era_guard.json",
             *(["clinician_executive_dossier.html"] if dossier_on else []),
             *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
             "dualmode_report.html",
@@ -5504,6 +5507,11 @@ class TTERunner:
             if not isinstance(benchmark_result, dict) or benchmark_result.get("ipd_used") is not False:
                 raise ContractError("INVALID_BENCHMARK_RESULT", "[INVALID_BENCHMARK_RESULT] only aggregate, IPD-free benchmark results may be saved")
             target = self._assert_contained(path / "benchmark_result.json")
+            from emulatrx_tte.nce_era_guard import merge_nce_era_receipt
+            nce_target = self._assert_contained(path / "nce_era_guard.json")
+            if nce_target.is_file():
+                with nce_target.open("r", encoding="utf-8") as stream:
+                    merge_nce_era_receipt(benchmark_result, json.load(stream))
             from .wizard_benchmark import _preserve_prior_red_nco_alert, _sanitize_report_nco_small_cells
 
             if target.is_file():
@@ -5522,6 +5530,51 @@ class TTERunner:
             _sanitize_report_nco_small_cells(benchmark_result)
             _atomic_write_private_json(target, benchmark_result)
             attach_executive_dossier_to_bundle_dir(path, benchmark_result=benchmark_result)
+
+    def record_nce_era_artifact(self, run_id: str, receipt: dict) -> dict:
+        """Persist an aggregate NCE receipt without replacing NCO or a prior red NCE alert."""
+        from emulatrx_tte.nce_era_guard import assert_nce_era_enabled, merge_nce_era_receipt
+        assert_nce_era_enabled()
+        with self._tenant_lock(self._namespace(), shared=False):
+            path = self._path(run_id)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(path)
+            status = self._status(path)
+            if status.get("project_mode") != "synthetic_only" or status.get("kind") != "synthetic_tte":
+                raise ContractError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_tte runs may store NCE/Era receipts")
+            if status.get("state") not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "Run must be terminal before NCE/Era receipt")
+            if not isinstance(receipt, dict) or receipt.get("ipd_used") is not False:
+                raise ContractError("INVALID_NCE_ERA_RECEIPT", "Only aggregate NCE/Era receipt may be saved")
+            target = self._assert_contained(path / "nce_era_guard.json")
+            if target.is_file():
+                with target.open("r", encoding="utf-8") as stream:
+                    prior = json.load(stream)
+                if isinstance(prior, dict) and prior.get("alert"):
+                    receipt = prior
+            _atomic_write_private_json(target, receipt)
+            for manifest_name in ("run_manifest.json", "preview_manifest.json"):
+                manifest_path = self._assert_contained(path / manifest_name)
+                if not manifest_path.is_file():
+                    continue
+                with manifest_path.open("r", encoding="utf-8") as stream:
+                    manifest = json.load(stream)
+                sha_map = dict(manifest.get("output_sha256") or {})
+                sha_map["nce_era_guard.json"] = _sha256(target)
+                manifest["output_sha256"] = {key: sha_map[key] for key in sorted(sha_map)}
+                if "output_paths" in manifest:
+                    manifest["output_paths"] = sorted(set(manifest["output_paths"]) | {"nce_era_guard.json"})
+                _atomic_write_private_json(manifest_path, manifest)
+            bench_path = self._assert_contained(path / "benchmark_result.json")
+            if bench_path.is_file():
+                with bench_path.open("r", encoding="utf-8") as stream:
+                    report = json.load(stream)
+                merge_nce_era_receipt(report, receipt)
+                _atomic_write_private_json(bench_path, report)
+                attach_executive_dossier_to_bundle_dir(path, benchmark_result=report)
+            else:
+                attach_executive_dossier_to_bundle_dir(path)
+            return receipt
 
     @staticmethod
     def _report_has_suppressed_nco(report: dict) -> bool:

@@ -589,6 +589,23 @@ def workbench_home_view(
           <button type="button" id="btn-run-wizard-benchmark" onclick="runWizardBenchmark()">运行目标 RCT 对标与阴性对照体检</button>
         </div>
         <div id="bm-results-host"></div>
+        <details id="step5-nce-era-panel" style="margin-top:14px;background:#f8fafc">
+          <summary>基线前 NCE 与日历年代 / 访视频次体检（纯合成）</summary>
+          <p>推荐试验假设 A，非本人最终选型，待原周审线程 / Item 727 启曈明确定案。当前仅输出诊断告警，不自动校正治疗效应。</p>
+          <div class="field-grid">
+            <label class="control"><span>NCE 生物学排除理由（必填）</span><input id="bm-nce-rationale" type="text" maxlength="500"></label>
+            <label class="control"><span>t0 相对日</span><input id="bm-nce-t0" type="number" step="any" value="0"></label>
+            <label class="control"><span>NCE 窗口起始日</span><input id="bm-nce-start" type="number" step="any" placeholder="如 -365"></label>
+            <label class="control"><span>NCE 窗口终止日</span><input id="bm-nce-end" type="number" step="any" placeholder="如 -1"></label>
+            <label class="control"><span>协议 nce_alpha</span><input id="bm-nce-alpha" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>协议 max_abs_nce_rd</span><input id="bm-nce-max-rd" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>协议 max_visit_rate_ratio</span><input id="bm-nce-max-vrr" type="number" step="any" placeholder="显式填写"></label>
+          </div>
+          <label class="control"><span>SYN-* 纯合成行 JSON 数组（字段见 tte-nce-era-v1 schema）</span><textarea id="bm-nce-rows" rows="5" style="width:100%" placeholder='[{"subject_id":"SYN-1",...}]'></textarea></label>
+          <button type="button" onclick="runWizardNceEraGuard()">运行独立 NCE / 年代体检</button>
+          <p id="bm-nce-error" class="error hidden" role="alert"></p>
+          <div id="bm-nce-results-host"></div>
+        </details>
       </div>
     </details>
 """

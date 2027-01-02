@@ -799,3 +799,42 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
 
         runner.record_benchmark_artifact(run_id, result)
         return result
+
+
+def execute_rest_nce_era_guard(payload: dict, runner) -> dict:
+    """Run the same pure-synthetic aggregate engine used by CLI and MCP."""
+    from emulatrx_tte.nce_era_guard import NceEraError, analyze_nce_era_guard
+
+    if not isinstance(payload, dict):
+        raise NceEraError("NCE_ERA_PROTOCOL_REQUIRED", "JSON object required")
+    run_id = payload.get("run_id")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        raise NceEraError("NCE_ERA_RUN_INVALID", "run_id must be a nonempty string")
+    if run_id:
+        status = runner.get(run_id)
+        if status.get("project_mode") != "synthetic_only" or status.get("kind") != "synthetic_tte":
+            raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_tte runs are accepted")
+        import csv
+        import hashlib
+        cohort_path = runner._path(run_id) / "screen" / "eligible_cohort.csv"  # noqa: SLF001
+        try:
+            cohort_path = runner._assert_run_artifact_contained(runner._path(run_id), cohort_path)  # noqa: SLF001
+            with cohort_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream)
+                id_col = next((name for name in ("synthetic_case_id", "subject_id") if name in (reader.fieldnames or [])), None)
+                if id_col is None:
+                    raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has no synthetic subject ID column")
+                expected_ids = [str(row[id_col]) for row in reader]
+        except (OSError, csv.Error, ContractError) as exc:
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run cohort is unavailable") from exc
+        supplied_rows = payload.get("rows")
+        supplied_ids = ([row.get("subject_id") for row in supplied_rows]
+                        if isinstance(supplied_rows, list) and all(isinstance(row, dict) for row in supplied_rows) else [])
+        if len(expected_ids) != len(supplied_ids) or set(expected_ids) != set(supplied_ids):
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "SYN-* rows must exactly match locked run subjects")
+    receipt = analyze_nce_era_guard(payload)
+    if run_id:
+        receipt["source_run_id"] = run_id
+        receipt["eligible_cohort_sha256"] = hashlib.sha256(cohort_path.read_bytes()).hexdigest()
+        receipt = runner.record_nce_era_artifact(run_id, receipt)
+    return receipt

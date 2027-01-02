@@ -167,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--bootstrap-iterations", type=_parse_strict_cli_int, default=100)
     sh.add_argument("--data-mode", default="synthetic_only", choices=sorted(ALLOWED_SOURCE_MODES))
 
+    ne = subparsers.add_parser("nce-era-guard", help="Diagnostic-only pure-synthetic NCE and calendar-era audit")
+    ne.add_argument("--input", type=Path, required=True, help="JSON request matching tte-nce-era-v1 schema")
+    ne.add_argument("--out", type=Path, required=True, help="New aggregate-only JSON receipt")
+
     sy = subparsers.add_parser(
         "synth",
         help="Generate a seeded, purely synthetic competing-risks / multi-arm TTE cohort",
@@ -416,7 +420,20 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-misclassification-protocol":
+        if args.command == "nce-era-guard":
+            from .nce_era_guard import NceEraError, analyze_nce_era_guard
+            try:
+                _, request = read_strict_json(args.input, max_bytes=16 * 1024 * 1024)
+                result = analyze_nce_era_guard(request)
+                if args.out.exists():
+                    raise ContractError("OUTPUT_EXISTS", "NCE/Era receipt already exists")
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+                exit_code = 0
+            except NceEraError as exc:
+                print(json.dumps(exc.payload(), ensure_ascii=False, sort_keys=True), file=sys.stderr)
+                return exc.exit_code
+        elif args.command == "validate-misclassification-protocol":
             from .misclassification_qba import validate_misclassification_protocol
             _, protocol = read_strict_json(args.protocol)
             validate_misclassification_protocol(protocol)
@@ -763,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     except ContractError as exc:
         msg = str(exc)
         err_text = msg if msg.startswith(f"{exc.code}:") else f"{exc.code}: {msg}"
-        if args.command in ("run-misclassification-qba", "validate-misclassification-protocol", "validate-exposure-misclassification-protocol", "run-exposure-misclassification-qba"):
+        if args.command in ("run-misclassification-qba", "validate-misclassification-protocol", "validate-exposure-misclassification-protocol", "run-exposure-misclassification-qba", "nce-era-guard"):
             print(json.dumps({"code": exc.code, "error_code": exc.code, "error": err_text},
                              ensure_ascii=False, sort_keys=True), file=sys.stderr)
         else:

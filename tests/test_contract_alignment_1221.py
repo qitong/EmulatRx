@@ -93,11 +93,11 @@ class ContractAlignment1221(unittest.TestCase):
         actual = {tool["name"]: tool for tool in self._mcp("tools/list", {})["result"]["tools"]}
         md_canonical, md_aliases = _documented_tools(MD, False)
         html_canonical, html_aliases = _documented_tools(HTML, True)
-        self.assertEqual((len(md_canonical), len(md_aliases)), (27, 6))
+        self.assertEqual((len(md_canonical), len(md_aliases)), (28, 6))
         self.assertEqual((md_canonical, md_aliases), (html_canonical, html_aliases))
         self.assertEqual(set(actual), md_canonical | md_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}
-        self.assertEqual(len(resources), 11)
+        self.assertEqual(len(resources), 12)
         for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1", "tte-exposure-misclassification-v1"):
             self.assertIn(f"emulatrx://schemas/{schema}", resources)
         paths = {route.path for route in self.service.inner.routes}
