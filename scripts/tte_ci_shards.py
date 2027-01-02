@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 PATTERNS = (
     "test_tte_*.py",
+    "test_attrition_audit.py",
     "test_subgroup_hte.py",
     "test_outcome_misclassification_qba.py",
     "test_exposure_misclassification_qba.py",

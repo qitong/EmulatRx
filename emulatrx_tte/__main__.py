@@ -159,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
     tc.add_argument("--out-json", type=Path, default=None)
     tc.add_argument("--out-svg", type=Path, default=None)
 
+    aa = subparsers.add_parser("attrition-audit", help="Run outcome-blind synthetic attrition and regulatory evidence audit")
+    aa.add_argument("--run-dir", type=Path, required=True)
+
     sh = subparsers.add_parser("subgroup-hte", help="Prespecified synthetic-only subgroup OW/CIF forest plot")
     sh.add_argument("--protocol", type=Path, required=True)
     sh.add_argument("--cohort", type=Path, required=True)
@@ -416,7 +419,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         synth_only = is_synthetic_instance_only()
-        if args.command == "validate-misclassification-protocol":
+        if args.command == "attrition-audit":
+            from .attrition_audit import audit_run_dir
+            result = audit_run_dir(args.run_dir)
+            exit_code = 3 if result["gate_status"] == "blocked" else 0
+        elif args.command == "validate-misclassification-protocol":
             from .misclassification_qba import validate_misclassification_protocol
             _, protocol = read_strict_json(args.protocol)
             validate_misclassification_protocol(protocol)
@@ -784,7 +791,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     if exit_code == 3:
-        codes = ", ".join(f["code"] for f in result.get("gate_failures", []))
+        codes = ", ".join(f["code"] for f in result.get("gate_reasons", result.get("gate_failures", [])))
         print(f"DIAGNOSTIC_GATE_BLOCKED: {codes}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return exit_code

@@ -4367,6 +4367,11 @@ class TTERunner:
 
     def start(self, protocol, *, cases=2000, seed=42, bootstrap_iterations=100, weight_method="overlap", design_freeze=None):
         normalized = self.validate(protocol)
+        if normalized.get("attrition_audit"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
+        if normalized.get("attrition_audit") and design_freeze is None:
+            raise ContractError("DESIGN_NOT_FROZEN", "attrition audit requires a run-bound frozen design receipt")
         if type(cases) is not int or not 100 <= cases <= MAX_CASES:
             raise ContractError("INVALID_CASE_COUNT", "preview cases must be 100..5000")
         if type(seed) is not int or not 0 <= seed <= 2**32 - 1:
@@ -5102,9 +5107,19 @@ class TTERunner:
             status["screen_arm_counts"] = screen["arm_counts"]
             status["cohort_columns"], _ = _csv_rows(cohort_file, limit=1)
             eligible_file = path / "screen" / "eligible_cohort.csv"
-            if screen["eligible_rows"] == 0 or any(count == 0 for count in screen["arm_counts"].values()):
+            attrition_blocked = False
+            if protocol.get("attrition_audit"):
+                from emulatrx_tte.attrition_audit import audit_run_dir
+                audit = audit_run_dir(path, expected_run_id=status["run_id"])
+                attrition_blocked = audit["gate_status"] == "blocked"
+            if screen["eligible_rows"] == 0 or any(count == 0 for count in screen["arm_counts"].values()) or attrition_blocked:
                 self._empty_eligibility_gate(path, screen)
                 status["gate_status"] = "blocked"
+                if attrition_blocked:
+                    diag_path = path / "diagnostics" / "diagnostics_summary.json"
+                    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+                    diag["gate_failures"] = audit["gate_reasons"]
+                    _atomic_write_bytes(diag_path, _bytes(diag))
             else:
                 advance("diagnostics")
                 diag_code = self._command([*prefix, "diagnose", "--protocol", protocol_path,
@@ -5175,6 +5190,9 @@ class TTERunner:
                 ensure_active()
             attach_executive_dossier_to_bundle_dir(path, status_override=status)
             ensure_active()
+            if protocol.get("attrition_audit"):
+                from emulatrx_tte.attrition_audit import audit_run_dir
+                audit_run_dir(path, expected_run_id=status["run_id"])
 
             files = sorted(
                 (p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),
@@ -5201,7 +5219,7 @@ class TTERunner:
                 **base_manifest,
                 "output_paths": sorted(out_sha),
                 "output_sha256": out_sha,
-                "output_bytes": {name: (path / name).stat().st_size for name in ("subgroup_hte.json", "subgroup_hte.svg") if (path / name).is_file()},
+                "output_bytes": {name: (path / name).stat().st_size for name in ("subgroup_hte.json", "subgroup_hte.svg", "synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md") if (path / name).is_file()},
                 "run_at_utc": finished_utc,
             }
             _atomic_write_bytes(path / "preview_manifest.json", _bytes(manifest))
@@ -5818,6 +5836,8 @@ class TTERunner:
                 "normalized_protocol.json",
                 "frozen_design.json",
                 "time_zero.svg",
+                *(["synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"]
+                  if os.environ.get("EMULATRX_ENABLE_ATTRITION_AUDIT", "1") != "0" else []),
                 "protocol_document.md",
                 "protocol_document.html",
                 *(["clinician_executive_dossier.html"] if dossier_on else []),
@@ -6211,6 +6231,20 @@ class TTERunner:
                 return rendered_html_bytes
         return raw_bytes
 
+    def attrition_audit(self, run_id: str) -> dict:
+        """Compute one tenant-bound audit and refresh its immutable-byte manifests."""
+        from emulatrx_tte.attrition_audit import assert_enabled, audit_run_dir
+        assert_enabled()
+        ns = self._namespace()
+        with self._tenant_lock(ns, shared=False):
+            path = self._path(run_id, user_namespace=ns)
+            status = self._status(path)
+            if status.get("kind") != "synthetic_tte" or status.get("project_mode") != "synthetic_only":
+                raise ContractError("ATTRITION_SYNTHETIC_ONLY", "audit requires a synthetic_tte run")
+            if status.get("state") not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "run must be terminal")
+            return audit_run_dir(path, expected_run_id=run_id)
+
     def artifact_manifest(self, run_id: str) -> dict:
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id)
@@ -6390,6 +6424,9 @@ class TTERunner:
             }
 
     def artifact_path(self, run_id, name):
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         run_dir = self._path(run_id)
         run_status = self._status(run_dir)
         if is_synthetic_instance_only():
@@ -6490,6 +6527,9 @@ class TTERunner:
 
     def read_artifact_bytes(self, run_id: str, name: str) -> tuple[bytes, str, str]:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):

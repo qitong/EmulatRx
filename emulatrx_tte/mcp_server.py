@@ -39,6 +39,15 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
                                         bootstrap_iterations=effective_boots)
 
 
+def register_attrition_audit_tool(mcp, runner) -> None:
+    """Expose the same run-bound JSON as CLI and REST; bundle bytes use export_tte_artifact."""
+    @mcp.tool(description="Run an outcome-blind synthetic attrition audit against a frozen run; export its Markdown through export_tte_artifact base64_chunk.")
+    def run_synthetic_attrition_audit(run_id: str) -> dict:
+        from .attrition_audit import assert_enabled
+        assert_enabled()
+        return runner.attrition_audit(run_id)
+
+
 def make_stdio_server(runs_dir, *, allow_ingest_dirs=None):
     """Create the shared stdio MCP registry, including subgroup, sequential, g-formula, and LTMLE tools."""
     from mcp.server.fastmcp import FastMCP

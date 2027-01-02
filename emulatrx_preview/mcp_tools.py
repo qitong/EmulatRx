@@ -33,7 +33,7 @@ from emulatrx_tte.executive_dossier import (
     assert_executive_dossier_enabled,
 )
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
-from emulatrx_tte.mcp_server import register_subgroup_hte_tool
+from emulatrx_tte.mcp_server import register_attrition_audit_tool, register_subgroup_hte_tool
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
     _normalize_any_protocol,
@@ -93,6 +93,7 @@ CANONICAL_TOOLS = (
     "acknowledge_tte_handback",
     "get_tte_result_summary",
     "analyze_prespecified_subgroup_hte",
+    "run_synthetic_attrition_audit",
     "export_tte_artifact",
     "benchmark_rct_and_negative_control",
 )
@@ -113,6 +114,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-ltmle-v1",
     "emulatrx://schemas/tte-misclassification-v1",
     "emulatrx://schemas/tte-exposure-misclassification-v1",
+    "emulatrx://schemas/tte-attrition-audit-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -187,6 +189,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     """Register core TTE and subgroup tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
     register_subgroup_hte_tool(mcp, runner)
+    register_attrition_audit_tool(mcp, runner)
 
     def _resolve_file(file_path: str) -> Path:
         candidate = Path(file_path).expanduser().resolve()
@@ -1680,6 +1683,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         }
 
     def _artifact_file(run_id: str, artifact_name: str) -> Path:
+        if artifact_name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         aliases = {
             "report.html": "ccw_preview_report.html",
             "estimates.json": "ccw_estimates.json",
@@ -1758,6 +1764,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
+        if artifact_name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         _sequential_read_guard(run_id)
         path = _artifact_file(run_id, artifact_name)
         name = str(path.relative_to(runner._path(run_id)))
@@ -1765,6 +1774,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         _sequential_read_guard(run_id)
         return runner.read_artifact(run_id, name, offset=offset, limit=limit)
 
@@ -1799,6 +1811,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-exposure-misclassification-v1", mime_type="application/schema+json")
     def tte_exposure_misclassification_schema() -> str:
         return _read_repo_text("schemas", "tte-exposure-misclassification-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-attrition-audit-v1", mime_type="application/schema+json")
+    def tte_attrition_audit_schema() -> str:
+        return _read_repo_text("schemas", "tte-attrition-audit-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:

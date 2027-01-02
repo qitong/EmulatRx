@@ -70,19 +70,36 @@ def screen_cohort(protocol, source, destination):
                 "arm_counts_json": json.dumps({arm: sum(r["treatment_arm"] == arm for r in remaining) for arm in arms}, sort_keys=True)}
 
     attrition = [ledger(0, "generated_synthetic_cohort", "All generated synthetic rows before eligibility", rows, [])]
+    if "attrition_audit" in protocol:
+        from emulatrx_tte.attrition_audit import _classify, _rules
+        ordered = _rules(protocol)
+        policy = protocol["attrition_audit"]["missing_policy"]
+        offsets = {cov["name"]: cov["assessed_day_offset"] for cov in protocol.get("covariates", [])}
+    else:
+        ordered = [(kind, criterion) for kind in ("inclusion_criteria", "exclusion_criteria")
+                   for criterion in protocol["eligibility"][kind]]
     order = 1
-    for kind in ("inclusion_criteria", "exclusion_criteria"):
-        for criterion in protocol["eligibility"][kind]:
-            eligible = []
-            excluded = []
-            for row in rows:
+    for kind, criterion in ordered:
+        eligible = []
+        excluded = []
+        states = ([_classify(row, kind, criterion, offsets) for row in rows]
+                  if "attrition_audit" in protocol else [])
+        diagnostic_control = ("attrition_audit" in protocol and policy == "explicit_missing_indicator"
+                              and "missing" in states)
+        for index, row in enumerate(rows):
+            if "attrition_audit" in protocol:
+                state = states[index]
+                keep = (state == "met" or (state == "missing" and policy != "exclude_missing")
+                        or (state == "not_met" and diagnostic_control))
+            else:
                 matches = _matches(row, criterion)
-                (eligible if (matches if kind == "inclusion_criteria" else not matches) else excluded).append(row)
-            rows = eligible
-            attrition.append(ledger(order, criterion["id"],
-                                    f"{'Include' if kind == 'inclusion_criteria' else 'Exclude'}: {criterion['variable']} {criterion['operator']} {criterion['value']}",
-                                    rows, excluded))
-            order += 1
+                keep = matches if kind == "inclusion_criteria" else not matches
+            (eligible if keep else excluded).append(row)
+        rows = eligible
+        attrition.append(ledger(order, criterion["id"],
+                                f"{'Include' if kind == 'inclusion_criteria' else 'Exclude'}: {criterion['variable']} {criterion['operator']} {criterion['value']}",
+                                rows, excluded))
+        order += 1
     with (destination / "eligible_cohort.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
         writer.writeheader()

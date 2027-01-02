@@ -35,7 +35,7 @@ REQUIRED_ROOT_FIELDS = (
     "outcomes",
     "estimand",
 )
-OPTIONAL_ROOT_FIELDS = ("covariates", "methodological_disclaimer", "project_mode", "target_rct", "prespecified_subgroups")
+OPTIONAL_ROOT_FIELDS = ("covariates", "methodological_disclaimer", "project_mode", "target_rct", "prespecified_subgroups", "attrition_audit")
 ALLOWED_OPERATORS = frozenset(("==", "!=", "<", "<=", ">", ">=", "in", "not_in"))
 REFERENCE_ROLES = frozenset(("control", "reference", "comparator"))
 INVESTIGATIONAL_ROLES = frozenset(("active", "experimental"))
@@ -585,6 +585,29 @@ def validate_protocol_dict(obj: dict) -> dict:
             },
         },
     }
+    if "attrition_audit" in obj:
+        audit = obj["attrition_audit"]
+        if not isinstance(audit, dict) or set(audit) != {"missing_policy", "eligibility_order", "min_arm_n", "min_arm_ess", "max_abs_smd", "positivity_epsilon"}:
+            raise ContractError("INVALID_ATTRITION_AUDIT", "attrition_audit requires explicit missing_policy, eligibility_order, min_arm_n, min_arm_ess, max_abs_smd and positivity_epsilon")
+        if audit["missing_policy"] not in ("exclude_missing", "treat_as_eligible_bound", "explicit_missing_indicator"):
+            raise ContractError("INVALID_ATTRITION_AUDIT", "invalid missing_policy")
+        ids = [item["id"] for item in norm_inc + norm_exc]
+        if (not isinstance(audit["eligibility_order"], list)
+                or any(not isinstance(item, str) for item in audit["eligibility_order"])
+                or len(audit["eligibility_order"]) != len(ids)
+                or len(set(audit["eligibility_order"])) != len(ids)
+                or set(audit["eligibility_order"]) != set(ids)):
+            raise ContractError("INVALID_ATTRITION_AUDIT", "eligibility_order must enumerate every criterion exactly once")
+        if type(audit["min_arm_n"]) is not int or audit["min_arm_n"] < 1:
+            raise ContractError("INVALID_ATTRITION_AUDIT", "min_arm_n must be a positive integer")
+        for name in ("min_arm_ess", "max_abs_smd", "positivity_epsilon"):
+            if not is_strict_number(audit[name]) or float(audit[name]) <= 0:
+                raise ContractError("INVALID_ATTRITION_AUDIT", f"{name} must be positive")
+        if float(audit["positivity_epsilon"]) >= 0.5:
+            raise ContractError("INVALID_ATTRITION_AUDIT", "positivity_epsilon must be below 0.5")
+        normalized["attrition_audit"] = {**audit, "min_arm_ess": float(audit["min_arm_ess"]),
+                                          "max_abs_smd": float(audit["max_abs_smd"]),
+                                          "positivity_epsilon": float(audit["positivity_epsilon"])}
     if prespecified_subgroups is not None:
         normalized["prespecified_subgroups"] = prespecified_subgroups
 
