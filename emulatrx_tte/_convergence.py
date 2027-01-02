@@ -252,3 +252,226 @@ def handle_optimizer_convergence(
         stacklevel=3,
     )
     return record
+
+
+def _standardize_design_for_separation(X):
+    """Read-only column standardization onto [-1, 1] preserving exact linear span col(X).
+
+    When ``X`` contains a non-zero constant column (e.g., intercept ``1.0``), every non-constant
+    column is centered by its midpoint and scaled by half its range onto ``[-1, 1]`` while an
+    explicit intercept variable represents all constant shifts, keeping ``{Z @ w + b} == col(X)``
+    exactly invariant to arbitrary positive column scaling (from ``1e-300`` to ``1e+300``).
+    When ``X`` has no constant column, every non-zero column is scaled by ``max(|col|)`` onto
+    ``[-1, 1]`` with no added intercept, keeping ``{Z @ w} == col(X)``.
+    """
+    import numpy as np
+
+    X_arr = np.asarray(X, dtype=np.float64)
+    n, d = X_arr.shape
+    col_min = np.min(X_arr, axis=0)
+    col_max = np.max(X_arr, axis=0)
+    half_span = 0.5 * col_max - 0.5 * col_min
+    has_intercept = bool(np.any((half_span == 0.0) & (np.abs(col_min) > 0.0)))
+    cols = []
+    for j in range(d):
+        hs = float(half_span[j])
+        if hs > 0.0 and math.isfinite(hs):
+            if has_intercept:
+                mid = 0.5 * float(col_max[j]) + 0.5 * float(col_min[j])
+                cols.append((X_arr[:, j] - mid) / hs)
+            else:
+                ma = float(np.max(np.abs(X_arr[:, j])))
+                if ma > 0.0 and math.isfinite(ma):
+                    cols.append(X_arr[:, j] / ma)
+        elif not has_intercept:
+            ma = float(np.max(np.abs(X_arr[:, j])))
+            if ma > 0.0 and math.isfinite(ma):
+                cols.append(X_arr[:, j] / ma)
+    Z = np.column_stack(cols) if cols else np.empty((n, 0), dtype=np.float64)
+    return Z, has_intercept
+
+
+def has_binary_complete_separation_lp(X, y, *, w=None, probs=None, margin_tol: float = 1e-9) -> bool:
+    """Optimizer-independent, scale-invariant HiGHS LP certificate for binary complete separation.
+
+    Read-only: never modifies caller design matrices or optimizer parameters. Uses an exact
+    mathematical non-separation upper bound when strictly interior probabilities ``probs`` are
+    provided (avoiding unnecessary LP solves on converged healthy cohorts), and otherwise solves
+    ``max m`` s.t. ``(2y_i - 1)(Z_i @ w + b) >= m``, ``w in [-1, 1]^p``, ``m in [0, 1]`` and
+    directly verifies strict positive margins ``min_i (2y_i - 1)(Z_i @ w* + b*) > 0`` on ``Z``.
+    """
+    import numpy as np
+    from scipy.optimize import linprog
+
+    X_arr = np.asarray(X, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    if X_arr.ndim != 2 or y_arr.ndim != 1 or len(X_arr) == 0 or len(X_arr) != len(y_arr):
+        return False
+    if w is not None:
+        w_arr = np.asarray(w, dtype=np.float64)
+        if w_arr.ndim != 1 or len(w_arr) != len(y_arr) or not np.all(np.isfinite(w_arr)):
+            return False
+        pos = w_arr > 0.0
+        if not np.any(pos):
+            return False
+        X_arr = X_arr[pos]
+        y_arr = y_arr[pos]
+        w_arr = w_arr[pos]
+        if probs is not None:
+            p_arr = np.asarray(probs, dtype=np.float64)
+            probs = p_arr[pos] if p_arr.ndim == 1 and len(p_arr) == len(pos) else None
+    else:
+        w_arr = np.ones(len(y_arr), dtype=np.float64)
+    if not (np.all(np.isfinite(X_arr)) and np.all(np.isfinite(y_arr)) and np.all(np.isfinite(w_arr))):
+        return False
+    if not np.all((y_arr == 0.0) | (y_arr == 1.0)):
+        return False
+    if not (np.any(y_arr == 0.0) and np.any(y_arr == 1.0)):
+        return False
+
+    Z, has_intercept = _standardize_design_for_separation(X_arr)
+    n, p = Z.shape
+    if p == 0 or not np.all(np.isfinite(Z)):
+        return False
+
+    # Exact mathematical upper bound: for any feasible (w, b, m) with ||w||_inf <= 1 and
+    # strictly interior probs in (0, 1)^n, m <= (||g_Z||_1 + p*|g_b|) / sum(w_i * |p_i - y_i|).
+    if probs is not None:
+        p_arr = np.asarray(probs, dtype=np.float64)
+        if p_arr.shape == (n,) and np.all(np.isfinite(p_arr)) and np.all((p_arr > 0.0) & (p_arr < 1.0)):
+            resid = w_arr * (p_arr - y_arr)
+            denom = float(np.sum(np.abs(resid)))
+            if denom > 0.0 and math.isfinite(denom):
+                g_z = Z.T @ resid
+                g_b = abs(float(np.sum(resid))) if has_intercept else 0.0
+                m_upper = (float(np.sum(np.abs(g_z))) + float(p) * g_b) / denom
+                if math.isfinite(m_upper) and m_upper < 0.5 * margin_tol:
+                    return False
+
+    signs = 2.0 * y_arr - 1.0
+    n_vars = p + (1 if has_intercept else 0) + 1
+    c = np.zeros(n_vars, dtype=np.float64)
+    c[-1] = -1.0
+    ub_cols = [-(signs[:, None] * Z)]
+    if has_intercept:
+        ub_cols.append((-signs)[:, None])
+    ub_cols.append(np.ones((n, 1), dtype=np.float64))
+    A_ub = np.hstack(ub_cols)
+    b_ub = np.zeros(n, dtype=np.float64)
+    bounds = [(-1.0, 1.0)] * p + ([(None, None)] if has_intercept else []) + [(0.0, 1.0)]
+    res = linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs")
+    if not res.success or res.x is None:
+        return False
+    m_opt = float(res.x[-1])
+    if not math.isfinite(m_opt) or m_opt <= margin_tol:
+        return False
+    w_opt = res.x[:p]
+    b_opt = float(res.x[p]) if has_intercept else 0.0
+    margins = signs * (Z @ w_opt + b_opt)
+    return bool(np.all(np.isfinite(margins)) and float(np.min(margins)) > 0.0)
+
+
+def has_multinomial_complete_separation_lp(
+    X,
+    y,
+    all_codes,
+    *,
+    probs=None,
+    margin_tol: float = 1e-9,
+) -> bool:
+    """Optimizer-independent, scale-invariant HiGHS LP certificate for multinomial complete separation.
+
+    Read-only: checks whether there exist bounded class weights ``W_k in [-1, 1]^p`` and
+    intercepts ``b_k`` (with reference observed class fixed at ``0``) such that for every row
+    ``i`` and every other observed class ``c != y_i``, ``(Z_i @ W_{y_i} + b_{y_i}) - (Z_i @ W_c + b_c) >= m``
+    with ``m > margin_tol``, verified directly on the standardized matrix ``Z``.
+    """
+    import numpy as np
+    from scipy.optimize import linprog
+
+    X_arr = np.asarray(X, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=int)
+    codes_list = [int(c) for c in all_codes]
+    if X_arr.ndim != 2 or y_arr.ndim != 1 or len(X_arr) == 0 or len(X_arr) != len(y_arr):
+        return False
+    if not np.all(np.isfinite(X_arr)):
+        return False
+    obs_codes = [c for c in codes_list if np.any(y_arr == c)]
+    K = len(obs_codes)
+    if K < 2:
+        return False
+    if not np.all(np.isin(y_arr, obs_codes)):
+        return False
+
+    Z, has_intercept = _standardize_design_for_separation(X_arr)
+    n, p = Z.shape
+    if p == 0 or not np.all(np.isfinite(Z)):
+        return False
+    code_to_idx = {c: idx for idx, c in enumerate(obs_codes)}
+    y_idx = np.array([code_to_idx[int(v)] for v in y_arr], dtype=int)
+
+    # Exact mathematical non-separation upper bound when interior probabilities are available.
+    if probs is not None:
+        p_arr = np.asarray(probs, dtype=np.float64)
+        if p_arr.shape == (n, len(codes_list)) and np.all(np.isfinite(p_arr)):
+            obs_cols = [codes_list.index(c) for c in obs_codes]
+            P_obs = p_arr[:, obs_cols]
+            if np.all((P_obs > 0.0) & (P_obs < 1.0)):
+                row_sums = np.sum(P_obs, axis=1, keepdims=True)
+                if np.all(row_sums > 0.0):
+                    P_obs = P_obs / row_sums
+                    denom = float(np.sum(1.0 - P_obs[np.arange(n), y_idx]))
+                    if denom > 0.0 and math.isfinite(denom):
+                        Y_oh = np.eye(K, dtype=np.float64)[y_idx]
+                        diff = P_obs[:, 1:] - Y_oh[:, 1:]
+                        G = Z.T @ diff
+                        g_b = np.abs(np.sum(diff, axis=0)) if has_intercept else np.zeros(K - 1, dtype=np.float64)
+                        m_upper = float(np.sum(np.abs(G)) + float(p) * np.sum(g_b)) / denom
+                        if math.isfinite(m_upper) and m_upper < 0.5 * margin_tol:
+                            return False
+
+    stride = p + (1 if has_intercept else 0)
+    n_vars = (K - 1) * stride + 1
+    c = np.zeros(n_vars, dtype=np.float64)
+    c[-1] = -1.0
+    Z_aug = np.column_stack([Z, np.ones(n, dtype=np.float64)]) if has_intercept else Z
+    rows = n * (K - 1)
+    A_ub = np.zeros((rows, n_vars), dtype=np.float64)
+    r = 0
+    for ci in range(K):
+        mask = y_idx == ci
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            continue
+        Zi = Z_aug[mask]
+        for other in range(K):
+            if other == ci:
+                continue
+            if ci > 0:
+                A_ub[r : r + cnt, (ci - 1) * stride : ci * stride] = -Zi
+            if other > 0:
+                A_ub[r : r + cnt, (other - 1) * stride : other * stride] = Zi
+            A_ub[r : r + cnt, -1] = 1.0
+            r += cnt
+    b_ub = np.zeros(rows, dtype=np.float64)
+    block_bounds = [(-1.0, 1.0)] * p + ([(None, None)] if has_intercept else [])
+    bounds = block_bounds * (K - 1) + [(0.0, 1.0)]
+    res = linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs")
+    if not res.success or res.x is None:
+        return False
+    m_opt = float(res.x[-1])
+    if not math.isfinite(m_opt) or m_opt <= margin_tol:
+        return False
+    scores = np.zeros((n, K), dtype=np.float64)
+    for k in range(1, K):
+        vec = res.x[(k - 1) * stride : k * stride]
+        scores[:, k] = Z_aug @ vec
+    assigned = scores[np.arange(n), y_idx]
+    mask = np.zeros_like(scores, dtype=bool)
+    mask[np.arange(n), y_idx] = True
+    max_other = np.max(np.where(mask, -np.inf, scores), axis=1)
+    return bool(
+        np.all(np.isfinite(assigned))
+        and np.all(np.isfinite(max_other))
+        and float(np.min(assigned - max_other)) > 0.0
+    )

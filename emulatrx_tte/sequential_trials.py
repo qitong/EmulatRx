@@ -25,7 +25,11 @@ from ._common import (
     json_bytes,
     read_strict_json,
 )
-from ._convergence import convergence_trace_scope, handle_optimizer_convergence
+from ._convergence import (
+    convergence_trace_scope,
+    handle_optimizer_convergence,
+    has_binary_complete_separation_lp,
+)
 
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
@@ -248,7 +252,13 @@ def _logistic_fit(X,y,w=None,*,maxiter=300,gtol=1e-7):
     finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(nll) and np.all(np.isfinite(grad)) and np.all(np.isfinite(z_cur)))
     grad_norm=float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else float('nan')
     mean_grad_norm=(grad_norm/max(scale,1.0)) if math.isfinite(grad_norm) else float('nan')
-    separated=bool(finite_all and _has_weighted_binary_complete_separation(z_cur,y_arr,w_arr))
+    separated=bool(
+        finite_all
+        and (
+            _has_weighted_binary_complete_separation(z_cur,y_arr,w_arr)
+            or has_binary_complete_separation_lp(X_arr,y_arr,w=w_arr,probs=expit(z_cur))
+        )
+    )
     precision_floor_converged=bool(
         (not fit.success)
         and finite_all

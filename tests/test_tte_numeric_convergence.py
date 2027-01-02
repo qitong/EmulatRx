@@ -25,6 +25,7 @@ from scipy.special import expit, logit, softmax
 from emulatrx_tte import gformula as gf
 from emulatrx_tte import ltmle as lt
 from emulatrx_tte import sequential_trials as st
+from emulatrx_tte import subgroup_hte as sh
 from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
 from emulatrx_tte._convergence import (
     OPTIMIZER_CONVERGENCE_ENV_FLAG,
@@ -975,6 +976,220 @@ class NumericConvergenceAndPerfGateTests(unittest.TestCase):
         self.assertTrue(opt_diag["optimizer_message"])
         self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, svg)
         self.assertNotIn("SYN-", svg)
+
+    def test_round2_b1_tiny_scale_lp_separation_and_full_cli_gate(self):
+        """Round-2 Blocking 1 regression: optimizer-independent HiGHS LP separation certificate
+        catches tiny-scale separation (+-1e-8 binary, +-1e-10 sequential, -0.0001/0/+0.0001 3-class,
+        and 300-case full CLI tiny_sep=+-1e-8) while keeping benign +-100 / +-1e-8 zero false positives."""
+        # 1. Binary g-formula tiny scale +-1e-8 and shifted 1000 +- 1e-8
+        y_bin = np.where(np.arange(120) < 60, 0.0, 1.0)
+        for vals in (
+            np.where(np.arange(120) < 60, -1e-8, 1e-8),
+            np.where(np.arange(120) < 60, 1000.0 - 1e-8, 1000.0 + 1e-8),
+        ):
+            X_tiny = np.column_stack([np.ones(120), vals])
+            with self.assertRaises(GateBlockedError) as ctx:
+                gf._fit(X_tiny, y_bin, "binary")
+            self._assert_convergence_blocked(ctx.exception)
+            self.assertEqual(ctx.exception.diagnostics["optimizer_status"], 4)
+
+        # 2. Sequential binary tiny scale +-1e-10 (including weighted case with zero-weight outliers)
+        X_seq_tiny = np.column_stack([np.ones(120), np.where(np.arange(120) < 60, -1e-10, 1e-10)])
+        with self.assertRaises(GateBlockedError) as ctx:
+            st._logistic_fit(X_seq_tiny, y_bin)
+        self._assert_convergence_blocked(ctx.exception)
+        self.assertEqual(ctx.exception.diagnostics["optimizer_status"], 4)
+
+        X_seq_w = np.vstack([X_seq_tiny, [[1.0, 1e-10], [1.0, -1e-10]]])
+        y_seq_w = np.concatenate([y_bin, [0.0, 1.0]])
+        w_seq_w = np.concatenate([np.ones(120), [0.0, 0.0]])
+        with self.assertRaises(GateBlockedError) as ctx:
+            st._logistic_fit(X_seq_w, y_seq_w, w_seq_w)
+        self._assert_convergence_blocked(ctx.exception)
+        self.assertEqual(ctx.exception.diagnostics["optimizer_status"], 4)
+
+        # 3. 3-class g-formula tiny scale -0.0001 / 0 / +0.0001 (40 per class)
+        X_tri_tiny = np.column_stack([np.ones(120), np.repeat([-1e-4, 0.0, 1e-4], 40)])
+        y_tri_tiny = np.repeat([0, 1, 2], 40)
+        with self.assertRaises(GateBlockedError) as ctx:
+            gf._multinomial_fit(X_tri_tiny, y_tri_tiny, [1, 2])
+        self._assert_convergence_blocked(ctx.exception)
+        self.assertEqual(ctx.exception.diagnostics["optimizer_status"], 4)
+
+        # 4. Benign non-separated +-1e-8 and +-100 -> zero false positives
+        rng = np.random.default_rng(42)
+        for scale in (1e-8, 100.0):
+            with self.subTest(benign_scale=scale):
+                Xb = np.column_stack([np.ones(200), rng.choice([-scale, scale], size=200)])
+                yb = rng.binomial(1, 0.5, size=200).astype(float)
+                yt = rng.integers(0, 3, size=200)
+                gf._fit(Xb, yb, "binary")
+                gf._multinomial_fit(Xb, yt, [1, 2])
+                st._logistic_fit(Xb, yb)
+
+        # 5. Full 300-case SYN-* g-formula CLI with tiny_sep=+-1e-8 determining treatment + 2 valid interventions
+        base_gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
+        base_gf_p.update(mc_size=2000, bootstrap_iterations=40, max_extrapolated_trajectory_fraction=0.1)
+        p_gen = self.base / "gf_tiny_gen_p.json"
+        p_gen.write_text(json.dumps(base_gf_p), encoding="utf-8")
+        c_raw = self.base / "gf_tiny_raw.csv"
+        gf.generate_synthetic_gformula_cohort(p_gen, 42, 300, c_raw)
+
+        tiny_p = copy.deepcopy(base_gf_p)
+        tiny_p["baseline_covariates"].append({"name": "tiny_sep", "assessed_period_offset": 0})
+        tiny_p["interventions"] = [tiny_p["interventions"][0], tiny_p["interventions"][1]]
+        p_tiny = self.base / "gf_tiny_cli_p.json"
+        p_tiny.write_text(json.dumps(tiny_p), encoding="utf-8")
+
+        c_tiny = self.base / "gf_tiny_cli.csv"
+        with c_raw.open("r", encoding="utf-8", newline="") as fin, c_tiny.open("w", encoding="utf-8", newline="") as fout:
+            rows = list(csv.DictReader(fin))
+            sids = sorted({r["subject_id"] for r in rows})
+            half = len(sids) // 2
+            sid_sign = {sid: (1 if idx >= half else 0) for idx, sid in enumerate(sids)}
+            writer = csv.DictWriter(fout, fieldnames=[*rows[0].keys(), "tiny_sep"], lineterminator="\n")
+            writer.writeheader()
+            for r in rows:
+                sgn = sid_sign[r["subject_id"]]
+                r["tiny_sep"] = "1e-8" if sgn == 1 else "-1e-8"
+                r["treatment"] = str(sgn)
+                writer.writerow(r)
+
+        out_tiny = self.base / "gf_tiny_cli_out"
+        proc = self._run_cli(
+            ["run-gformula", "--protocol", str(p_tiny), "--cohort", str(c_tiny), "--out", str(out_tiny)]
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, proc.stderr)
+        self.assertFalse((out_tiny / "gformula_estimates.json").exists())
+        self.assertFalse((out_tiny / "gformula_cif_curves.svg").exists())
+        nc = json.loads((out_tiny / "gformula_natural_course.json").read_text(encoding="utf-8"))
+        self.assertEqual(nc["error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertFalse(nc["optimizer_converged"])
+        self.assertEqual(nc["optimizer_status"], 4)
+        self.assertIsNone(nc["estimates"])
+
+    def test_round2_b2_subgroup_bootstrap_single_failure_strict_and_rollback(self):
+        """Round-2 Blocking 2 regression: injecting 1 real separated bootstrap refit out of 50 must
+        block the stratum under Option A strict mode (with <5 masking intact and full diagnostics),
+        and retain failure count/diagnostics/warnings without silent swallowing under env=0 rollback."""
+        rng = np.random.default_rng(33)
+        n = 1200
+        marker = rng.integers(0, 2, n)
+        age = rng.normal(65.0, 10.0, n)
+        risk = rng.integers(0, 2, n)
+        age_z = (age - 65.0) / 10.0
+        ps = 1.0 / (1.0 + np.exp(-(0.55 * age_z + 0.20 * risk)))
+        arm = rng.binomial(1, ps)
+        primary_time = rng.exponential(1.0 / (0.0046 * np.exp(0.25 * age_z)))
+        competing_time = rng.exponential(1.0 / 0.0012, n)
+        time_day = np.minimum(np.minimum(primary_time, competing_time), 180.0)
+        event = np.where(
+            (primary_time < competing_time) & (primary_time < 180.0),
+            1,
+            np.where((competing_time < primary_time) & (competing_time < 180.0), 2, 0),
+        )
+        # Ensure stratum 0 control arm has exactly 3 primary events before day 90 so <5 masking is also verified
+        ctrl0_idx = np.where((marker == 0) & (arm == 0))[0]
+        event[ctrl0_idx] = 0
+        time_day[ctrl0_idx] = 150.0
+        event[ctrl0_idx[:3]] = 1
+        time_day[ctrl0_idx[:3]] = 45.0
+
+        frame = pd.DataFrame(
+            {
+                "synthetic_case_id": [f"SYN-BOOT-{i + 1:06d}" for i in range(n)],
+                "treatment_idx": arm,
+                "treatment_arm": np.where(arm == 1, "strategy_active", "strategy_control"),
+                "duration_day": time_day,
+                "event_code": event,
+                "biomarker_pos": marker,
+                "age": age,
+                "risk_bin": risk,
+            }
+        )
+        csv_path = self.base / "subgroup_boot_sep.csv"
+        frame.to_csv(csv_path, index=False)
+
+        raw = copy.deepcopy(json.loads(EXAMPLE_PROTOCOL.read_text(encoding="utf-8")))
+        raw["covariates"] = [
+            {"name": "biomarker_pos", "type": "binary", "assessed_day_offset": 0},
+            {"name": "age", "type": "continuous", "assessed_day_offset": 0},
+            {"name": "risk_bin", "type": "binary", "assessed_day_offset": 0},
+        ]
+        raw["prespecified_subgroups"] = [{"variable": "biomarker_pos", "label": "Biomarker", "kind": "binary"}]
+        raw["followup"]["horizon_days"] = [90.0]
+        raw["followup"]["administrative_end_day"] = 220.0
+        raw["estimand"]["diagnostic_gates"]["min_ess_ratio"] = 0.1
+        proto = validate_protocol_dict(raw)
+
+        orig_fit = sh._fit
+        calls = {"n": 0}
+
+        def inject_first_bootstrap_separation(X, arm_vec, eps):
+            calls["n"] += 1
+            # Call 1 is stratum 0 main fit; call 2 is stratum 0 bootstrap iteration 0 (1 of 50)
+            if calls["n"] == 2:
+                X_sep = X.copy()
+                X_sep[:, 0] = np.where(arm_vec == 1, 10.0, -10.0)
+                return orig_fit(X_sep, arm_vec, eps)
+            return orig_fit(X, arm_vec, eps)
+
+        # 1. Default strict mode (Option A: EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=1)
+        with mock.patch.object(sh, "_fit", side_effect=inject_first_bootstrap_separation):
+            res_strict = analyze_subgroup_hte(
+                proto, csv_path, overall_gate_passed=True, seed=42, bootstrap_iterations=50
+            )
+        assert_no_row_level_data(res_strict)
+        svg_strict = render_subgroup_svg(res_strict)
+        s0, s1 = res_strict["subgroups"][0]["strata"]
+
+        self.assertEqual(s0["events_control"], "<5")
+        self.assertEqual(s0["gate_status"], "SUBGROUP_GATE_BLOCKED")
+        self.assertEqual(s0["balance_light"], "RED")
+        for key in ("rr_cif", "rr_ci_lower", "rr_ci_upper", "rd_cif", "rd_ci_lower", "rd_ci_upper", "log_rr_variance"):
+            self.assertIsNone(s0[key])
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, s0["block_reasons"])
+        self.assertFalse(s0["optimizer_converged"])
+        self.assertEqual(s0["optimizer_error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertEqual(s0["bootstrap_optimizer_failure_count"], 1)
+        self.assertEqual(len(s0["bootstrap_optimizer_failures"]), 1)
+        bf = s0["bootstrap_optimizer_failures"][0]
+        self.assertEqual(bf["bootstrap_index"], 0)
+        self.assertEqual(bf["error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertEqual(bf["optimizer_status"], 4)
+        self.assertIsInstance(bf["nit"], int)
+        self.assertIn("grad_norm", bf)
+        self.assertIn(OPTIMIZER_CONVERGENCE_ERROR_CODE, svg_strict)
+        self.assertNotIn("SYN-", svg_strict)
+        # Healthy unaffected stratum stays PASS with zero extra failure fields
+        self.assertEqual(s1["gate_status"], "PASS")
+        self.assertNotIn("bootstrap_optimizer_failure_count", s1)
+
+        # 2. Emergency rollback mode (EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0): retains 80% PASS + diagnostics
+        calls["n"] = 0
+        with mock.patch.dict(os.environ, {OPTIMIZER_CONVERGENCE_ENV_FLAG: "0"}):
+            with mock.patch.object(sh, "_fit", side_effect=inject_first_bootstrap_separation):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    res_rb = analyze_subgroup_hte(
+                        proto, csv_path, overall_gate_passed=True, seed=42, bootstrap_iterations=50
+                    )
+        assert_no_row_level_data(res_rb)
+        render_subgroup_svg(res_rb)
+        rb0 = res_rb["subgroups"][0]["strata"][0]
+        self.assertEqual(rb0["events_control"], "<5")
+        self.assertEqual(rb0["gate_status"], "PASS")
+        self.assertIsNotNone(rb0["rr_cif"])
+        self.assertIsNotNone(rb0["rr_ci_lower"])
+        self.assertFalse(rb0["optimizer_converged"])
+        self.assertEqual(rb0["optimizer_error_code"], OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        self.assertEqual(rb0["bootstrap_optimizer_failure_count"], 1)
+        self.assertEqual(len(rb0["bootstrap_optimizer_failures"]), 1)
+        self.assertEqual(rb0["bootstrap_optimizer_failures"][0]["bootstrap_index"], 0)
+        self.assertEqual(rb0["bootstrap_optimizer_failures"][0]["optimizer_status"], 4)
+        self.assertTrue(rb0["optimizer_convergence_warnings"])
+        self.assertTrue(any("OPTIMIZER_CONVERGENCE_WARNING" in str(w.message) for w in caught))
 
 
 if __name__ == "__main__":

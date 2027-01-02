@@ -23,7 +23,12 @@ from ._common import (
     json_bytes,
     read_strict_json,
 )
-from ._convergence import convergence_trace_scope, handle_optimizer_convergence
+from ._convergence import (
+    convergence_trace_scope,
+    handle_optimizer_convergence,
+    has_binary_complete_separation_lp,
+    has_multinomial_complete_separation_lp,
+)
 
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
@@ -252,7 +257,13 @@ def _fit(X,y,kind,*,maxiter=None):
     finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(z_final)))
     grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
     param_norm=float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float('nan')
-    separated=bool(finite_all and _gformula_binary_complete_separation(z_final,y))
+    separated=bool(
+        finite_all
+        and (
+            _gformula_binary_complete_separation(z_final,y)
+            or has_binary_complete_separation_lp(X,y,probs=expit(z_final))
+        )
+    )
     converged=bool(fit.success and finite_all and not separated)
     if not finite_all:
         status=3;message='Non-finite parameters, objective, or gradient in g-formula binary GLM'
@@ -300,7 +311,14 @@ def _multinomial_fit(X,y,codes,*,maxiter=500):
     finite_all=bool(np.all(np.isfinite(flat_x)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(eta_final)))
     grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
     param_norm=float(np.max(np.abs(flat_x))) if np.all(np.isfinite(flat_x)) else float('nan')
-    separated=bool(finite_all and _gformula_multinomial_complete_separation(eta_final,y,codes))
+    probs_final=np.exp(eta_final-logsumexp(eta_final,axis=1,keepdims=True)) if finite_all else None
+    separated=bool(
+        finite_all
+        and (
+            _gformula_multinomial_complete_separation(eta_final,y,codes)
+            or has_multinomial_complete_separation_lp(X,y,[0,*codes],probs=probs_final)
+        )
+    )
     converged=bool(fitted.success and finite_all and not separated)
     if not finite_all:
         status=3;message='Non-finite parameters, objective, or gradient in g-formula multinomial GLM'
