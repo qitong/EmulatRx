@@ -459,6 +459,7 @@ def workbench_home_view(
     samples_list = list(SAMPLE_COHORT_SPECS.values())
     ideas_list = list(CLINICAL_IDEA_PRESETS)
     from emulatrx_tte.misclassification_qba import is_outcome_misclassification_qba_enabled
+    from emulatrx_tte.nce_era_guard import is_nce_era_enabled
 
     boot_json = json.dumps(
         {
@@ -469,6 +470,7 @@ def workbench_home_view(
             "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
             "wizard_misclassification_enabled": bool(wizard_longitudinal_enabled and is_outcome_misclassification_qba_enabled()),
             "benchmarking_enabled": bool(benchmarking_enabled),
+            "nce_era_enabled": is_nce_era_enabled(),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
         },
@@ -589,9 +591,31 @@ def workbench_home_view(
           <button type="button" id="btn-run-wizard-benchmark" onclick="runWizardBenchmark()">运行目标 RCT 对标与阴性对照体检</button>
         </div>
         <div id="bm-results-host"></div>
+        <details id="step5-nce-era-panel" class="hidden" style="margin-top:14px;background:#f8fafc">
+          <summary>基线前 NCE 与日历年代 / 访视频次体检（纯合成）</summary>
+          <p>本人于 2027-01-02 19:19 CST 确认选型 A（Plannotator msg_01MBB20C83AZH4C76VHM7CCZ2N）：只输出诊断和告警，填写 NCE 生物学排除理由，不做因果效应扣减。</p>
+          <div class="field-grid">
+            <label class="control"><span>NCE 生物学排除理由（必填）</span><input id="bm-nce-rationale" type="text" maxlength="500"></label>
+            <label class="control"><span>t0 相对日</span><input id="bm-nce-t0" type="number" step="any" value="0"></label>
+            <label class="control"><span>NCE 窗口起始日</span><input id="bm-nce-start" type="number" step="any" placeholder="如 -365"></label>
+            <label class="control"><span>NCE 窗口终止日</span><input id="bm-nce-end" type="number" step="any" placeholder="如 -1"></label>
+            <label class="control"><span>协议 nce_alpha</span><input id="bm-nce-alpha" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>协议 max_abs_nce_rd</span><input id="bm-nce-max-rd" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>协议 max_visit_rate_ratio</span><input id="bm-nce-max-vrr" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>已完成 synthetic_tte run_id（可选）</span><input id="bm-nce-run-id" type="text" placeholder="仅用于关联纯合成运行"></label>
+          </div>
+          <label class="control"><span>SYN-* 纯合成行 JSON 数组（字段见 tte-nce-era-v1 schema）</span><textarea id="bm-nce-rows" rows="5" style="width:100%" placeholder='[{"subject_id":"SYN-1",...}]'></textarea></label>
+          <button type="button" onclick="runWizardNceEraGuard()">运行独立 NCE / 年代体检</button>
+          <p id="bm-nce-error" class="error hidden" role="alert"></p>
+          <div id="bm-nce-results-host"></div>
+        </details>
       </div>
     </details>
 """
+        if not is_nce_era_enabled():
+            start = step5_benchmark_drawer_html.index('        <details id="step5-nce-era-panel"')
+            end = step5_benchmark_drawer_html.index('        </details>', start) + len('        </details>')
+            step5_benchmark_drawer_html = step5_benchmark_drawer_html[:start] + step5_benchmark_drawer_html[end:]
     ccw_step1_entry_html = ""
     ccw_step3_panel_html = ""
     ccw_step4_panel_html = ""

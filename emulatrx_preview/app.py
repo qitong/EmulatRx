@@ -76,7 +76,7 @@ from .ccw_subject_trajectories import (
     subject_detail_payload,
     subject_index_payload,
 )
-from .wizard_benchmark import execute_rest_benchmark
+from .wizard_benchmark import execute_rest_benchmark, execute_rest_nce_era_guard
 from .wizard_ccw import (
     execute_wizard_ccw_synthetic,
     is_wizard_ccw_enabled,
@@ -164,6 +164,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "TIPPING_CONTOUR_FEATURE_DISABLED",
         "SEQUENTIAL_TRIALS_DISABLED",
         "SUBGROUP_HTE_DISABLED",
+        "NCE_ERA_GUARD_DISABLED",
     ):
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
@@ -508,6 +509,7 @@ def _protocol_from_form(fields):
 
 
 async def api_workbench_bootstrap(request):
+    from emulatrx_tte.nce_era_guard import is_nce_era_enabled
     eff_ttl, _eff_pa, _eff_hc = resolve_retention_window_parameters(
         default_retention_seconds=DEFAULT_RUNTIME_RETENTION_SECONDS,
     )
@@ -519,6 +521,7 @@ async def api_workbench_bootstrap(request):
             "ideas": list(CLINICAL_IDEA_PRESETS),
             "wizard_ccw_enabled": is_wizard_ccw_enabled(),
             "benchmarking_enabled": is_benchmarking_enabled(),
+            "nce_era_enabled": is_nce_era_enabled(),
             "synthetic_instance_only": is_synthetic_instance_only(),
             "startup_purge_disabled": is_startup_purge_disabled(),
             "retention_dry_run": is_retention_dry_run_enabled(),
@@ -1563,6 +1566,23 @@ async def api_v1_tte_benchmark(request):
         )
 
 
+async def api_v1_tte_nce_era_guard(request):
+    from emulatrx_tte.nce_era_guard import NceEraError, assert_nce_era_enabled
+
+    try:
+        assert_nce_era_enabled()
+        payload = await _read_json_body(request, max_bytes=16 * 1024 * 1024)
+        result = execute_rest_nce_era_guard(payload, runner)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except NceEraError as exc:
+        status_code = (503 if exc.code == "NCE_ERA_GUARD_DISABLED" else
+                       403 if exc.code == "NCE_ERA_SYNTHETIC_ONLY" else
+                       409 if exc.exit_code == 3 else 422)
+        return JSONResponse(exc.payload(), status_code=status_code, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
 async def new_protocol(request):
     return page(form(DEFAULT_PROTOCOL))
 
@@ -1942,6 +1962,7 @@ inner = Starlette(
         Route("/api/v1/projects/user-cohort/runs", api_start_v1_user_cohort_run, methods=["POST"]),
         Route("/api/v1/projects/simulated/runs", api_start_v1_simulated_run, methods=["POST"]),
         Route("/api/v1/tte/benchmark", api_v1_tte_benchmark, methods=["POST"]),
+        Route("/api/v1/tte/nce-era-guard", api_v1_tte_nce_era_guard, methods=["POST"]),
         Route("/api/v1/tte/runs/{run_id}/executive-dossier", show_executive_dossier, methods=["GET"]),
         Route("/api/v1/tte/ccw/run-synthetic", api_v1_tte_ccw_run_synthetic, methods=["POST"]),
         Route("/api/v1/tte/gformula/run-synthetic", api_v1_tte_gformula_run_synthetic, methods=["POST"]),

@@ -33,7 +33,7 @@ from emulatrx_tte.executive_dossier import (
     assert_executive_dossier_enabled,
 )
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
-from emulatrx_tte.mcp_server import register_subgroup_hte_tool
+from emulatrx_tte.mcp_server import register_subgroup_hte_tool, register_nce_era_guard_tool
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
     _normalize_any_protocol,
@@ -95,6 +95,7 @@ CANONICAL_TOOLS = (
     "analyze_prespecified_subgroup_hte",
     "export_tte_artifact",
     "benchmark_rct_and_negative_control",
+    "analyze_synthetic_nce_era_guard",
 )
 LEGACY_TOOL_ALIASES = (
     "profile_cohort_session",
@@ -108,6 +109,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-protocol-v1",
     "emulatrx://schemas/tte-ccw-v1",
     "emulatrx://schemas/tte-benchmark-v1",
+    "emulatrx://schemas/tte-nce-era-v1",
     "emulatrx://schemas/tte-sequential-v1",
     "emulatrx://schemas/tte-gformula-v1",
     "emulatrx://schemas/tte-ltmle-v1",
@@ -187,6 +189,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     """Register core TTE and subgroup tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
     register_subgroup_hte_tool(mcp, runner)
+    register_nce_era_guard_tool(mcp, runner)
 
     def _resolve_file(file_path: str) -> Path:
         candidate = Path(file_path).expanduser().resolve()
@@ -1779,6 +1782,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-benchmark-v1", mime_type="application/schema+json")
     def tte_benchmark_schema() -> str:
         return _read_repo_text("schemas", "tte-benchmark-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-nce-era-v1", mime_type="application/schema+json")
+    def tte_nce_era_schema() -> str:
+        return _read_repo_text("schemas", "tte-nce-era-v1.schema.json")
 
     @mcp.resource("emulatrx://schemas/tte-sequential-v1", mime_type="application/schema+json")
     def tte_sequential_schema() -> str:

@@ -39,6 +39,28 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
                                         bootstrap_iterations=effective_boots)
 
 
+def register_nce_era_guard_tool(mcp, runner) -> None:
+    """Register the aggregate-only synthetic NCE/Era audit for both transports."""
+    from .nce_era_guard import NceEraError, assert_nce_era_enabled
+
+    @mcp.tool(description="Pure-synthetic, diagnostic-only NCE and calendar-era audit; no causal correction or row-level output.")
+    def analyze_synthetic_nce_era_guard(protocol: dict, rows: list[dict],
+                                        project_mode: str = "synthetic_only", run_id: str = "") -> dict:
+        try:
+            assert_nce_era_enabled()
+            if project_mode != "synthetic_only":
+                raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_only input is allowed")
+            from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
+            payload = {"project_mode": project_mode, "protocol": protocol, "rows": rows}
+            if run_id:
+                payload["run_id"] = run_id
+            return execute_rest_nce_era_guard(payload, runner)
+        except NceEraError as exc:
+            if exc.exit_code == 3:
+                raise GateBlockedError(exc.code, str(exc), gate_failures=[exc.payload()]) from exc
+            raise ContractError(exc.code, str(exc)) from exc
+
+
 def make_stdio_server(runs_dir, *, allow_ingest_dirs=None):
     """Create the shared stdio MCP registry, including subgroup, sequential, g-formula, and LTMLE tools."""
     from mcp.server.fastmcp import FastMCP

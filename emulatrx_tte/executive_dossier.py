@@ -154,6 +154,7 @@ _AGGREGATE_AUDIT_ARTIFACTS = (
     "dualmode_report.html",
     "ccw_preview_report.html",
     "benchmark_result.json",
+    "nce_era_guard.json",
     "benchmark_report.json",
 )
 
@@ -533,11 +534,7 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     )
     window_alerts = _extract_nco_window_alerts(benchmark_result)
     window_red = bool(benchmark_result.get("window_level_residual_confounding_alert") is True or window_alerts)
-    is_alert = bool(
-        full_period_red
-        or window_red
-        or benchmark_result.get("overall_validity_flag") == "high_residual_bias_risk"
-    )
+    is_alert = bool(full_period_red or window_red)
     if not is_alert:
         return False, ""
     if full_period_red:
@@ -569,6 +566,16 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
         "本运行存在已保留的残余未测混杂红灯告警（NEGATIVE_CONTROL_BIAS_DETECTED），"
         "正向一致性结论已按失败关闭原则强制撤销并置灰。"
     )
+
+
+def _detect_nce_era_alert(benchmark_result: dict | None) -> tuple[bool, str]:
+    """Keep the pre-baseline NCE diagnostic separate from NCO evidence."""
+    if not isinstance(benchmark_result, dict):
+        return False, ""
+    receipt = benchmark_result.get("nce_era_guard")
+    if not isinstance(receipt, dict) or receipt.get("alert") is not True:
+        return False, ""
+    return True, "独立 NCE/年代/访视频次诊断检出偏倚风险；正向一致性徽章已置灰，该诊断不自动扣减或校正治疗效应。"
 
 
 def _render_love_plot_svg(
@@ -1229,7 +1236,7 @@ def _render_chapter3_benchmark_html(
         )
     else:
         verdict_badge = (
-            '<span class="badge badge-revoked">统计汇总结论已撤销/置灰（存在阴性对照残余混杂告警、偏离或门禁阻断）</span>'
+            '<span class="badge badge-revoked">统计汇总结论已撤销/置灰（存在 NCO/NCE 诊断告警、偏离或门禁阻断）</span>'
         )
 
     guard_banner = f"""
@@ -1443,7 +1450,35 @@ def _render_chapter3_benchmark_html(
         </div>
         """
 
-    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}{nco_time_html}"
+    nce_html = ""
+    nce_receipt = benchmark_result.get("nce_era_guard")
+    if isinstance(nce_receipt, dict):
+        assoc = nce_receipt.get("nce_association") or {}
+        era = nce_receipt.get("calendar_era") or {}
+        assessment = nce_receipt.get("assessment") or {}
+        rows = []
+        for stratum in era.get("strata") or []:
+            cells = stratum.get("cells") or {}
+            def _cell(arm: str) -> str:
+                cell = cells.get(arm) or {}
+                if cell.get("risk") is None:
+                    return _esc(cell.get("events", "—"))
+                return f"{_esc(cell.get('events'))}/{_esc(cell.get('n'))} = {_esc(_fmt_f(cell.get('risk')))}"
+            rows.append(
+                f"<tr><td>{_esc(stratum.get('era'))}</td><td>{_cell('control')}</td>"
+                f"<td>{_cell('treated')}</td><td>{_esc(stratum.get('label'))}</td></tr>"
+            )
+        cls = "blocked-panel" if nce_receipt.get("alert") else "subcard"
+        nce_html = f"""
+        <div class="{cls}" data-nce-era-guard="1">
+          <h3>3.6 基线前 NCE 与日历年代/访视频次双轴诊断</h3>
+          <p>RD_NCE = {_esc(_fmt_f(assoc.get('rd_nce')))}；z = {_esc(_fmt_f(assoc.get('z_statistic')))}；p = {_esc(_fmt_f(assoc.get('p_value')))}。</p>
+          <table><thead><tr><th>年代</th><th>对照</th><th>治疗</th><th>解释</th></tr></thead><tbody>{''.join(rows)}</tbody></table>
+          <p>历史比 RR = {_esc(_fmt_f(era.get('naive_historical_rr')))}；同期比 RR = {_esc(_fmt_f(era.get('concurrent_rr')))}；访视频次比 = {_esc(_fmt_f(assessment.get('visit_rate_ratio')))}。</p>
+          <p>真实事件 RD = {_esc(_fmt_f(assessment.get('true_risk_difference')))}；按访视检出 RD = {_esc(_fmt_f(assessment.get('visit_detected_risk_difference')))}。</p>
+          <p><strong>{_esc(nce_receipt.get('notice_zh'))}</strong> 仅作诊断，未自动扣减或校正治疗效应。</p>
+        </div>"""
+    return f"{guard_banner}{receipt_html}<div class=\"two-col\">{baseline_html}{dup_html}</div>{nco_html}{nco_time_html}{nce_html}"
 
 
 def _validate_ingest_and_rct_display_scalars(
@@ -1689,6 +1724,7 @@ def render_executive_dossier(
     if isinstance(benchmark_result, dict):
         benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result)
     nco_alert, nco_alert_msg = _detect_nco_alert(benchmark_result)
+    nce_alert, nce_alert_msg = _detect_nce_era_alert(benchmark_result)
 
     if code_commit is None or code_dirty is None:
         resolved_commit, resolved_dirty = code_provenance()
@@ -1734,6 +1770,14 @@ def render_executive_dossier(
             "<strong>🚨 阴性对照检出显著残余未测混杂警示（NEGATIVE_CONTROL_BIAS_DETECTED）</strong>"
             f"<p>{_esc(nco_alert_msg)}</p>"
             "<p class=\"small-code\">安全处置：任何正向对标汇总结论已强制撤销并置灰，严禁将第二章主分析数字解读为有效因果效应。</p>"
+            "</section>"
+        )
+    if nce_alert:
+        top_banners.append(
+            '<section class="red-alert-banner red-nce-era-banner" role="alert" data-banner="nce-era-diagnostic-alert">'
+            "<strong>🚨 NCE / 年代 / 访视频次诊断告警</strong>"
+            f"<p>{_esc(nce_alert_msg)}</p>"
+            "<p class=\"small-code\">安全处置：正向一致性徽章已撤销并置灰；诊断结果不自动调整治疗效应。</p>"
             "</section>"
         )
 
@@ -1825,11 +1869,11 @@ def render_executive_dossier(
             assert_no_row_level_data(subgroup_hte)
             svg = render_subgroup_svg(subgroup_hte)
             gray = (
-                '<p class="small-muted">阴性对照结局提示残余混杂：阳性亚组方向一致性解读已置灰。</p>'
-                if nco_alert else ""
+                '<p class="small-muted">阴性对照或 NCE/Era 诊断提示偏倚风险：阳性亚组方向一致性解读已置灰。</p>'
+                if (nco_alert or nce_alert) else ""
             )
-            subgroup_cls = "blocked-panel" if nco_alert else "subcard"
-            revoked = '<span class="badge badge-revoked">阴性对照红灯：亚组阳性解读已撤销</span>' if nco_alert else ""
+            subgroup_cls = "blocked-panel" if (nco_alert or nce_alert) else "subcard"
+            revoked = '<span class="badge badge-revoked">诊断红灯：亚组阳性解读已撤销</span>' if (nco_alert or nce_alert) else ""
             subgroup_html = (
                 '<section id="subgroup-hte"><h2 class="chapter-title">预设亚组效应异质性（HTE）森林图与层内均衡体检</h2>'
                 f'{revoked}<div class="{subgroup_cls}" style="overflow:auto">{svg}</div>{gray}<p>{_esc(DISCLAIMER)}</p></section>'
@@ -1839,7 +1883,7 @@ def render_executive_dossier(
     chapter3_html = _render_chapter3_benchmark_html(
         benchmark_result,
         gate_passed=gate_passed,
-        nco_alert=nco_alert,
+        nco_alert=nco_alert or nce_alert,
     )
 
     # Chapter 4
@@ -2506,6 +2550,19 @@ def render_executive_dossier_from_run_dir(
         bench_file = _first_existing_file(run_dir, ("benchmark_result.json", "benchmark_report.json"))
         if bench_file is not None:
             _, eff_benchmark = read_strict_json(bench_file, max_bytes=2 * 1024 * 1024, io_error_code="BENCHMARK_IO_ERROR")
+    from .nce_era_guard import is_nce_era_enabled
+    if not is_nce_era_enabled() and isinstance(eff_benchmark, dict):
+        eff_benchmark = dict(eff_benchmark)
+        eff_benchmark.pop("nce_era_guard", None)
+        eff_benchmark.pop("nce_era_alert_preserved", None)
+    nce_file = _first_existing_file(run_dir, ("nce_era_guard.json",)) if is_nce_era_enabled() else None
+    if nce_file is not None:
+        from .nce_era_guard import merge_nce_era_receipt
+        _, nce_receipt = read_strict_json(nce_file, max_bytes=2 * 1024 * 1024, io_error_code="NCE_ERA_IO_ERROR")
+        eff_benchmark = merge_nce_era_receipt(
+            dict(eff_benchmark) if isinstance(eff_benchmark, dict) else {"status": "nce_era_only", "ipd_used": False},
+            nce_receipt,
+        )
 
     man_file = _first_existing_file(run_dir, ("run_manifest.json", "preview_manifest.json", "bundle/run_manifest.json"))
     man_obj = read_strict_json(man_file, max_bytes=512 * 1024)[1] if man_file is not None else {}

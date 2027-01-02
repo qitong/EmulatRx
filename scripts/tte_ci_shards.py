@@ -33,6 +33,7 @@ PATTERNS = (
     "test_contract_alignment_1221.py",
     "test_wizard_w4.py",
     "test_nco_time_windows.py",
+    "test_nce_era_guard.py",
     "test_tipping_point_benchmarks.py",
 )
 SHARD_COUNT = 4

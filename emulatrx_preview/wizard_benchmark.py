@@ -482,8 +482,6 @@ def _has_red_nco_alert(report: object) -> bool:
         return True
     if report.get("window_level_residual_confounding_alert") or report.get("negative_control_any_alert"):
         return True
-    if report.get("overall_validity_flag") == "high_residual_bias_risk":
-        return True
     return bool(_extract_red_window_alerts(report))
 
 
@@ -799,3 +797,59 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
 
         runner.record_benchmark_artifact(run_id, result)
         return result
+
+
+def execute_rest_nce_era_guard(payload: dict, runner) -> dict:
+    """Run the same pure-synthetic aggregate engine used by CLI and MCP."""
+    from emulatrx_tte.nce_era_guard import NceEraError, analyze_nce_era_guard, assert_nce_era_enabled
+
+    assert_nce_era_enabled()
+    if not isinstance(payload, dict):
+        raise NceEraError("NCE_ERA_PROTOCOL_REQUIRED", "JSON object required")
+    if payload.get("project_mode") != "synthetic_only" or "user_cohort" in payload:
+        raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_only input is allowed")
+    run_id = payload.get("run_id")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        raise NceEraError("NCE_ERA_RUN_INVALID", "run_id must be a nonempty string")
+    if run_id:
+        status = runner.get(run_id)
+        if status.get("project_mode") != "synthetic_only" or status.get("kind") != "synthetic_tte":
+            raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_tte runs are accepted")
+        import csv
+        import hashlib
+        cohort_path = runner._path(run_id) / "screen" / "eligible_cohort.csv"  # noqa: SLF001
+        try:
+            cohort_path = runner._assert_run_artifact_contained(runner._path(run_id), cohort_path)  # noqa: SLF001
+            with cohort_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream)
+                id_col = next((name for name in ("synthetic_case_id", "subject_id") if name in (reader.fieldnames or [])), None)
+                if id_col is None:
+                    raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has no synthetic subject ID column")
+                if not {"treatment_idx", "event_code"}.issubset(reader.fieldnames or []):
+                    raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run lacks treatment/outcome roles")
+                expected_roles = {}
+                for row in reader:
+                    try:
+                        arm = int(row["treatment_idx"])
+                        event = int(row["event_code"])
+                    except (TypeError, ValueError) as exc:
+                        raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has invalid roles") from exc
+                    if arm not in (0, 1) or event < 0:
+                        raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has invalid treatment/outcome roles")
+                    expected_roles[str(row[id_col])] = (arm, int(event == 1))
+        except (OSError, csv.Error, ContractError) as exc:
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run cohort is unavailable") from exc
+        supplied_rows = payload.get("rows")
+        supplied_ids = ([row.get("subject_id") for row in supplied_rows]
+                        if isinstance(supplied_rows, list) and all(isinstance(row, dict) for row in supplied_rows) else [])
+        if len(expected_roles) != len(supplied_ids) or set(expected_roles) != set(supplied_ids):
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "SYN-* rows must exactly match locked run subjects")
+        if any((row.get("treatment"), row.get("outcome")) != expected_roles[row["subject_id"]]
+               for row in supplied_rows):
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Treatment/outcome roles must match locked run")
+    receipt = analyze_nce_era_guard(payload)
+    if run_id:
+        receipt["source_run_id"] = run_id
+        receipt["eligible_cohort_sha256"] = hashlib.sha256(cohort_path.read_bytes()).hexdigest()
+        receipt = runner.record_nce_era_artifact(run_id, receipt)
+    return receipt
