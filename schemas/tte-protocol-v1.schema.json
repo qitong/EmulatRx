@@ -30,6 +30,19 @@
       "minLength": 1,
       "maxLength": 256
     },
+    "attrition_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing_policy", "eligibility_order", "min_arm_n", "min_arm_ess", "max_abs_smd", "positivity_epsilon"],
+      "properties": {
+        "missing_policy": {"enum": ["exclude_missing", "treat_as_eligible_bound", "explicit_missing_indicator"]},
+        "eligibility_order": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "min_arm_n": {"type": "integer", "minimum": 1},
+        "min_arm_ess": {"type": "number", "exclusiveMinimum": 0},
+        "max_abs_smd": {"type": "number", "exclusiveMinimum": 0},
+        "positivity_epsilon": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 0.5}
+      }
+    },
     "eligibility": {
       "type": "object",
       "additionalProperties": false,

@@ -118,7 +118,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ORIGIN_MISMATCH", "RUN_CANCEL_UNSUPPORTED"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ATTRITION_SYNTHETIC_ONLY", "ORIGIN_MISMATCH", "RUN_CANCEL_UNSUPPORTED"):
         status_http = 403
     elif exc.code in ("MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "EXPOSURE_MISCLASSIFICATION_QBA_SYNTHETIC_ONLY"):
         status_http = 403
@@ -126,6 +126,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "ARM_MISMATCH_CONFIRMATION_REQUIRED",
         "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED",
         "INVALID_TIPPING_INPUT",
+        "INVALID_ATTRITION_AUDIT", "INVALID_ATTRITION_COHORT",
         "UNSUPPORTED_TIPPING_MEASURE",
         "MISSING_RATIO_ESTIMATE",
         "ROW_LEVEL_DATA_PROHIBITED",
@@ -149,7 +150,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         status_http = 409
     elif exc.code == "RUN_TIMEOUT":
         status_http = 504
-    elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED", "EXPOSURE_MISCLASSIFICATION_QBA_DISABLED"):
+    elif exc.code in ("GFORMULA_DISABLED", "LTMLE_DISABLED", "OUTCOME_MISCLASSIFICATION_QBA_DISABLED", "EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "ATTRITION_AUDIT_DISABLED"):
         status_http = 503
     elif exc.code == "COHORT_FILE_TOO_LARGE":
         status_http = 413
@@ -1119,6 +1120,31 @@ async def api_design_preflight(request):
         return _contract_error_json(exc)
 
 
+async def api_attrition_audit(request):
+    try:
+        payload = await _read_json_body(request, max_bytes=4096)
+        if payload:
+            raise ContractError("INVALID_ATTRITION_AUDIT", "audit request body must be empty; frozen run protocol controls all choices")
+        report = runner.attrition_audit(request.path_params["run_id"])
+        return JSONResponse(report, status_code=409 if report["gate_status"] == "blocked" else 200,
+                            headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def show_attrition_audit(request):
+    try:
+        from emulatrx_tte.attrition_audit import assert_enabled, render_markdown
+        assert_enabled()
+        report = json.loads(runner.artifact_path(request.path_params["run_id"], "synthetic_attrition_audit_v1.json").read_text(encoding="utf-8"))
+        body = render_markdown(report)
+        return HTMLResponse("<!doctype html><meta charset='utf-8'><title>Synthetic attrition audit</title>"
+                            "<main><h1>Synthetic attrition audit</h1><pre>" + html.escape(body) + "</pre></main>",
+                            headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
 async def api_design_freeze(request):
     try:
         payload = await _read_json_body(request, max_bytes=4096)
@@ -1930,6 +1956,8 @@ inner = Starlette(
         Route("/api/rcts/draft", api_draft_mapping_or_protocol, methods=["POST"]),
         Route("/api/v1/tte/diagnose-preflight", api_diagnose_preflight, methods=["POST"]),
         Route("/api/v1/tte/designs/preflight", api_design_preflight, methods=["POST"]),
+        Route("/api/v1/tte/runs/{run_id}/attrition-audit", api_attrition_audit, methods=["POST"]),
+        Route("/runs/{run_id}/attrition-audit", show_attrition_audit, methods=["GET"]),
         Route("/api/v1/tte/designs/freeze", api_design_freeze, methods=["POST"]),
         Route("/api/v1/tte/designs/run", api_design_run, methods=["POST"]),
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),

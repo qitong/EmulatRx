@@ -1144,6 +1144,12 @@ def workbench_home_view(
     <div id="preflight-funnel" class="funnel" data-attrition-funnel="1"></div>
     <div id="preflight-loveplot" data-loveplot="smd" data-smd-preview="1"></div>
     <div id="preflight-gate"></div>
+    <details id="synthetic-attrition-panel"><summary>合成方案入组流失审计（已冻结运行）</summary>
+      <p>输入同租户 SYN-* 冻结运行编号，查看逐步条件漏斗、双臂 ESS、缺失策略对照与真实来源证据缺口。</p>
+      <label>运行编号 <input id="attrition-audit-run-id" autocomplete="off" maxlength="64"></label>
+      <button type="button" class="secondary" onclick="loadSyntheticAttritionAudit()">读取合成入组审计</button>
+      <div id="synthetic-attrition-result" aria-live="polite"></div>
+    </details>
     <div class="actions">
       <button type="button" id="btn-open-tier-dashboard" onclick="launchFromPreflight()" disabled>生成临床三阶去偏对比报告 →</button>
       <button type="button" class="secondary" onclick="goStep(3)">← 返回调整协变量或地标窗</button>
@@ -2148,6 +2154,26 @@ function renderPreflight(data) {{
   }}
   document.getElementById('preflight-status').classList.add('hidden');
   setStep5Enabled(data.gate_passed === true && data.gate_status === 'passed');
+}}
+
+async function loadSyntheticAttritionAudit() {{
+  const host = document.getElementById('synthetic-attrition-result');
+  const runId = document.getElementById('attrition-audit-run-id').value.trim();
+  if (!/^[a-f0-9]{{32}}$/.test(runId)) {{ host.textContent = '请输入 32 位运行编号。'; return; }}
+  host.textContent = '正在读取合成入组审计…';
+  const response = await fetch(`/api/v1/tte/runs/${{runId}}/attrition-audit`, {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: '{{}}'
+  }});
+  const data = await response.json();
+  if (!response.ok && response.status !== 409) {{ host.textContent = data.error || data.code || '审计不可用'; return; }}
+  const sum = (values) => Object.values(values || {{}}).reduce((a, b) => a + Number(b || 0), 0);
+  const rows = (data.steps || []).map(s => `<tr><td>${{escHtml(s.step_id)}}</td><td>${{sum(s.step_input_by_arm)}}</td><td>${{sum(s.retained_by_arm)}}</td><td>${{sum(Object.fromEntries(Object.entries(s.partition_by_arm || {{}}).map(([arm, v]) => [arm, v.missing])))}}</td><td>${{sum(Object.fromEntries(Object.entries(s.partition_by_arm || {{}}).map(([arm, v]) => [arm, v.invalid_temporality])))}}</td></tr>`).join('');
+  const policies = Object.entries(data.policy_comparison || {{}}).map(([key, value]) => `<tr><td><code>${{escHtml(key)}}</code></td><td>${{Number(value.retained_n)}}</td><td>${{escHtml(JSON.stringify(value.ess_by_arm || {{}}))}}</td><td>${{escHtml(value.qualification_label)}}</td></tr>`).join('');
+  const gaps = (data.regulatory_crosswalk || []).filter(item => item.tag === 'requires_real_source_evidence').map(item => `<li>${{escHtml(item.standard)}} / ${{escHtml(item.section)}}: ${{escHtml(item.scope_limitation)}}</li>`).join('');
+  host.innerHTML = `<p><strong>${{data.gate_status === 'blocked' ? '红灯阻断' : '审计完成'}}</strong> · 门禁原因 ${{escHtml(JSON.stringify(data.gate_reasons || []))}} · NCO 红灯 ${{data.nco_red_alert ? '已保留' : '未见'}}</p>`
+    + `<table><thead><tr><th>规则</th><th>输入</th><th>保留</th><th>基线缺失</th><th>时序无效</th></tr></thead><tbody>${{rows}}</tbody></table>`
+    + `<p>双臂 ESS: ${{escHtml(JSON.stringify(data.ess_by_arm || {{}}))}} · max|SMD|: ${{escHtml(data.max_abs_smd ?? 'N/A')}}</p>`
+    + `<h3>缺失策略对照</h3><table><thead><tr><th>策略</th><th>保留 N</th><th>双臂 ESS</th><th>解释</th></tr></thead><tbody>${{policies}}</tbody></table><h3>真实来源证据缺口</h3><ul>${{gaps}}</ul>`;
 }}
 
 function timelinePayloadFields() {{
