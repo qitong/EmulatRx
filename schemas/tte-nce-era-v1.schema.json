@@ -47,7 +47,8 @@
         },
         "nce_exclusion_rationale": {
           "type": "string",
-          "minLength": 12
+          "minLength": 12,
+          "pattern": "\\S"
         },
         "alert_thresholds": {
           "type": "object",
@@ -116,7 +117,7 @@
             ]
           },
           "nce_exposure_day": {
-            "type": "number"
+            "type": ["number", "null"]
           },
           "outcome": {
             "enum": [
@@ -129,7 +130,7 @@
             "exclusiveMinimum": 0
           },
           "detection_delay_days": {
-            "type": "number",
+            "type": ["number", "null"],
             "minimum": 0
           },
           "true_outcome": {
@@ -156,9 +157,11 @@
               }
             },
             "then": {
-              "required": [
-                "nce_exposure_day"
-              ]
+              "required": ["nce_exposure_day"],
+              "properties": {"nce_exposure_day": {"type": "number"}}
+            },
+            "else": {
+              "properties": {"nce_exposure_day": {"type": "null"}}
             }
           },
           {
@@ -170,9 +173,11 @@
               }
             },
             "then": {
-              "required": [
-                "detection_delay_days"
-              ]
+              "required": ["detection_delay_days"],
+              "properties": {"detection_delay_days": {"type": "number"}}
+            },
+            "else": {
+              "properties": {"detection_delay_days": {"type": "null"}}
             }
           }
         ]

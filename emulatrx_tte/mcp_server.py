@@ -41,17 +41,19 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
 
 def register_nce_era_guard_tool(mcp, runner) -> None:
     """Register the aggregate-only synthetic NCE/Era audit for both transports."""
-    from .nce_era_guard import NceEraError
+    from .nce_era_guard import NceEraError, assert_nce_era_enabled
 
     @mcp.tool(description="Pure-synthetic, diagnostic-only NCE and calendar-era audit; no causal correction or row-level output.")
     def analyze_synthetic_nce_era_guard(protocol: dict, rows: list[dict],
                                         project_mode: str = "synthetic_only", run_id: str = "") -> dict:
-        from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
-
-        payload = {"project_mode": project_mode, "protocol": protocol, "rows": rows}
-        if run_id:
-            payload["run_id"] = run_id
         try:
+            assert_nce_era_enabled()
+            if project_mode != "synthetic_only":
+                raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_only input is allowed")
+            from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
+            payload = {"project_mode": project_mode, "protocol": protocol, "rows": rows}
+            if run_id:
+                payload["run_id"] = run_id
             return execute_rest_nce_era_guard(payload, runner)
         except NceEraError as exc:
             if exc.exit_code == 3:

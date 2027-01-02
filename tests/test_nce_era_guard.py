@@ -114,6 +114,72 @@ class NceEraGuardTests(unittest.TestCase):
         self.assertIsNone(concurrent["cells"]["control"]["risk"])
         self.assertIsNone(sparse["calendar_era"]["concurrent_rr"])
 
+    def test_syn_nce_02_cross_era_complementary_mask_reviewer_repro(self):
+        payload = example_c()
+        rows = []
+        for era, arm, total, events in (("historical", 0, 100, 30), ("historical", 1, 100, 48),
+                                         ("concurrent", 0, 20, 1), ("concurrent", 1, 3, 2)):
+            for index in range(total):
+                exposed = len(rows) % 2 == 0
+                row = {"subject_id": f"SYN-REPRO-{len(rows)}", "calendar_era": era, "treatment": arm,
+                       "outcome": int(index < events), "nce": int(exposed),
+                       "visit_interval_days": 30 if arm else 90,
+                       "true_outcome": int(index < events), "visit_detected_outcome": 0}
+                if exposed:
+                    row["nce_exposure_day"] = -30
+                rows.append(row)
+        payload["rows"] = rows
+        receipt = analyze_nce_era_guard(payload)
+        self.assertTrue(receipt["small_cell_masked"])
+        self.assertEqual(receipt["n"], "<5 masked")
+        for stratum in receipt["calendar_era"]["strata"]:
+            self.assertEqual(stratum["label"], "稀疏无结论")
+            for cell in stratum["cells"].values():
+                self.assertEqual(cell["n"], "<5 masked")
+                self.assertEqual(cell["events"], "<5 masked")
+                self.assertIsNone(cell["risk"])
+        for arm in receipt["assessment"]["arms"].values():
+            self.assertEqual(arm["n"], "<5 masked")
+            self.assertTrue(all(value is None for key, value in arm.items() if key != "n"))
+        self.assertIsNone(receipt["nce_association"]["rd_nce"])
+        self.assertIsNone(receipt["nce_association"]["standard_error"])
+        self.assertIsNone(receipt["nce_association"]["nce_exposed_n"])
+        self.assertIsNone(receipt["assessment"]["true_risk_difference"])
+        self.assertIsNone(receipt["assessment"]["visit_detected_risk_difference"])
+
+    def test_syn_nce_03_perfect_separation_and_extreme_visit_ratio(self):
+        payload = example_c()
+        for row in payload["rows"]:
+            row["outcome"] = row["nce"]
+            row["visit_interval_days"] = 1e15 if row["treatment"] else 1.0
+        receipt = analyze_nce_era_guard(payload)
+        self.assertTrue(receipt["nce_association"]["residual_confounding_alert"])
+        self.assertTrue(receipt["assessment"]["visit_rate_alert"])
+        self.assertTrue(receipt["alert"])
+        for row, original in zip(payload["rows"], example_c()["rows"]):
+            row["outcome"] = original["outcome"]
+        receipt = analyze_nce_era_guard(payload)
+        self.assertGreater(receipt["assessment"]["visit_rate_ratio"], 0)
+        self.assertLess(receipt["assessment"]["visit_rate_ratio"], 1e-12)
+        for row in payload["rows"]:
+            row["visit_interval_days"] = 1e-300 if row["treatment"] else 1e300
+        self.assertTrue(analyze_nce_era_guard(payload)["assessment"]["visit_rate_alert"])
+
+    def test_syn_nce_03_json_schema_matches_optional_row_values(self):
+        from jsonschema import Draft202012Validator
+        schema = json.loads((ROOT / "schemas/tte-nce-era-v1.schema.json").read_text())
+        validator = Draft202012Validator(schema)
+        payload = example_c()
+        unexposed = next(row for row in payload["rows"] if row["nce"] == 0)
+        unexposed["nce_exposure_day"] = None
+        self.assertFalse(list(validator.iter_errors(payload)))
+        undetected = next(row for row in payload["rows"] if not row["visit_detected_outcome"])
+        undetected["detection_delay_days"] = 999.0
+        self.assertTrue(list(validator.iter_errors(payload)))
+        with self.assertRaises(NceEraError) as cm:
+            analyze_nce_era_guard(payload)
+        self.assertEqual(cm.exception.code, "NCE_ERA_DETECTION_DELAY_WITHOUT_EVENT")
+
     def test_syn_nce_03_invalid_inputs_and_collinearity(self):
         base = example_c()
         cases = [
@@ -123,6 +189,7 @@ class NceEraGuardTests(unittest.TestCase):
             (lambda p: p["rows"][0].update(subject_id="PAT-001"), "NCE_ERA_SYNTHETIC_ONLY"),
             (lambda p: p.update(project_mode="user_cohort"), "NCE_ERA_SYNTHETIC_ONLY"),
             (lambda p: p["protocol"].pop("nce_window"), "NCE_PREBASELINE_WINDOW_REQUIRED"),
+            (lambda p: p["rows"][100].update(detection_delay_days=999.0, visit_detected_outcome=0), "NCE_ERA_DETECTION_DELAY_WITHOUT_EVENT"),
         ]
         for mutate, code in cases:
             with self.subTest(code=code):
@@ -176,6 +243,67 @@ class NceEraGuardTests(unittest.TestCase):
                 with self.assertRaises(ContractError) as cm:
                     runner.artifact_path(run_id, "nce_era_guard.json")
                 self.assertEqual(cm.exception.code, "NCE_ERA_GUARD_DISABLED")
+
+    def test_syn_nce_03_clean_nco_red_nce_clean_benchmark_and_axis_union(self):
+        from emulatrx_preview.tte_runner import TTERunner
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = TTERunner(Path(tmp))
+            run_id, run_dir = runner._allocate_run_dir(runner._namespace())
+            (run_dir / "status.json").write_text(json.dumps({
+                "run_id": run_id, "state": "completed", "kind": "synthetic_tte", "project_mode": "synthetic_only"}))
+            clean_nco = {"residual_confounding_alert": False}
+            runner.record_benchmark_artifact(run_id, {"status": "benchmarked", "ipd_used": False,
+                "negative_control": clean_nco, "negative_control_any_alert": False,
+                "consistency_conclusion_allowed": True})
+            first = analyze_nce_era_guard(example_c())
+            runner.record_nce_era_artifact(run_id, first)
+            runner.record_benchmark_artifact(run_id, {"status": "benchmarked", "ipd_used": False,
+                "negative_control": clean_nco, "negative_control_any_alert": False,
+                "consistency_conclusion_allowed": True})
+            stored = json.loads((run_dir / "benchmark_result.json").read_text())
+            self.assertFalse(stored["negative_control_any_alert"])
+            self.assertNotIn("negative_control_alert_sources", stored)
+            self.assertNotEqual(stored.get("overall_validity_flag"), "high_residual_bias_risk")
+            self.assertTrue(stored["nce_era_guard"]["alert"])
+            self.assertTrue(stored["nce_era_alert_preserved"])
+            self.assertFalse(stored["consistency_conclusion_allowed"])
+            self.assertFalse(stored["benchmark_badges_enabled"])
+            second = copy.deepcopy(first)
+            second["alert_codes"] = ["VISIT_RATE_ASYMMETRY_ALERT"]
+            second["nce_association"]["residual_confounding_alert"] = False
+            merged = runner.record_nce_era_artifact(run_id, second)
+            self.assertEqual(set(merged["alert_codes"]), {
+                "NCE_RESIDUAL_CONFOUNDING_ALERT", "VISIT_RATE_ASYMMETRY_ALERT"})
+            self.assertTrue(merged["prior_nce_era_alert_preserved"])
+
+    def test_syn_nce_03_gate_order_before_runner_and_io(self):
+        from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
+        class NoRunnerCalls:
+            def get(self, _run_id):
+                raise AssertionError("runner.get must not be called")
+        payload = example_c()
+        payload["run_id"] = "a" * 32
+        with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_NCE_ERA_GUARD": "0"}):
+            with self.assertRaises(NceEraError) as cm:
+                execute_rest_nce_era_guard(payload, NoRunnerCalls())
+            self.assertEqual(cm.exception.code, "NCE_ERA_GUARD_DISABLED")
+        payload["project_mode"] = "user_cohort"
+        with self.assertRaises(NceEraError) as cm:
+            execute_rest_nce_era_guard(payload, NoRunnerCalls())
+        self.assertEqual(cm.exception.code, "NCE_ERA_SYNTHETIC_ONLY")
+
+    def test_syn_nce_03_browser_banner_is_nce_specific(self):
+        script = r'''
+const fs=require('fs'),vm=require('vm');
+const ctx={safeRecordHref:x=>x,escHtml:x=>String(x??'')};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('emulatrx_preview/wizard_benchmark_ui.js','utf8'),ctx);
+const report={status:'benchmarked',effect_comparison:{rwd:{point_estimate:1},rct:{point_estimate:1,ci_lower:0.8,ci_upper:1.2}},negative_control:{residual_confounding_alert:false},negative_control_any_alert:false,nce_era_guard:{alert:true,notice_zh:'诊断告警'},consistency_conclusion_allowed:false};
+const html=ctx.renderWizardBenchmarkOutcome(report,{httpOk:true});
+if (html.includes('data-nco-bias-alert="1"') || html.includes('NEGATIVE_CONTROL_BIAS_DETECTED') || !html.includes('data-badge-invalidated="nce_bias"')) process.exit(1);
+'''
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_syn_nce_03_run_binding_rejects_unmatched_subjects(self):
         from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
@@ -231,6 +359,10 @@ class NceEraGuardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(json.loads(result.stderr)["error_code"], "NCE_ERA_GUARD_DISABLED")
             self.assertFalse(target.exists())
+            source.unlink()
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "EMULATRX_ENABLE_NCE_ERA_GUARD": "0"})
+            self.assertEqual(json.loads(result.stderr)["error_code"], "NCE_ERA_GUARD_DISABLED")
 
 
 class NceEraRestTests(unittest.TestCase):
@@ -257,9 +389,12 @@ class NceEraRestTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 403)
                     self.assertEqual(response.json()["error_code"], "NCE_ERA_SYNTHETIC_ONLY")
                     with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_NCE_ERA_GUARD": "0"}):
+                        bootstrap = client.get("/api/workbench/bootstrap", headers=auth)
+                        self.assertFalse(bootstrap.json()["nce_era_enabled"])
                         off = client.post("/api/v1/tte/nce-era-guard", headers=auth, json=example_c())
                         self.assertEqual(off.status_code, 503)
                         self.assertEqual(off.json()["error_code"], "NCE_ERA_GUARD_DISABLED")
+                    self.assertTrue(client.get("/api/workbench/bootstrap", headers=auth).json()["nce_era_enabled"])
                     good = client.post("/api/v1/tte/nce-era-guard", headers=auth, json=example_c())
                     self.assertEqual(good.status_code, 200, good.text)
                     self.assertTrue(good.json()["alert"])
@@ -278,6 +413,13 @@ class NceEraRestTests(unittest.TestCase):
                             "name": "analyze_synthetic_nce_era_guard",
                             "arguments": {"protocol": example_c()["protocol"], "rows": example_c()["rows"]}}}).json()
                     self.assertIn('"n": 400', called["result"]["content"][0]["text"])
+                    with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_NCE_ERA_GUARD": "0"}):
+                        disabled_mcp = client.post("/mcp", headers=mcp_auth, json={
+                            "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                                "name": "analyze_synthetic_nce_era_guard",
+                                "arguments": {"protocol": example_c()["protocol"], "rows": example_c()["rows"],
+                                              "run_id": "a" * 32}}}).json()
+                        self.assertIn("NCE_ERA_GUARD_DISABLED", json.dumps(disabled_mcp))
 
 
 if __name__ == "__main__":

@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Callable, Mapping
+import contextvars
 import csv
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import errno
 import fcntl
@@ -70,6 +71,10 @@ from emulatrx_tte._common import (
     SOURCE_MODE_SIMULATED_COHORT,
     SOURCE_MODE_SYNTHETIC_ONLY,
     SOURCE_MODE_USER_COHORT,
+    SyntheticRunCancelEvent,
+    SyntheticRunCancelledError,
+    check_synthetic_execution_guard,
+    synthetic_execution_guard,
 )
 from emulatrx_tte.llm_assist import (
     SAFE_CONTROLLED_CLINICAL_WORDS,
@@ -211,6 +216,7 @@ MAX_SESSIONS_PER_USER = 60
 MAX_RUNS = MAX_RUNS_PER_USER
 MAX_SESSIONS = MAX_SESSIONS_PER_USER
 RUN_TIMEOUT_SECONDS = 90
+LONGITUDINAL_RUN_TIMEOUT_SECONDS = 300
 MCP_CHUNK_BYTES = 16 * 1024
 UPLOAD_TICKET_TTL_SECONDS = 600
 AUDIT_RETENTION_DAYS = 30
@@ -2468,6 +2474,7 @@ class TTERunner:
         self._slot = threading.BoundedSemaphore(slots)
         self._synthetic_cancel_lock = threading.Lock()
         self._synthetic_cancel_events: dict[str, threading.Event] = {}
+        self._synthetic_cancel_namespaces: dict[str, str] = {}
         self._maintenance = threading.Lock()
         self._clock_fn = clock_fn
         if is_startup_purge_disabled():
@@ -3285,83 +3292,414 @@ class TTERunner:
             user_namespace=ns,
         )
 
-    def run_ltmle_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        """Publish an aggregate synthetic LTMLE run under the tenant lock."""
+    def _run_managed_synthetic_task(
+        self,
+        *,
+        kind: str,
+        initial_fields: dict[str, Any],
+        compute_fn: Callable[[], dict[str, Any]],
+        publish_fn: Callable[[Path, dict[str, Any], dict[str, Any]], dict[str, Any]],
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        """Run a synthetic_only engine task under unified slot, timeout, and cancel lifecycle."""
+        ns = self._namespace()
+        self._enforce_protected_quota_before_create(ns)
+        self._acquire_slot()
+        slot_lock = threading.Lock()
+        slot_released = False
+
+        def release_slot_once() -> None:
+            nonlocal slot_released
+            with slot_lock:
+                if not slot_released:
+                    slot_released = True
+                    self._slot.release()
+
+        try:
+            now = self._now_utc_iso()
+
+            def _initial(run_id: str) -> dict[str, Any]:
+                return {
+                    "run_id": run_id,
+                    "user_namespace": ns,
+                    "state": "queued" if not wait else "running",
+                    "kind": kind,
+                    "project_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                    "source_mode": SOURCE_MODE_SYNTHETIC_ONLY,
+                    "gate_status": None,
+                    "stage": "queued" if not wait else "running",
+                    "queued_utc": now,
+                    "started_utc": now,
+                    **initial_fields,
+                }
+
+            run_id, dest, status = self._allocate_published_run(ns, _initial)
+            cancel_event = SyntheticRunCancelEvent()
+            with self._synthetic_cancel_lock:
+                self._synthetic_cancel_events[run_id] = cancel_event
+                self._synthetic_cancel_namespaces[run_id] = ns
+        except Exception:
+            release_slot_once()
+            raise
+
+        timeout_seconds = (
+            float(RUN_TIMEOUT_SECONDS)
+            if float(RUN_TIMEOUT_SECONDS) != 90.0
+            else _bounded_float_env(
+                "EMULATRX_LONGITUDINAL_RUN_TIMEOUT_SECONDS",
+                float(LONGITUDINAL_RUN_TIMEOUT_SECONDS),
+                low=0.1,
+                high=1800.0,
+            )
+        )
+        deadline = time.monotonic() + timeout_seconds
+        state_lock = threading.Lock()
+        done_event = threading.Event()
+        finalized = False
+        terminal_result: dict[str, Any] | None = None
+        terminal_error: BaseException | None = None
+
+        def _mark_failed(
+            stage: str,
+            error_code: str,
+            error_msg: str,
+            *,
+            exc_to_raise: BaseException | None = None,
+            clear_cancel_registry: bool = True,
+            tenant_lock_held: bool = False,
+        ) -> None:
+            nonlocal finalized, terminal_result, terminal_error
+            with nullcontext() if tenant_lock_held else self._tenant_lock(ns, shared=False):
+                with self._synthetic_cancel_lock:
+                    with state_lock:
+                        if finalized:
+                            return
+                        finalized = True
+                        self._discard_partial_synthetic_artifacts(dest)
+                        failed_status = dict(
+                            status,
+                            state="failed",
+                            stage=stage,
+                            error_code=error_code,
+                            gate_status=None,
+                            error=error_msg,
+                            finished_utc=self._monotonic_terminal_utc_iso(status),
+                        )
+                        self._write_status(dest, failed_status)
+                        if clear_cancel_registry:
+                            self._synthetic_cancel_events.pop(run_id, None)
+                            self._synthetic_cancel_namespaces.pop(run_id, None)
+                        terminal_result = failed_status
+                        if exc_to_raise is not None:
+                            terminal_error = exc_to_raise
+                        elif error_code == "RUN_CANCELLED":
+                            terminal_error = ContractError(
+                                "RUN_CANCELLED",
+                                "synthetic run was cancelled",
+                                extra={"run_id": run_id, "state": "failed", "stage": "cancelled"},
+                            )
+                        elif error_code == "RUN_TIMEOUT":
+                            terminal_error = ContractError(
+                                "RUN_TIMEOUT",
+                                f"synthetic run exceeded {timeout_seconds:g} seconds",
+                                extra={"run_id": run_id, "state": "failed", "stage": "timed_out"},
+                            )
+
+        def _record_failure(exc: Exception, *, tenant_lock_held: bool = False) -> None:
+            if isinstance(exc, (SyntheticRunCancelledError, _SyntheticRunCancelled)):
+                _mark_failed("cancelled", "RUN_CANCELLED", "运行已取消。", tenant_lock_held=tenant_lock_held)
+            elif isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+                _mark_failed(
+                    "timed_out", "RUN_TIMEOUT",
+                    f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
+                    tenant_lock_held=tenant_lock_held,
+                )
+            elif isinstance(exc, ContractError):
+                _mark_failed("failed", exc.code, str(exc), exc_to_raise=exc, tenant_lock_held=tenant_lock_held)
+            else:
+                _mark_failed(
+                    "failed", "RUN_FAILED", "运行在当前阶段失败；请检查方案、门禁或资源配额。",
+                    exc_to_raise=exc, tenant_lock_held=tenant_lock_held,
+                )
+
+        def worker() -> None:
+            nonlocal finalized, terminal_result, terminal_error
+            try:
+                with synthetic_execution_guard(cancel_event=cancel_event, deadline=deadline):
+                    if not wait:
+                        with self._tenant_lock(ns, shared=False):
+                            with state_lock:
+                                if finalized:
+                                    return
+                                status["state"] = "running"
+                                status["stage"] = "running"
+                                self._write_status(dest, status)
+                    check_synthetic_execution_guard()
+                    computed = compute_fn()
+                    check_synthetic_execution_guard()
+                    with self._tenant_lock(ns, shared=False):
+                        try:
+                            with self._synthetic_cancel_lock:
+                                with state_lock:
+                                    if finalized:
+                                        return
+                                    check_synthetic_execution_guard()
+                                    published = publish_fn(dest, status, computed)
+                                    check_synthetic_execution_guard()
+                                    finalized = True
+                                    terminal_result = published
+                                    self._synthetic_cancel_events.pop(run_id, None)
+                                    self._synthetic_cancel_namespaces.pop(run_id, None)
+                        except Exception as exc:
+                            # A completed status written by publish_fn must be rolled back
+                            # before any concurrent reader can acquire the tenant lock.
+                            _record_failure(exc, tenant_lock_held=True)
+                            raise
+            except Exception as exc:
+                _record_failure(exc)
+            finally:
+                with self._synthetic_cancel_lock:
+                    self._synthetic_cancel_events.pop(run_id, None)
+                    self._synthetic_cancel_namespaces.pop(run_id, None)
+                release_slot_once()
+                done_event.set()
+
+        def monitor_until_terminal() -> None:
+            def cancelled_before_deadline() -> bool:
+                return (
+                    cancel_event.is_set()
+                    and cancel_event.requested_at is not None
+                    and cancel_event.requested_at < deadline
+                )
+
+            while not done_event.wait(timeout=0.05):
+                if cancelled_before_deadline():
+                    done_event.wait(timeout=0.15)
+                    if not done_event.is_set():
+                        # Mark terminal cancelled status promptly while keeping the slot
+                        # and cancel registry occupied until worker() truly exits in finally.
+                        _mark_failed(
+                            "cancelled",
+                            "RUN_CANCELLED",
+                            "运行已取消。",
+                            clear_cancel_registry=False,
+                        )
+                    return
+                if time.monotonic() >= deadline:
+                    done_event.wait(timeout=0.15)
+                    if not done_event.is_set():
+                        # A cancellation can arrive between the first check and the deadline.
+                        # Keep its original attribution even if the worker is still unwinding.
+                        if cancelled_before_deadline():
+                            _mark_failed(
+                                "cancelled", "RUN_CANCELLED", "运行已取消。",
+                                clear_cancel_registry=False,
+                            )
+                        else:
+                            _mark_failed(
+                                "timed_out", "RUN_TIMEOUT",
+                                f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
+                                clear_cancel_registry=False,
+                            )
+                    return
+
+        ctx_worker = contextvars.copy_context()
+        try:
+            threading.Thread(target=ctx_worker.run, args=(worker,), daemon=True).start()
+            if not wait:
+                ctx_monitor = contextvars.copy_context()
+                threading.Thread(target=ctx_monitor.run, args=(monitor_until_terminal,), daemon=True).start()
+                return dict(status)
+        except Exception:
+            with self._synthetic_cancel_lock:
+                self._synthetic_cancel_events.pop(run_id, None)
+                self._synthetic_cancel_namespaces.pop(run_id, None)
+            release_slot_once()
+            raise
+
+        monitor_until_terminal()
+        if terminal_error is not None:
+            raise terminal_error
+        assert terminal_result is not None
+        return terminal_result
+
+    def run_ltmle_synthetic(
+        self,
+        protocol: dict,
+        *,
+        seed: int = 42,
+        cases: int = 500,
+        cohort_csv: str | None = None,
+        wait: bool = True,
+    ) -> dict:
+        """Publish an aggregate synthetic LTMLE run under unified slot, timeout, cancel, and tenant lock."""
         from emulatrx_tte.ltmle import validate_ltmle_protocol, read_ltmle_cohort, generate_synthetic_ltmle_cohort, run_ltmle
         from emulatrx_tte.gformula import _needs_suppression
         validate_ltmle_protocol(protocol)
         if type(seed) is not int or not 0 <= seed < 2**32 or type(cases) is not int or not 100 <= cases <= 20000:
             raise ContractError("INVALID_LTMLE_PROTOCOL", "INVALID_LTMLE_PROTOCOL: invalid seed or cases")
-        if cohort_csv is not None and (not isinstance(cohort_csv,str) or len(cohort_csv.encode('utf-8'))>2_000_000):
+        if cohort_csv is not None and (not isinstance(cohort_csv, str) or len(cohort_csv.encode("utf-8")) > 2_000_000):
             raise ContractError("INVALID_LTMLE_COHORT", "INVALID_LTMLE_COHORT: cohort_csv must be UTF-8 under 2 MB")
-        with tempfile.TemporaryDirectory(prefix='emulatrx-ltmle-') as tmp:
-            temp=Path(tmp);protocol_path=temp/'protocol.json';_atomic_write_bytes(protocol_path,_bytes(protocol))
-            cohort_path=temp/'cohort.csv'
-            if cohort_csv is None:generate_synthetic_ltmle_cohort(protocol_path,seed,cases,cohort_path)
-            else:cohort_path.write_text(cohort_csv,encoding='utf-8')
-            data=read_ltmle_cohort(cohort_path,protocol)
-            case_count=None if _needs_suppression(data,protocol) else len({r['subject_id'] for r in data});output=temp/'output'
-            try:result,exit_code=run_ltmle(protocol_path,cohort_path,output)
-            except GateBlockedError as exc:result={'error_code':exc.code};exit_code=3
-            ns=self._namespace();now=self._now_utc_iso()
-            with self._tenant_lock(ns,shared=False):
-                self._enforce_protected_quota_before_create(ns)
-                run_id,dest=self._allocate_run_dir(ns)
-                try:
-                    status={'run_id':run_id,'user_namespace':ns,'state':'adopting','kind':'ltmle','project_mode':'synthetic_only','source_mode':'synthetic_only','gate_status':'blocked' if exit_code==3 else 'passed','stage':'adopting','seed':seed,'case_count':case_count,'queued_utc':now,'started_utc':now}
-                    self._write_status(dest,status)
-                    for source in output.iterdir():
-                        target=self._assert_run_artifact_contained(dest,dest/source.name)
-                        _atomic_write_bytes(target,source.read_bytes())
-                    names=sorted(p.name for p in dest.iterdir() if p.name!='status.json')
-                    manifest={'source_mode':'synthetic_only','output_paths':names,'output_sha256':{name:_sha256(dest/name) for name in names}}
-                    _atomic_write_bytes(dest/'run_manifest.json',_bytes(manifest))
-                    status.update(state='blocked' if exit_code==3 else 'completed',stage='blocked' if exit_code==3 else 'completed',finished_utc=self._monotonic_terminal_utc_iso(status))
-                    self._write_status(dest,status)
-                    if is_synthetic_instance_only():verify_synthetic_run_dir(dest)
-                except Exception:
-                    shutil.rmtree(dest);raise
-            return {**status,'error_code':result.get('error_code'),'available_artifacts':self.artifacts(run_id)}
+        validated_case_count: int | None = None
+        if cohort_csv is not None:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-ltmle-check-") as chk:
+                chk_path = Path(chk) / "cohort.csv"
+                chk_path.write_text(cohort_csv, encoding="utf-8")
+                data = read_ltmle_cohort(chk_path, protocol)
+                validated_case_count = None if _needs_suppression(data, protocol) else len({r["subject_id"] for r in data})
 
-    def run_gformula_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        """Publish an aggregate synthetic g-formula run under the tenant lock."""
+        def _compute() -> dict[str, Any]:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-ltmle-") as tmp:
+                temp = Path(tmp)
+                protocol_path = temp / "protocol.json"
+                _atomic_write_bytes(protocol_path, _bytes(protocol))
+                cohort_path = temp / "cohort.csv"
+                if cohort_csv is None:
+                    generate_synthetic_ltmle_cohort(protocol_path, seed, cases, cohort_path)
+                    data_inner = read_ltmle_cohort(cohort_path, protocol)
+                    case_count = None if _needs_suppression(data_inner, protocol) else len({r["subject_id"] for r in data_inner})
+                else:
+                    cohort_path.write_text(cohort_csv, encoding="utf-8")
+                    case_count = validated_case_count
+                check_synthetic_execution_guard()
+                output = temp / "output"
+                try:
+                    result, exit_code = run_ltmle(protocol_path, cohort_path, output)
+                except GateBlockedError as exc:
+                    result = {"error_code": exc.code}
+                    exit_code = 3
+                files = {source.name: source.read_bytes() for source in output.iterdir() if source.is_file() and not source.is_symlink()}
+                return {"case_count": case_count, "exit_code": exit_code, "error_code": result.get("error_code"), "files": files}
+
+        def _publish(dest: Path, status: dict[str, Any], computed: dict[str, Any]) -> dict[str, Any]:
+            exit_code = computed["exit_code"]
+            error_code = computed["error_code"]
+            status.update(
+                state="adopting",
+                stage="adopting",
+                gate_status="blocked" if exit_code == 3 else "passed",
+                case_count=computed["case_count"],
+            )
+            self._write_status(dest, status)
+            for name, raw in computed["files"].items():
+                target = self._assert_run_artifact_contained(dest, dest / name)
+                _atomic_write_bytes(target, raw)
+            names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
+            manifest = {"source_mode": "synthetic_only", "output_paths": names, "output_sha256": {name: _sha256(dest / name) for name in names}}
+            _atomic_write_bytes(dest / "run_manifest.json", _bytes(manifest))
+            status.update(
+                state="blocked" if exit_code == 3 else "completed",
+                stage="blocked" if exit_code == 3 else "completed",
+                finished_utc=self._monotonic_terminal_utc_iso(status),
+            )
+            if error_code:
+                status["error_code"] = error_code
+            self._write_status(dest, status)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(dest)
+            return {**status, "error_code": error_code, "available_artifacts": self.artifacts(status["run_id"], _status_override=status)}
+
+        return self._run_managed_synthetic_task(
+            kind="ltmle",
+            initial_fields={"seed": seed, "case_count": validated_case_count if cohort_csv is not None else cases},
+            compute_fn=_compute,
+            publish_fn=_publish,
+            wait=wait,
+        )
+
+    def run_gformula_synthetic(
+        self,
+        protocol: dict,
+        *,
+        seed: int = 42,
+        cases: int = 500,
+        cohort_csv: str | None = None,
+        wait: bool = True,
+    ) -> dict:
+        """Publish an aggregate synthetic g-formula run under unified slot, timeout, cancel, and tenant lock."""
         from emulatrx_tte.gformula import validate_gformula_protocol, read_gformula_cohort, generate_synthetic_gformula_cohort, run_gformula, _needs_suppression
         validate_gformula_protocol(protocol)
         if type(seed) is not int or not 0 <= seed < 2**32 or type(cases) is not int or not 100 <= cases <= 20000:
             raise ContractError("INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_PROTOCOL: invalid seed or cases")
-        if cohort_csv is not None and (not isinstance(cohort_csv,str) or len(cohort_csv.encode('utf-8'))>2_000_000):
+        if cohort_csv is not None and (not isinstance(cohort_csv, str) or len(cohort_csv.encode("utf-8")) > 2_000_000):
             raise ContractError("INVALID_GFORMULA_COHORT", "INVALID_GFORMULA_COHORT: cohort_csv must be UTF-8 under 2 MB")
-        with tempfile.TemporaryDirectory(prefix='emulatrx-gformula-') as tmp:
-            temp=Path(tmp);protocol_path=temp/'protocol.json';_atomic_write_bytes(protocol_path,_bytes(protocol))
-            cohort_path=temp/'cohort.csv'
-            if cohort_csv is None:generate_synthetic_gformula_cohort(protocol_path,seed,cases,cohort_path)
-            else:cohort_path.write_text(cohort_csv,encoding='utf-8')
-            data=read_gformula_cohort(cohort_path,protocol)
-            case_count=None if _needs_suppression(data,protocol) else len({r['subject_id'] for r in data});output=temp/'output'
-            try:result,exit_code=run_gformula(protocol_path,cohort_path,output)
-            except GateBlockedError as exc:result={'error_code':exc.code};exit_code=3
-            ns=self._namespace();now=self._now_utc_iso()
-            with self._tenant_lock(ns,shared=False):
-                self._enforce_protected_quota_before_create(ns)
-                run_id,dest=self._allocate_run_dir(ns)
-                try:
-                    status={'run_id':run_id,'user_namespace':ns,'state':'adopting','kind':'gformula','project_mode':'synthetic_only','source_mode':'synthetic_only','gate_status':'blocked' if exit_code==3 else 'passed','stage':'adopting','seed':seed,'case_count':case_count,'queued_utc':now,'started_utc':now}
-                    self._write_status(dest,status)
-                    for source in output.iterdir():
-                        target=self._assert_run_artifact_contained(dest,dest/source.name)
-                        _atomic_write_bytes(target,source.read_bytes())
-                    names=sorted(p.name for p in dest.iterdir() if p.name!='status.json')
-                    manifest={'source_mode':'synthetic_only','output_paths':names,'output_sha256':{name:_sha256(dest/name) for name in names}}
-                    _atomic_write_bytes(dest/'run_manifest.json',_bytes(manifest))
-                    status.update(state='blocked' if exit_code==3 else 'completed',stage='blocked' if exit_code==3 else 'completed',finished_utc=self._monotonic_terminal_utc_iso(status))
-                    self._write_status(dest,status)
-                    if is_synthetic_instance_only():verify_synthetic_run_dir(dest)
-                except Exception:
-                    shutil.rmtree(dest);raise
-            return {**status,'error_code':result.get('error_code'),'available_artifacts':self.artifacts(run_id)}
+        validated_case_count: int | None = None
+        if cohort_csv is not None:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-gformula-check-") as chk:
+                chk_path = Path(chk) / "cohort.csv"
+                chk_path.write_text(cohort_csv, encoding="utf-8")
+                data = read_gformula_cohort(chk_path, protocol)
+                validated_case_count = None if _needs_suppression(data, protocol) else len({r["subject_id"] for r in data})
 
-    def run_sequential_synthetic(self, protocol: dict, *, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        """Run a verified SYN-only longitudinal analysis, then publish aggregate artifacts atomically."""
+        def _compute() -> dict[str, Any]:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-gformula-") as tmp:
+                temp = Path(tmp)
+                protocol_path = temp / "protocol.json"
+                _atomic_write_bytes(protocol_path, _bytes(protocol))
+                cohort_path = temp / "cohort.csv"
+                if cohort_csv is None:
+                    generate_synthetic_gformula_cohort(protocol_path, seed, cases, cohort_path)
+                    data_inner = read_gformula_cohort(cohort_path, protocol)
+                    case_count = None if _needs_suppression(data_inner, protocol) else len({r["subject_id"] for r in data_inner})
+                else:
+                    cohort_path.write_text(cohort_csv, encoding="utf-8")
+                    case_count = validated_case_count
+                check_synthetic_execution_guard()
+                output = temp / "output"
+                try:
+                    result, exit_code = run_gformula(protocol_path, cohort_path, output)
+                except GateBlockedError as exc:
+                    result = {"error_code": exc.code}
+                    exit_code = 3
+                files = {source.name: source.read_bytes() for source in output.iterdir() if source.is_file() and not source.is_symlink()}
+                return {"case_count": case_count, "exit_code": exit_code, "error_code": result.get("error_code"), "files": files}
+
+        def _publish(dest: Path, status: dict[str, Any], computed: dict[str, Any]) -> dict[str, Any]:
+            exit_code = computed["exit_code"]
+            error_code = computed["error_code"]
+            status.update(
+                state="adopting",
+                stage="adopting",
+                gate_status="blocked" if exit_code == 3 else "passed",
+                case_count=computed["case_count"],
+            )
+            self._write_status(dest, status)
+            for name, raw in computed["files"].items():
+                target = self._assert_run_artifact_contained(dest, dest / name)
+                _atomic_write_bytes(target, raw)
+            names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
+            manifest = {"source_mode": "synthetic_only", "output_paths": names, "output_sha256": {name: _sha256(dest / name) for name in names}}
+            _atomic_write_bytes(dest / "run_manifest.json", _bytes(manifest))
+            status.update(
+                state="blocked" if exit_code == 3 else "completed",
+                stage="blocked" if exit_code == 3 else "completed",
+                finished_utc=self._monotonic_terminal_utc_iso(status),
+            )
+            if error_code:
+                status["error_code"] = error_code
+            self._write_status(dest, status)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(dest)
+            return {**status, "error_code": error_code, "available_artifacts": self.artifacts(status["run_id"], _status_override=status)}
+
+        return self._run_managed_synthetic_task(
+            kind="gformula",
+            initial_fields={"seed": seed, "case_count": validated_case_count if cohort_csv is not None else cases},
+            compute_fn=_compute,
+            publish_fn=_publish,
+            wait=wait,
+        )
+
+    def run_sequential_synthetic(
+        self,
+        protocol: dict,
+        *,
+        seed: int = 42,
+        cases: int = 500,
+        cohort_csv: str | None = None,
+        wait: bool = True,
+    ) -> dict:
+        """Run a verified SYN-only sequential trial analysis under unified slot, timeout, cancel, and atomic publish."""
         from emulatrx_tte.sequential_trials import read_person_period, run_sequential, synth_sequential, validate_sequential_protocol
 
         validate_sequential_protocol(protocol)
@@ -3369,50 +3707,83 @@ class TTERunner:
             raise ContractError("INVALID_SEQUENTIAL_PROTOCOL", "seed or cases outside supported range")
         if cohort_csv is not None and (not isinstance(cohort_csv, str) or len(cohort_csv.encode("utf-8")) > 2_000_000):
             raise ContractError("INVALID_SEQUENTIAL_COHORT", "cohort_csv must be a UTF-8 CSV under 2 MB")
-        with tempfile.TemporaryDirectory(prefix="emulatrx-sequential-") as tmp:
-            temp = Path(tmp)
-            protocol_path = temp / "protocol.json"
-            _atomic_write_bytes(protocol_path, _bytes(protocol))
-            cohort_path = temp / "cohort.csv"
-            if cohort_csv is None:
-                synth_sequential(protocol_path, seed, cases, cohort_path)
-            else:
-                cohort_path.write_text(cohort_csv, encoding="utf-8")
-            verified_data = read_person_period(cohort_path, protocol)
-            verified_case_count = len({row["subject_id"] for row in verified_data})
-            output = temp / "output"
-            blocked = None
-            try:
-                run_sequential(protocol_path, cohort_path, output)
-            except GateBlockedError as exc:
-                blocked = exc
-            ns = self._namespace()
-            now = self._now_utc_iso()
-            with self._tenant_lock(ns, shared=False):
-                self._enforce_protected_quota_before_create(ns)
-                run_id, dest = self._allocate_run_dir(ns)
-                try:
-                    status = {"run_id": run_id, "user_namespace": ns, "state": "adopting", "kind": "sequential_trials", "project_mode": "synthetic_only", "source_mode": "synthetic_only", "gate_status": "blocked" if blocked else "passed", "stage": "adopting", "seed": seed, "case_count": verified_case_count, "queued_utc": now, "started_utc": now}
-                    self._write_status(dest, status)
-                    for source in output.iterdir():
-                        target = self._assert_run_artifact_contained(dest, dest / source.name)
-                        _atomic_write_bytes(target, source.read_bytes())
-                    names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
-                    manifest = {"source_mode": "synthetic_only", "output_paths": names, "output_sha256": {name: _sha256(dest / name) for name in names}}
-                    _atomic_write_bytes(dest / "run_manifest.json", _bytes(manifest))
-                    status.update(state="blocked" if blocked else "completed", stage="blocked" if blocked else "completed", finished_utc=self._monotonic_terminal_utc_iso(status))
-                    self._write_status(dest, status)
-                    if is_synthetic_instance_only():
-                        verify_synthetic_run_dir(dest)
-                except Exception:
-                    shutil.rmtree(dest)
-                    raise
-            return {**status, "error_code": blocked.code if blocked else None, "available_artifacts": self.artifacts(run_id)}
+        validated_case_count: int | None = None
+        if cohort_csv is not None:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-sequential-check-") as chk:
+                chk_path = Path(chk) / "cohort.csv"
+                chk_path.write_text(cohort_csv, encoding="utf-8")
+                verified_data = read_person_period(chk_path, protocol)
+                validated_case_count = len({row["subject_id"] for row in verified_data})
 
-    def run_outcome_misclassification_qba(self, protocol: dict, *, upstream_run_id: str | None = None) -> dict:
-        """Publish aggregate-only QBA/PBA artifacts under the tenant lock."""
+        def _compute() -> dict[str, Any]:
+            with tempfile.TemporaryDirectory(prefix="emulatrx-sequential-") as tmp:
+                temp = Path(tmp)
+                protocol_path = temp / "protocol.json"
+                _atomic_write_bytes(protocol_path, _bytes(protocol))
+                cohort_path = temp / "cohort.csv"
+                if cohort_csv is None:
+                    synth_sequential(protocol_path, seed, cases, cohort_path)
+                    verified_inner = read_person_period(cohort_path, protocol)
+                    verified_case_count = len({row["subject_id"] for row in verified_inner})
+                else:
+                    cohort_path.write_text(cohort_csv, encoding="utf-8")
+                    verified_case_count = validated_case_count
+                check_synthetic_execution_guard()
+                output = temp / "output"
+                blocked_code = None
+                try:
+                    run_sequential(protocol_path, cohort_path, output)
+                except GateBlockedError as exc:
+                    blocked_code = exc.code
+                files = {source.name: source.read_bytes() for source in output.iterdir() if source.is_file() and not source.is_symlink()}
+                return {"case_count": verified_case_count, "blocked_code": blocked_code, "files": files}
+
+        def _publish(dest: Path, status: dict[str, Any], computed: dict[str, Any]) -> dict[str, Any]:
+            blocked_code = computed["blocked_code"]
+            status.update(
+                state="adopting",
+                stage="adopting",
+                gate_status="blocked" if blocked_code else "passed",
+                case_count=computed["case_count"],
+            )
+            self._write_status(dest, status)
+            for name, raw in computed["files"].items():
+                target = self._assert_run_artifact_contained(dest, dest / name)
+                _atomic_write_bytes(target, raw)
+            names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
+            manifest = {"source_mode": "synthetic_only", "output_paths": names, "output_sha256": {name: _sha256(dest / name) for name in names}}
+            _atomic_write_bytes(dest / "run_manifest.json", _bytes(manifest))
+            status.update(
+                state="blocked" if blocked_code else "completed",
+                stage="blocked" if blocked_code else "completed",
+                finished_utc=self._monotonic_terminal_utc_iso(status),
+            )
+            if blocked_code:
+                status["error_code"] = blocked_code
+            self._write_status(dest, status)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(dest)
+            return {**status, "error_code": blocked_code, "available_artifacts": self.artifacts(status["run_id"], _status_override=status)}
+
+        return self._run_managed_synthetic_task(
+            kind="sequential_trials",
+            initial_fields={"seed": seed, "case_count": validated_case_count if cohort_csv is not None else cases},
+            compute_fn=_compute,
+            publish_fn=_publish,
+            wait=wait,
+        )
+
+    def run_outcome_misclassification_qba(
+        self,
+        protocol: dict,
+        *,
+        upstream_run_id: str | None = None,
+        wait: bool = True,
+    ) -> dict:
+        """Publish aggregate-only QBA/PBA artifacts under unified slot, timeout, cancel, and tenant lock."""
         from emulatrx_tte.misclassification_qba import (
             _safe_public, analyze_misclassification, bind_upstream_aggregates,
+            is_outcome_misclassification_qba_enabled,
             render_misclassification_report, render_qba_svg,
             validate_misclassification_protocol,
         )
@@ -3420,10 +3791,13 @@ class TTERunner:
         _safe_public(protocol)
         if not isinstance(protocol, dict) or protocol.get("data_mode") != "synthetic_only":
             raise ContractError("MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
+        if not is_outcome_misclassification_qba_enabled():
+            raise ContractError("OUTCOME_MISCLASSIFICATION_QBA_DISABLED", "Outcome misclassification QBA is disabled")
         ns = self._namespace()
-        with self._tenant_lock(ns, shared=False):
-            upstream_dir = None
-            if upstream_run_id is not None:
+        upstream_dir = None
+        bound_protocol = protocol
+        if upstream_run_id is not None:
+            with self._tenant_lock(ns, shared=True):
                 upstream_dir = self._path(upstream_run_id, user_namespace=ns)
                 upstream_status_path = self._assert_run_artifact_contained(upstream_dir, upstream_dir / "status.json")
                 upstream_status = json.loads(upstream_status_path.read_text(encoding="utf-8"))
@@ -3435,53 +3809,73 @@ class TTERunner:
                     raise ContractError("UPSTREAM_AGGREGATE_UNAVAILABLE", "linked QBA requires a passed synthetic_tte aggregate run")
                 estimates_path = self._assert_run_artifact_contained(upstream_dir, upstream_dir / "estimates" / "estimates.json")
                 diagnostics_path = self._assert_run_artifact_contained(upstream_dir, upstream_dir / "diagnostics" / "diagnostics_summary.json")
-                protocol = bind_upstream_aggregates(protocol, json.loads(estimates_path.read_text(encoding="utf-8")),
-                                                   json.loads(diagnostics_path.read_text(encoding="utf-8")))
-            validate_misclassification_protocol(protocol)
+                bound_protocol = bind_upstream_aggregates(
+                    protocol,
+                    json.loads(estimates_path.read_text(encoding="utf-8")),
+                    json.loads(diagnostics_path.read_text(encoding="utf-8")),
+                )
+        validate_misclassification_protocol(bound_protocol)
+
+        def _compute() -> dict[str, Any]:
             blocked = None
             result = None
             try:
-                result = analyze_misclassification(protocol)
+                result = analyze_misclassification(bound_protocol)
             except GateBlockedError as exc:
                 blocked = exc
-            self._enforce_protected_quota_before_create(ns)
-            run_id, dest = self._allocate_run_dir(ns)
-            now = self._now_utc_iso()
-            try:
-                status = {"run_id": run_id, "user_namespace": ns, "state": "adopting", "kind": "outcome_misclassification_qba",
-                          "project_mode": "synthetic_only", "source_mode": "synthetic_only", "gate_status": "blocked" if blocked else "passed",
-                          "stage": "adopting", "queued_utc": now, "started_utc": now}
-                if upstream_run_id is not None:
-                    status["upstream_run_id"] = upstream_run_id
-                self._write_status(dest, status)
-                if blocked:
-                    diagnostics = blocked.diagnostics
-                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_diagnostics.json"), _bytes(diagnostics))
-                    report = render_misclassification_report(None, diagnostics)
-                else:
-                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_qba.json"), _bytes(result))
-                    _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_qba.svg"), render_qba_svg(result).encode("utf-8"))
-                    report = render_misclassification_report(result)
-                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "clinician_executive_dossier.html"), report.encode("utf-8"))
-                names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
-                manifest = {"source_mode": "synthetic_only", "output_paths": names,
-                            "output_sha256": {name: _sha256(dest / name) for name in names}}
-                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "run_manifest.json"), _bytes(manifest))
-                status.update(state="blocked" if blocked else "completed", stage="blocked" if blocked else "completed",
-                              finished_utc=self._monotonic_terminal_utc_iso(status))
-                if blocked:
-                    status["error_code"] = blocked.code
-                self._write_status(dest, status)
-                if upstream_dir is not None and not blocked:
-                    self._attach_misclassification_to_upstream(upstream_dir, result)
-                if is_synthetic_instance_only():
-                    verify_synthetic_run_dir(dest)
-            except Exception:
-                shutil.rmtree(dest)
-                raise
-            return {**status, "error_code": blocked.code if blocked else None,
-                    "diagnostics": blocked.diagnostics if blocked else result["pba"]["diagnostics"],
-                    "available_artifacts": self.artifacts(run_id)}
+            return {"blocked": blocked, "result": result}
+
+        def _publish(dest: Path, status: dict[str, Any], computed: dict[str, Any]) -> dict[str, Any]:
+            blocked = computed["blocked"]
+            result = computed["result"]
+            status.update(
+                state="adopting",
+                stage="adopting",
+                gate_status="blocked" if blocked else "passed",
+            )
+            self._write_status(dest, status)
+            if blocked:
+                diagnostics = blocked.diagnostics
+                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_diagnostics.json"), _bytes(diagnostics))
+                report = render_misclassification_report(None, diagnostics)
+            else:
+                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_qba.json"), _bytes(result))
+                _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "misclassification_qba.svg"), render_qba_svg(result).encode("utf-8"))
+                report = render_misclassification_report(result)
+            _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "clinician_executive_dossier.html"), report.encode("utf-8"))
+            names = sorted(p.name for p in dest.iterdir() if p.name != "status.json")
+            manifest = {"source_mode": "synthetic_only", "output_paths": names,
+                        "output_sha256": {name: _sha256(dest / name) for name in names}}
+            _atomic_write_bytes(self._assert_run_artifact_contained(dest, dest / "run_manifest.json"), _bytes(manifest))
+            status.update(
+                state="blocked" if blocked else "completed",
+                stage="blocked" if blocked else "completed",
+                finished_utc=self._monotonic_terminal_utc_iso(status),
+            )
+            if blocked:
+                status["error_code"] = blocked.code
+            self._write_status(dest, status)
+            if upstream_dir is not None and not blocked:
+                self._attach_misclassification_to_upstream(upstream_dir, result)
+            if is_synthetic_instance_only():
+                verify_synthetic_run_dir(dest)
+            return {
+                **status,
+                "error_code": blocked.code if blocked else None,
+                "diagnostics": blocked.diagnostics if blocked else result["pba"]["diagnostics"],
+                "available_artifacts": self.artifacts(status["run_id"], _status_override=status),
+            }
+
+        initial_fields: dict[str, Any] = {}
+        if upstream_run_id is not None:
+            initial_fields["upstream_run_id"] = upstream_run_id
+        return self._run_managed_synthetic_task(
+            kind="outcome_misclassification_qba",
+            initial_fields=initial_fields,
+            compute_fn=_compute,
+            publish_fn=_publish,
+            wait=wait,
+        )
 
     def run_exposure_misclassification_qba(self, protocol: dict, *, upstream_run_id: str | None = None) -> dict:
         """Publish S4 in its own run; an upstream frozen design is a read-only reference."""
@@ -4015,11 +4409,13 @@ class TTERunner:
             cancel_event = threading.Event()
             with self._synthetic_cancel_lock:
                 self._synthetic_cancel_events[run_id] = cancel_event
+                self._synthetic_cancel_namespaces[run_id] = ns
             try:
                 threading.Thread(target=self._execute, args=(path, status, normalized, cancel_event), daemon=True).start()
             except Exception:
                 with self._synthetic_cancel_lock:
                     self._synthetic_cancel_events.pop(run_id, None)
+                    self._synthetic_cancel_namespaces.pop(run_id, None)
                 raise
             return status
         except Exception:
@@ -4564,21 +4960,45 @@ class TTERunner:
             raise
 
     def cancel_synthetic(self, run_id: str) -> dict:
-        """Request cancellation of an in-flight synthetic preview, scoped to its tenant."""
+        """Request idempotent cancellation of an in-flight synthetic_only run, scoped to its tenant."""
         ns = self._namespace()
         with self._tenant_lock(ns, shared=True):
             path = self._path(run_id, user_namespace=ns)
-            status = self._status(path)
-        if status.get("kind") != "synthetic_tte" or status.get("source_mode") != "synthetic_only":
-            raise ContractError("RUN_CANCEL_UNSUPPORTED", "only synthetic preview runs can be cancelled")
-        with self._synthetic_cancel_lock:
-            event = self._synthetic_cancel_events.get(run_id)
-            if event is not None:
-                event.set()
-        if event is None and status.get("state") in ("queued", "running"):
+            if is_synthetic_instance_only():
+                status = verify_synthetic_run_dir(path)
+            else:
+                status = self._status(path)
+            if str(status.get("user_namespace") or "default") != ns:
+                raise ContractError("RUN_NOT_FOUND", "run not found")
+            effective_mode = status.get("source_mode") or status.get("project_mode")
+            if effective_mode != SOURCE_MODE_SYNTHETIC_ONLY:
+                raise ContractError("RUN_CANCEL_UNSUPPORTED", "only synthetic_only runs can be cancelled")
+            with self._synthetic_cancel_lock:
+                event = self._synthetic_cancel_events.get(run_id)
+                event_ns = self._synthetic_cancel_namespaces.get(run_id)
+                if event is not None and event_ns not in (None, ns):
+                    raise ContractError("RUN_NOT_FOUND", "run not found")
+                if event is not None:
+                    event.set()
+            state = status.get("state")
+            in_flight = state in ("queued", "running", "adopting")
+            if event is None and in_flight:
+                status = verify_synthetic_run_dir(path) if is_synthetic_instance_only() else self._status(path)
+                state = status.get("state")
+                in_flight = state in ("queued", "running", "adopting")
+        if event is None and in_flight:
             raise ContractError("RUN_CANCEL_UNAVAILABLE", "run is not active in this process")
-        return {"run_id": run_id, "cancel_requested": event is not None,
-                "state": status["state"], "user_namespace": ns}
+        already_cancelled = (state == "failed" and status.get("error_code") == "RUN_CANCELLED")
+        return {
+            "run_id": run_id,
+            "kind": status.get("kind"),
+            "cancel_requested": event is not None or already_cancelled,
+            "already_terminal": not in_flight,
+            "state": state,
+            "stage": status.get("stage"),
+            "error_code": status.get("error_code"),
+            "user_namespace": ns,
+        }
 
     @staticmethod
     def _discard_partial_synthetic_artifacts(path: Path) -> None:
@@ -4794,6 +5214,7 @@ class TTERunner:
                         mark_timeout()
                         return
                     self._synthetic_cancel_events.pop(status["run_id"], None)
+                    self._synthetic_cancel_namespaces.pop(status["run_id"], None)
         except _SyntheticRunCancelled:
             with self._tenant_lock(str(status.get("user_namespace") or "default"), shared=False):
                 self._discard_partial_synthetic_artifacts(path)
@@ -4828,6 +5249,7 @@ class TTERunner:
         finally:
             with self._synthetic_cancel_lock:
                 self._synthetic_cancel_events.pop(status["run_id"], None)
+                self._synthetic_cancel_namespaces.pop(status["run_id"], None)
             self._slot.release()
 
     def _execute_simulated(self, path: Path, status: dict) -> None:
@@ -5551,7 +5973,18 @@ class TTERunner:
                 with target.open("r", encoding="utf-8") as stream:
                     prior = json.load(stream)
                 if isinstance(prior, dict) and prior.get("alert"):
-                    receipt = prior
+                    merged_codes = list(dict.fromkeys(list(prior.get("alert_codes") or []) + list(receipt.get("alert_codes") or [])))
+                    receipt = dict(receipt if receipt.get("alert") else prior)
+                    receipt["alert"] = True
+                    receipt["status"] = "diagnostic_alert"
+                    receipt["alert_codes"] = merged_codes
+                    receipt["prior_nce_era_alert_preserved"] = True
+                    for section, flag in (("nce_association", "residual_confounding_alert"),
+                                          ("assessment", "visit_rate_alert")):
+                        current = receipt.get(section) if isinstance(receipt.get(section), dict) else {}
+                        previous = prior.get(section) if isinstance(prior.get(section), dict) else {}
+                        if previous.get(flag):
+                            receipt[section] = dict(current, **{flag: True})
             _atomic_write_private_json(target, receipt)
             for manifest_name in ("run_manifest.json", "preview_manifest.json"):
                 manifest_path = self._assert_contained(path / manifest_name)

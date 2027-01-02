@@ -534,15 +534,17 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     )
     window_alerts = _extract_nco_window_alerts(benchmark_result)
     window_red = bool(benchmark_result.get("window_level_residual_confounding_alert") is True or window_alerts)
+    nce_receipt = benchmark_result.get("nce_era_guard")
+    nce_red = bool(isinstance(nce_receipt, dict) and nce_receipt.get("alert"))
     is_alert = bool(
         full_period_red
         or window_red
+        or nce_red
         or benchmark_result.get("overall_validity_flag") == "high_residual_bias_risk"
     )
     if not is_alert:
         return False, ""
-    nce_receipt = benchmark_result.get("nce_era_guard")
-    if isinstance(nce_receipt, dict) and nce_receipt.get("alert") and not full_period_red and not window_red:
+    if nce_red and not full_period_red and not window_red:
         return True, "独立 NCE/年代/访视频次诊断检出偏倚风险；正向一致性徽章已置灰。该诊断不自动校正治疗效应。"
     if full_period_red:
         msg = _pick_scalar_text(
@@ -2538,7 +2540,12 @@ def render_executive_dossier_from_run_dir(
         bench_file = _first_existing_file(run_dir, ("benchmark_result.json", "benchmark_report.json"))
         if bench_file is not None:
             _, eff_benchmark = read_strict_json(bench_file, max_bytes=2 * 1024 * 1024, io_error_code="BENCHMARK_IO_ERROR")
-    nce_file = _first_existing_file(run_dir, ("nce_era_guard.json",))
+    from .nce_era_guard import is_nce_era_enabled
+    if not is_nce_era_enabled() and isinstance(eff_benchmark, dict):
+        eff_benchmark = dict(eff_benchmark)
+        eff_benchmark.pop("nce_era_guard", None)
+        eff_benchmark.pop("nce_era_alert_preserved", None)
+    nce_file = _first_existing_file(run_dir, ("nce_era_guard.json",)) if is_nce_era_enabled() else None
     if nce_file is not None:
         from .nce_era_guard import merge_nce_era_receipt
         _, nce_receipt = read_strict_json(nce_file, max_bytes=2 * 1024 * 1024, io_error_code="NCE_ERA_IO_ERROR")

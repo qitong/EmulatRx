@@ -459,6 +459,7 @@ def workbench_home_view(
     samples_list = list(SAMPLE_COHORT_SPECS.values())
     ideas_list = list(CLINICAL_IDEA_PRESETS)
     from emulatrx_tte.misclassification_qba import is_outcome_misclassification_qba_enabled
+    from emulatrx_tte.nce_era_guard import is_nce_era_enabled
 
     boot_json = json.dumps(
         {
@@ -469,6 +470,7 @@ def workbench_home_view(
             "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
             "wizard_misclassification_enabled": bool(wizard_longitudinal_enabled and is_outcome_misclassification_qba_enabled()),
             "benchmarking_enabled": bool(benchmarking_enabled),
+            "nce_era_enabled": is_nce_era_enabled(),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
         },
@@ -499,7 +501,7 @@ def workbench_home_view(
       <label>累积权重上限 max_cumulative_ipw（研究者必填） <input id="l4-max-ipw" type="number" min="0" step="any" value=""></label>
       <label>随机种子 <input id="l4-seed" type="number" value="42"></label><label>合成例数 <input id="l4-cases" type="number" min="100" max="20000" value="2000"></label>
       </div>''' if wizard_longitudinal_enabled else ""
-    longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><button type="button" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
+    longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><div class="actions"><button type="button" id="btn-run-longitudinal" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><button type="button" id="btn-cancel-longitudinal" class="secondary hidden" onclick="cancelActiveLongitudinalRun()">取消在途运行</button></div><p id="longitudinal-status" role="status"></p><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
     longitudinal_step5_html = '''<div id="step5-longitudinal" class="hidden"><div id="longitudinal-result"></div></div>''' if wizard_longitudinal_enabled else ""
     w4_s3_drawer_html = '''<section id="w4-s3-drawer" class="hidden" data-synthetic-only="true"><h3>S3 · 主结局错分 QBA/PBA 体检</h3>
       <p>默认使用内置静态 SYN-* 聚合教学样表（t*=365；观察风险治疗/对照 0.15/0.10；有效样本量各 2000）。独立于纵向 L4 估计，不构成临床疗效证据。先验与兼容率门槛必须显式填写。</p>
@@ -511,7 +513,7 @@ def workbench_home_view(
       <label>rho_sp（相关差异性必填）<input id="w4-rho-sp" type="number" step="any" value=""></label>
       <label>min_compatible_draw_fraction（研究者必填）<input id="w4-min-compatible" type="number" min="0" max="1" step="any" value=""></label>
       <label>MC 次数 <input id="w4-mc" type="number" min="1000" value="10000"></label><label>随机种子 <input id="w4-seed" type="number" value="20261217"></label>
-      <button type="button" onclick="runWizardMisclassification()">运行纯合成 S3 体检</button><p id="w4-s3-error" role="alert"></p><div id="w4-s3-result"></div></section>''' if wizard_longitudinal_enabled else ""
+      <div class="actions"><button type="button" id="btn-run-w4-s3" onclick="runWizardMisclassification()">运行纯合成 S3 体检</button><button type="button" id="btn-cancel-w4-s3" class="secondary hidden" onclick="cancelActiveW4S3Run()">取消在途 S3 运行</button></div><p id="w4-s3-status" role="status"></p><p id="w4-s3-error" role="alert"></p><div id="w4-s3-result"></div></section>''' if wizard_longitudinal_enabled else ""
     benchmark_script = (
         (Path(__file__).with_name("wizard_benchmark_ui.js")).read_text(encoding="utf-8")
         if benchmarking_enabled
@@ -589,9 +591,9 @@ def workbench_home_view(
           <button type="button" id="btn-run-wizard-benchmark" onclick="runWizardBenchmark()">运行目标 RCT 对标与阴性对照体检</button>
         </div>
         <div id="bm-results-host"></div>
-        <details id="step5-nce-era-panel" style="margin-top:14px;background:#f8fafc">
+        <details id="step5-nce-era-panel" class="hidden" style="margin-top:14px;background:#f8fafc">
           <summary>基线前 NCE 与日历年代 / 访视频次体检（纯合成）</summary>
-          <p>推荐试验假设 A，非本人最终选型，待原周审线程 / Item 727 启曈明确定案。当前仅输出诊断告警，不自动校正治疗效应。</p>
+          <p>本人于 2027-01-02 19:19 CST 确认选型 A（Plannotator msg_01MBB20C83AZH4C76VHM7CCZ2N）：只输出诊断和告警，填写 NCE 生物学排除理由，不做因果效应扣减。</p>
           <div class="field-grid">
             <label class="control"><span>NCE 生物学排除理由（必填）</span><input id="bm-nce-rationale" type="text" maxlength="500"></label>
             <label class="control"><span>t0 相对日</span><input id="bm-nce-t0" type="number" step="any" value="0"></label>
@@ -600,6 +602,7 @@ def workbench_home_view(
             <label class="control"><span>协议 nce_alpha</span><input id="bm-nce-alpha" type="number" step="any" placeholder="显式填写"></label>
             <label class="control"><span>协议 max_abs_nce_rd</span><input id="bm-nce-max-rd" type="number" step="any" placeholder="显式填写"></label>
             <label class="control"><span>协议 max_visit_rate_ratio</span><input id="bm-nce-max-vrr" type="number" step="any" placeholder="显式填写"></label>
+            <label class="control"><span>已完成 synthetic_tte run_id（可选）</span><input id="bm-nce-run-id" type="text" placeholder="仅用于关联纯合成运行"></label>
           </div>
           <label class="control"><span>SYN-* 纯合成行 JSON 数组（字段见 tte-nce-era-v1 schema）</span><textarea id="bm-nce-rows" rows="5" style="width:100%" placeholder='[{"subject_id":"SYN-1",...}]'></textarea></label>
           <button type="button" onclick="runWizardNceEraGuard()">运行独立 NCE / 年代体检</button>
@@ -609,6 +612,10 @@ def workbench_home_view(
       </div>
     </details>
 """
+        if not is_nce_era_enabled():
+            start = step5_benchmark_drawer_html.index('        <details id="step5-nce-era-panel"')
+            end = step5_benchmark_drawer_html.index('        </details>', start) + len('        </details>')
+            step5_benchmark_drawer_html = step5_benchmark_drawer_html[:start] + step5_benchmark_drawer_html[end:]
     ccw_step1_entry_html = ""
     ccw_step3_panel_html = ""
     ccw_step4_panel_html = ""

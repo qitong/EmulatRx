@@ -87,6 +87,7 @@ CANONICAL_TOOLS = (
     "run_exposure_misclassification_qba",
     "run_gformula_synthetic",
     "run_ltmle_synthetic",
+    "cancel_synthetic_run",
     "get_tte_run_status",
     "get_tte_artifact_manifest",
     "acknowledge_tte_handback",
@@ -1484,24 +1485,28 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         return {"run_id": status["run_id"], "gate_status": status["gate_status"], "state": status["state"], "run_type": "grace_period_ccw", "engine_status": result.get("status")}
 
     @mcp.tool(description="Run synthetic-only sequential target trials and persist aggregate artifacts.")
-    def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv)
+    def run_sequential_target_trials(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None, wait: bool = True) -> dict:
+        return runner.run_sequential_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv, wait=wait)
 
     @mcp.tool(description="Run synthetic-only t* primary-outcome misclassification QBA/PBA from aggregate risks, explicit priors and arm correlation.")
-    def run_outcome_misclassification_qba(protocol: dict, upstream_run_id: str | None = None) -> dict:
-        return runner.run_outcome_misclassification_qba(protocol, upstream_run_id=upstream_run_id)
+    def run_outcome_misclassification_qba(protocol: dict, upstream_run_id: str | None = None, wait: bool = True) -> dict:
+        return runner.run_outcome_misclassification_qba(protocol, upstream_run_id=upstream_run_id, wait=wait)
 
     @mcp.tool(description="Run synthetic-only time-zero binary exposure misclassification QBA/PBA from unweighted 2x2 integer counts and outcome-stratified Se/Sp priors.")
     def run_exposure_misclassification_qba(protocol: dict, upstream_run_id: str | None = None) -> dict:
         return runner.run_exposure_misclassification_qba(protocol, upstream_run_id=upstream_run_id)
 
     @mcp.tool(description="Run synthetic-only longitudinal parametric g-formula and persist aggregate artifacts.")
-    def run_gformula_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        return runner.run_gformula_synthetic(protocol,seed=seed,cases=cases,cohort_csv=cohort_csv)
+    def run_gformula_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None, wait: bool = True) -> dict:
+        return runner.run_gformula_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv, wait=wait)
 
     @mcp.tool(description="Run synthetic-only longitudinal LTMLE and g-formula contrast.")
-    def run_ltmle_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None) -> dict:
-        return runner.run_ltmle_synthetic(protocol,seed=seed,cases=cases,cohort_csv=cohort_csv)
+    def run_ltmle_synthetic(protocol: dict, seed: int = 42, cases: int = 500, cohort_csv: str | None = None, wait: bool = True) -> dict:
+        return runner.run_ltmle_synthetic(protocol, seed=seed, cases=cases, cohort_csv=cohort_csv, wait=wait)
+
+    @mcp.tool(description="Request idempotent cancellation of an in-flight synthetic_only run scoped to the caller's tenant namespace.")
+    def cancel_synthetic_run(run_id: str) -> dict:
+        return runner.cancel_synthetic(run_id)
 
     def _status_payload(run_id: str) -> dict:
         status = runner.get(run_id)

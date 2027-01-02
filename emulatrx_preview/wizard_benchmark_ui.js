@@ -202,6 +202,12 @@ function invalidateWizardBenchmarkState() {
   }
   const host = bmEl('bm-results-host');
   if (host) host.innerHTML = '';
+  const ncePanel = bmEl('step5-nce-era-panel');
+  if (ncePanel) { ncePanel.classList.add('hidden'); ncePanel.open = false; }
+  const nceHost = bmEl('bm-nce-results-host');
+  if (nceHost) nceHost.innerHTML = '';
+  const nceError = bmEl('bm-nce-error');
+  if (nceError) { nceError.textContent = ''; nceError.classList.add('hidden'); }
   const formErr = bmEl('bm-form-error');
   if (formErr) {
     formErr.textContent = '';
@@ -296,6 +302,8 @@ function mountWizardBenchmarkDrawer(runData) {
   if (curatedDetails) curatedDetails.open = false;
 
   if (drawer) drawer.classList.remove('hidden');
+  const ncePanel = bmEl('step5-nce-era-panel');
+  if (ncePanel) ncePanel.classList.toggle('hidden', !BOOT.nce_era_enabled || !STATE || STATE.mode === 'user_cohort');
 }
 
 function onToggleCuratedSummary(checked) {
@@ -463,7 +471,7 @@ function _renderSourceReceiptCardHtml(receipt, guardrailSummaryZh) {
   `;
 }
 
-function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllowed) {
+function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, nceRed, consistencyAllowed) {
   const comp = report.effect_comparison || {};
   const scale = String(comp.effect_scale || 'hr').toUpperCase();
   const rwd = comp.rwd || {};
@@ -481,6 +489,9 @@ function _renderDuplicateAndSmdCardHtml(report, ncoBiasDetected, consistencyAllo
   const renderMetricBadge = (passed, passText, failText) => {
     if (ncoBiasDetected) {
       return `<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nco_bias">${escHtml(BM_GREYED_BADGE_TEXT)}</span>`;
+    }
+    if (nceRed) {
+      return '<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nce_bias">NCE / 年代 / 访视频次诊断红灯，一致性徽章置灰</span>';
     }
     if (report.negative_control_window_comparability === 'incomparable') {
       return `<span class="bm-badge bm-badge-greyed" data-badge-invalidated="nco_window">${escHtml(BM_NCO_WINDOW_INCOMPARABLE)}</span>`;
@@ -745,7 +756,7 @@ function renderWizardBenchmarkOutcome(report, opts) {
   const ncoBiasDetected = Boolean(
     fullPeriodRed
     || windowRed
-    || body.overall_validity_flag === 'high_residual_bias_risk'
+    || body.negative_control_any_alert === true
   );
   const nceReceipt = body.nce_era_guard && typeof body.nce_era_guard === 'object' ? body.nce_era_guard : null;
   const nceRed = Boolean(nceReceipt && nceReceipt.alert === true);
@@ -793,7 +804,7 @@ function renderWizardBenchmarkOutcome(report, opts) {
       ${redCircuitBreakerBanner}
       ${nceRed ? '<div class="bm-nco-red-banner" role="alert"><strong>NCE / 年代 / 访视频次诊断红灯：正向一致性徽章已置灰。</strong></div>' : ''}
       ${_renderSourceReceiptCardHtml(body.source_receipt, guardZh)}
-      ${_renderDuplicateAndSmdCardHtml(body, ncoBiasDetected, consistencyAllowed)}
+      ${_renderDuplicateAndSmdCardHtml(body, ncoBiasDetected, nceRed, consistencyAllowed)}
       ${_renderNegativeControlCardHtml(nco, fullPeriodRed, windowRed, selectedNcoCol, body)}
       ${nceReceipt ? renderNceEraReceipt(nceReceipt) : ''}
     </div>
@@ -824,6 +835,7 @@ function renderNceEraReceipt(receipt) {
 }
 
 async function runWizardNceEraGuard() {
+  if (typeof BOOT === 'undefined' || !BOOT || !BOOT.nce_era_enabled || !STATE || STATE.mode === 'user_cohort') return;
   const error = bmEl('bm-nce-error');
   const host = bmEl('bm-nce-results-host');
   if (error) { error.textContent = ''; error.classList.add('hidden'); }
@@ -843,19 +855,30 @@ async function runWizardNceEraGuard() {
         }
       }, rows
     };
-    if (STATE && STATE.currentRunId) payload.run_id = STATE.currentRunId;
+    const explicitRunId = val('bm-nce-run-id');
+    if (explicitRunId) payload.run_id = explicitRunId;
+    else if (STATE.currentRunId && STATE.lastRun && STATE.lastRun.kind === 'synthetic_tte') payload.run_id = STATE.currentRunId;
     const required = ['bm-nce-t0', 'bm-nce-start', 'bm-nce-end', 'bm-nce-alpha', 'bm-nce-max-rd', 'bm-nce-max-vrr'];
     if (required.some(id => !val(id))) throw new Error('请显式填写所有 NCE 窗口和协议告警阈值。');
     const response = await fetch('/api/v1/tte/nce-era-guard', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
     const result = await response.json();
     if (!response.ok) throw new Error(`${result.error_code || 'NCE_ERA_ERROR'}: ${result.message || '体检失败'}`);
-    if (host) host.innerHTML = renderNceEraReceipt(result);
+    let effectiveResult = result;
     if (STATE && STATE.benchmarkReport) {
-      STATE.benchmarkReport.nce_era_guard = result;
-      if (result.alert) STATE.benchmarkReport.consistency_conclusion_allowed = false;
+      const prior = STATE.benchmarkReport.nce_era_guard;
+      if (prior && prior.alert) {
+        effectiveResult = result.alert ? {...result, alert_codes: [...new Set([...(prior.alert_codes || []), ...(result.alert_codes || [])])], prior_nce_era_alert_preserved: true} : prior;
+      }
+      STATE.benchmarkReport.nce_era_guard = effectiveResult;
+      if (effectiveResult.alert) {
+        STATE.benchmarkReport.nce_era_alert_preserved = true;
+        STATE.benchmarkReport.consistency_conclusion_allowed = false;
+        STATE.benchmarkReport.benchmark_badges_enabled = false;
+      }
       const benchmarkHost = bmEl('bm-results-host');
       if (benchmarkHost) benchmarkHost.innerHTML = renderWizardBenchmarkOutcome(STATE.benchmarkReport, {httpOk: true});
     }
+    if (host) host.innerHTML = renderNceEraReceipt(effectiveResult);
   } catch (err) {
     if (error) { error.textContent = String(err); error.classList.remove('hidden'); }
   }
@@ -955,6 +978,16 @@ async function runWizardBenchmark() {
       return;
     }
     STATE.benchmarkLoading = false;
+    const priorNce = STATE.benchmarkReport && STATE.benchmarkReport.nce_era_guard;
+    if (priorNce && priorNce.alert && payload && typeof payload === 'object') {
+      const currentNce = payload.nce_era_guard;
+      payload.nce_era_guard = currentNce && currentNce.alert
+        ? {...currentNce, alert_codes: [...new Set([...(priorNce.alert_codes || []), ...(currentNce.alert_codes || [])])], prior_nce_era_alert_preserved: true}
+        : priorNce;
+      payload.nce_era_alert_preserved = true;
+      payload.consistency_conclusion_allowed = false;
+      payload.benchmark_badges_enabled = false;
+    }
     STATE.benchmarkReport = payload;
     if (
       (payload && (payload.gate_code === 'BENCHMARK_UNAVAILABLE_NO_RESULTS_SECTION' || payload.status === 'unavailable_no_public_results'))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import sys
 from collections import defaultdict
 
 
@@ -45,6 +46,17 @@ def _binary(value, label: str) -> int:
 
 def _risk(rows: list[dict], key: str) -> float | None:
     return sum(row[key] for row in rows) / len(rows) if rows else None
+
+
+def _log_assessment_rate(rows: list[dict]) -> float:
+    """Average reciprocal interval in log space; finite positive intervals stay valid."""
+    terms = [-math.log(row["visit_interval_days"]) for row in rows]
+    largest = max(terms)
+    return largest + math.log(math.fsum(math.exp(term - largest) for term in terms) / len(terms))
+
+
+def _finite_exp(value: float) -> float | None:
+    return math.exp(value) if math.log(sys.float_info.min * sys.float_info.epsilon) <= value <= math.log(sys.float_info.max) else None
 
 
 def analyze_nce_era_guard(payload: dict) -> dict:
@@ -116,6 +128,8 @@ def analyze_nce_era_guard(payload: dict) -> dict:
             normalized[required_binary] = _binary(row.get(required_binary), required_binary)
         if normalized["visit_detected_outcome"] and row.get("detection_delay_days") is None:
             raise NceEraError("NCE_ERA_DETECTION_DELAY_REQUIRED", "Detected events require a detection delay")
+        if not normalized["visit_detected_outcome"] and row.get("detection_delay_days") is not None:
+            raise NceEraError("NCE_ERA_DETECTION_DELAY_WITHOUT_EVENT", "Undetected rows cannot carry a detection delay")
         if "detection_delay_days" in row and row["detection_delay_days"] is not None:
             normalized["detection_delay_days"] = _number(row["detection_delay_days"], "detection_delay_days")
             if normalized["detection_delay_days"] < 0:
@@ -140,7 +154,8 @@ def analyze_nce_era_guard(payload: dict) -> dict:
     rd = p1 - p0
     se = math.sqrt(p1 * (1-p1) / len(by_nce[1]) + p0 * (1-p0) / len(by_nce[0]))
     z = rd / se if se else None
-    p_value = math.erfc(abs(z)/math.sqrt(2)) if z is not None else None
+    # A degenerate unpooled Wald SE cannot turn perfect separation into a clean card.
+    p_value = math.erfc(abs(z)/math.sqrt(2)) if z is not None else (0.0 if rd else 1.0)
     nce_alert = bool(p_value is not None and p_value <= alpha and abs(rd) > max_rd)
 
     era_table = []
@@ -159,6 +174,15 @@ def analyze_nce_era_guard(payload: dict) -> dict:
             }
         era_table.append({"era": era, "cells": cells, "small_cell_masked": sparse,
                           "label": "稀疏无结论" if sparse else "descriptive_only"})
+    any_sparse = any(item["small_cell_masked"] for item in era_table)
+    if any_sparse:
+        # Complementary suppression covers every era and every aggregate that could
+        # invert a sparse cell through subtraction or the NCE RD/SE equations.
+        for item in era_table:
+            item["small_cell_masked"] = True
+            item["label"] = "稀疏无结论"
+            for cell in item["cells"].values():
+                cell.update(n="<5 masked", events="<5 masked", risk=None)
     hc = _risk(by_era_arm["historical"][0], "outcome")
     cc = _risk(by_era_arm["concurrent"][0], "outcome")
     ct = _risk(by_era_arm["concurrent"][1], "outcome")
@@ -170,28 +194,36 @@ def analyze_nce_era_guard(payload: dict) -> dict:
         subset = by_arm[arm]
         delays = [r["detection_delay_days"] for r in subset if "detection_delay_days" in r]
         assessment["treated" if arm else "control"] = {
-            "n": len(subset), "assessment_rate_per_day": sum(1/r["visit_interval_days"] for r in subset)/len(subset),
+            "n": len(subset), "assessment_rate_per_day": _finite_exp(_log_assessment_rate(subset)),
             "mean_detection_delay_days": sum(delays)/len(delays) if delays else None,
             "true_risk": _risk(subset, "true_outcome") if all("true_outcome" in r for r in subset) else None,
             "visit_detected_risk": _risk(subset, "visit_detected_outcome") if all("visit_detected_outcome" in r for r in subset) else None,
         }
     control, treated = assessment["control"], assessment["treated"]
-    ratio = round(treated["assessment_rate_per_day"]/control["assessment_rate_per_day"], 12)
-    vrr_alert = max(ratio, 1/ratio) > max_vrr
+    log_ratio = _log_assessment_rate(by_arm[1]) - _log_assessment_rate(by_arm[0])
+    raw_ratio = _finite_exp(log_ratio)
+    ratio = round(raw_ratio, 12) if raw_ratio is not None and 1e-12 <= raw_ratio <= 1e12 else raw_ratio
+    vrr_alert = abs(log_ratio) > math.log(max_vrr)
     true_rd = (treated["true_risk"]-control["true_risk"] if treated["true_risk"] is not None and control["true_risk"] is not None else None)
     detected_rd = (treated["visit_detected_risk"]-control["visit_detected_risk"] if treated["visit_detected_risk"] is not None and control["visit_detected_risk"] is not None else None)
     any_alert = nce_alert or vrr_alert
     return {
         "status": "diagnostic_alert" if any_alert else "no_alert", "project_mode": "synthetic_only",
-        "n": len(clean), "ipd_used": False, "diagnostic_only": True, "causal_effect_adjustment_applied": False,
-        "nce_association": {"rd_nce": rd, "standard_error": se, "z_statistic": z, "p_value": p_value,
-                            "nce_exposed_n": len(by_nce[1]), "nce_unexposed_n": len(by_nce[0]),
+        "n": "<5 masked" if any_sparse else len(clean), "ipd_used": False, "diagnostic_only": True, "causal_effect_adjustment_applied": False,
+        "small_cell_masked": any_sparse,
+        "nce_association": {"rd_nce": None if any_sparse else rd, "standard_error": None if any_sparse else se,
+                            "z_statistic": None if any_sparse else z, "p_value": None if any_sparse else p_value,
+                            "nce_exposed_n": None if any_sparse else len(by_nce[1]),
+                            "nce_unexposed_n": None if any_sparse else len(by_nce[0]),
                             "residual_confounding_alert": nce_alert},
         "calendar_era": {"strata": era_table, "naive_historical_rr": historical_rr,
                          "concurrent_rr": concurrent_rr, "causal_interpretation_allowed": False},
-        "assessment": {"arms": assessment, "visit_rate_ratio": ratio,
-                       "true_risk_difference": true_rd, "visit_detected_risk_difference": detected_rd,
-                       "detection_bias_difference": detected_rd-true_rd if true_rd is not None and detected_rd is not None else None,
+        "assessment": {"arms": ({arm: {key: ("<5 masked" if key == "n" else None) for key in values}
+                                  for arm, values in assessment.items()} if any_sparse else assessment),
+                       "visit_rate_ratio": None if any_sparse else ratio,
+                       "true_risk_difference": None if any_sparse else true_rd,
+                       "visit_detected_risk_difference": None if any_sparse else detected_rd,
+                       "detection_bias_difference": None if any_sparse else (detected_rd-true_rd if true_rd is not None and detected_rd is not None else None),
                        "visit_rate_alert": vrr_alert},
         "alert": any_alert, "alert_codes": [code for code, on in
             (("NCE_RESIDUAL_CONFOUNDING_ALERT", nce_alert), ("VISIT_RATE_ASYMMETRY_ALERT", vrr_alert)) if on],
@@ -212,5 +244,4 @@ def merge_nce_era_receipt(report: dict, receipt: dict | None) -> dict:
         report["nce_era_alert_preserved"] = True
         report["consistency_conclusion_allowed"] = False
         report["benchmark_badges_enabled"] = False
-        report["overall_validity_flag"] = "high_residual_bias_risk"
     return report

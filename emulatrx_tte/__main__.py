@@ -421,8 +421,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         synth_only = is_synthetic_instance_only()
         if args.command == "nce-era-guard":
-            from .nce_era_guard import NceEraError, analyze_nce_era_guard
+            from .nce_era_guard import NceEraError, analyze_nce_era_guard, assert_nce_era_enabled
             try:
+                assert_nce_era_enabled()
                 _, request = read_strict_json(args.input, max_bytes=16 * 1024 * 1024)
                 result = analyze_nce_era_guard(request)
                 if args.out.exists():

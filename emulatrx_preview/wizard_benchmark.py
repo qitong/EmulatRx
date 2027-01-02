@@ -482,8 +482,6 @@ def _has_red_nco_alert(report: object) -> bool:
         return True
     if report.get("window_level_residual_confounding_alert") or report.get("negative_control_any_alert"):
         return True
-    if report.get("overall_validity_flag") == "high_residual_bias_risk":
-        return True
     return bool(_extract_red_window_alerts(report))
 
 
@@ -803,10 +801,13 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
 
 def execute_rest_nce_era_guard(payload: dict, runner) -> dict:
     """Run the same pure-synthetic aggregate engine used by CLI and MCP."""
-    from emulatrx_tte.nce_era_guard import NceEraError, analyze_nce_era_guard
+    from emulatrx_tte.nce_era_guard import NceEraError, analyze_nce_era_guard, assert_nce_era_enabled
 
+    assert_nce_era_enabled()
     if not isinstance(payload, dict):
         raise NceEraError("NCE_ERA_PROTOCOL_REQUIRED", "JSON object required")
+    if payload.get("project_mode") != "synthetic_only" or "user_cohort" in payload:
+        raise NceEraError("NCE_ERA_SYNTHETIC_ONLY", "Only synthetic_only input is allowed")
     run_id = payload.get("run_id")
     if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
         raise NceEraError("NCE_ERA_RUN_INVALID", "run_id must be a nonempty string")
