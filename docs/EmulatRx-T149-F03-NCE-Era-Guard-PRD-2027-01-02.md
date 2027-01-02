@@ -11,7 +11,7 @@
 - Issue：[`qitong/EmulatRx#73`](https://github.com/qitong/EmulatRx/issues/73)。本 Draft 仅供评审，不进入发布。
 - 共用引擎 `emulatrx_tte/nce_era_guard.py`；CLI `nce-era-guard --input --out`、REST `POST /api/v1/tte/nce-era-guard`、MCP `analyze_synthetic_nce_era_guard` 和 Step-5 独立抽屉使用同一计算。契约为 `schemas/tte-nce-era-v1.schema.json`。
 - 请求只接受 `project_mode=synthetic_only` 和每行 `SYN-*` 主体 ID；既有 `user_cohort` 或非合成运行被拒绝。任何未批准的请求、协议或行字段均拒绝，聚合结果不含主体 ID。
-- 绑定 `run_id` 时，行主体 ID 集必须与服务端锁定的 `screen/eligible_cohort.csv` 完全一致；收据只记录源运行 ID 和队列 SHA-256，不回传主体清单。
+- 绑定 `run_id` 时，行主体 ID 集、治疗臂和主事件标记必须与服务端锁定的 `screen/eligible_cohort.csv` 完全一致；收据只记录源运行 ID 和队列 SHA-256，不回传主体清单。
 - 协议必填：`t0_day`、严格早于 `t0` 的 `nce_window`、有意义的 `nce_exclusion_rationale`，以及显式 `nce_alpha`、`max_abs_nce_rd`、`max_visit_rate_ratio`。软件不提供临床阈值默认值。
 - 每行必填二元 NCE、结局、治疗、真实结局和按访视检出结局，以及年代和正访视间隔；NCE=1 必须有窗内暴露日，检出事件必须有非负发现延迟。无同期治疗和对照重叠时报 `NCE_ERA_POSITIVITY_COLLINEAR`，退出码 3 / REST 409，并附两臂人数诊断。
 - 校验错误返回机器码、退出码 2 / REST 422；非合成返回 403，跨源请求返回 403。`EMULATRX_ENABLE_NCE_ERA_GUARD=0` 使所有新入口退出码 2 / REST 503，原 NCO 和 benchmark 继续可用。

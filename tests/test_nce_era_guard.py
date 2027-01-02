@@ -183,7 +183,12 @@ class NceEraGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "screen").mkdir()
-            (root / "screen" / "eligible_cohort.csv").write_text("synthetic_case_id\nSYN-OTHER\n")
+            base = example_c()
+            lines = ["synthetic_case_id,treatment_idx,event_code"]
+            for i, row in enumerate(base["rows"]):
+                arm = 1 - row["treatment"] if i == 0 else row["treatment"]
+                lines.append(f"{row['subject_id']},{arm},{row['outcome']}")
+            (root / "screen" / "eligible_cohort.csv").write_text("\n".join(lines) + "\n")
 
             class LockedRun:
                 def get(self, _run_id):
@@ -195,7 +200,7 @@ class NceEraGuardTests(unittest.TestCase):
                 def _assert_run_artifact_contained(self, _root, path):
                     return path
 
-            payload = example_c()
+            payload = base
             payload["run_id"] = "a" * 32
             with self.assertRaises(NceEraError) as cm:
                 execute_rest_nce_era_guard(payload, LockedRun())

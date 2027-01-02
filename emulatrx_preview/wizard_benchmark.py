@@ -824,14 +824,28 @@ def execute_rest_nce_era_guard(payload: dict, runner) -> dict:
                 id_col = next((name for name in ("synthetic_case_id", "subject_id") if name in (reader.fieldnames or [])), None)
                 if id_col is None:
                     raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has no synthetic subject ID column")
-                expected_ids = [str(row[id_col]) for row in reader]
+                if not {"treatment_idx", "event_code"}.issubset(reader.fieldnames or []):
+                    raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run lacks treatment/outcome roles")
+                expected_roles = {}
+                for row in reader:
+                    try:
+                        arm = int(row["treatment_idx"])
+                        event = int(row["event_code"])
+                    except (TypeError, ValueError) as exc:
+                        raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has invalid roles") from exc
+                    if arm not in (0, 1) or event < 0:
+                        raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run has invalid treatment/outcome roles")
+                    expected_roles[str(row[id_col])] = (arm, int(event == 1))
         except (OSError, csv.Error, ContractError) as exc:
             raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Locked run cohort is unavailable") from exc
         supplied_rows = payload.get("rows")
         supplied_ids = ([row.get("subject_id") for row in supplied_rows]
                         if isinstance(supplied_rows, list) and all(isinstance(row, dict) for row in supplied_rows) else [])
-        if len(expected_ids) != len(supplied_ids) or set(expected_ids) != set(supplied_ids):
+        if len(expected_roles) != len(supplied_ids) or set(expected_roles) != set(supplied_ids):
             raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "SYN-* rows must exactly match locked run subjects")
+        if any((row.get("treatment"), row.get("outcome")) != expected_roles[row["subject_id"]]
+               for row in supplied_rows):
+            raise NceEraError("NCE_ERA_RUN_COHORT_MISMATCH", "Treatment/outcome roles must match locked run")
     receipt = analyze_nce_era_guard(payload)
     if run_id:
         receipt["source_run_id"] = run_id
