@@ -162,7 +162,12 @@ def analyze_nce_era_guard(payload: dict) -> dict:
     for era in ("historical", "concurrent"):
         arm_rows = by_era_arm[era]
         present = [arm for arm in (0, 1) if arm_rows[arm]]
-        sparse = any(sum(r["outcome"] for r in arm_rows[arm]) < 5 for arm in present)
+        sparse = any(
+            len(arm_rows[arm]) < 5
+            or sum(r["outcome"] for r in arm_rows[arm]) < 5
+            or len(arm_rows[arm]) - sum(r["outcome"] for r in arm_rows[arm]) < 5
+            for arm in present
+        )
         cells = {}
         for arm in (0, 1):
             subset = arm_rows[arm]
@@ -174,7 +179,12 @@ def analyze_nce_era_guard(payload: dict) -> dict:
             }
         era_table.append({"era": era, "cells": cells, "small_cell_masked": sparse,
                           "label": "稀疏无结论" if sparse else "descriptive_only"})
-    any_sparse = any(item["small_cell_masked"] for item in era_table)
+    nce_exposed_events = sum(row["outcome"] for row in by_nce[1])
+    nce_unexposed_events = sum(row["outcome"] for row in by_nce[0])
+    nce_cells = (len(by_nce[1]), len(by_nce[0]), nce_exposed_events,
+                 len(by_nce[1]) - nce_exposed_events, nce_unexposed_events,
+                 len(by_nce[0]) - nce_unexposed_events)
+    any_sparse = any(item["small_cell_masked"] for item in era_table) or any(0 < value < 5 for value in nce_cells)
     if any_sparse:
         # Complementary suppression covers every era and every aggregate that could
         # invert a sparse cell through subtraction or the NCE RD/SE equations.

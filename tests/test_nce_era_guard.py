@@ -147,6 +147,70 @@ class NceEraGuardTests(unittest.TestCase):
         self.assertIsNone(receipt["assessment"]["true_risk_difference"])
         self.assertIsNone(receipt["assessment"]["visit_detected_risk_difference"])
 
+    def test_syn_nce_02_small_nonevent_complement_and_nce_margin_mask(self):
+        payload = example_c()
+        for row in payload["rows"]:
+            if row["calendar_era"] == "concurrent":
+                row["outcome"] = int(int(row["subject_id"].rsplit("-", 1)[1]) % 100 <
+                                     (19 if row["treatment"] == 0 else 18))
+        # Keep only 20 subjects in each concurrent arm: 19/20 and 18/20.
+        payload["rows"] = [row for row in payload["rows"] if row["calendar_era"] == "historical" or
+                           int(row["subject_id"].rsplit("-", 1)[1]) % 100 < 20]
+        complement = analyze_nce_era_guard(payload)
+        self.assertTrue(complement["small_cell_masked"])
+        self.assertEqual(complement["n"], "<5 masked")
+        self.assertTrue(all(cell["events"] == "<5 masked" and cell["n"] == "<5 masked"
+                            for era in complement["calendar_era"]["strata"] for cell in era["cells"].values()))
+        self.assertIsNone(complement["nce_association"]["rd_nce"])
+        payload = example_c()
+        for row in payload["rows"]:
+            row["nce"] = 0
+            row.pop("nce_exposure_day", None)
+        for row in payload["rows"][:3]:
+            row["nce"] = 1
+            row["nce_exposure_day"] = -30
+        margin = analyze_nce_era_guard(payload)
+        self.assertTrue(margin["small_cell_masked"])
+        self.assertEqual(margin["n"], "<5 masked")
+        self.assertIsNone(margin["nce_association"]["nce_exposed_n"])
+        self.assertIsNone(margin["nce_association"]["nce_unexposed_n"])
+        self.assertIsNone(margin["nce_association"]["rd_nce"])
+        self.assertIsNone(margin["nce_association"]["standard_error"])
+        self.assertTrue(all(cell["events"] == "<5 masked" and cell["n"] == "<5 masked"
+                            for era in margin["calendar_era"]["strata"] for cell in era["cells"].values()))
+        self.assertTrue(all(arm["n"] == "<5 masked" and arm["true_risk"] is None
+                            for arm in margin["assessment"]["arms"].values()))
+
+    def test_syn_nce_03_dossier_nce_and_nco_banners_are_independent(self):
+        from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
+        red_nce = analyze_nce_era_guard(example_c())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            protocol = json.loads((ROOT / "examples/tte_preview_v1.json").read_text())
+            (root / "normalized_protocol.json").write_text(json.dumps(protocol))
+            (root / "status.json").write_text(json.dumps({
+                "state": "completed", "kind": "synthetic_tte", "project_mode": "synthetic_only"}))
+            (root / "nce_era_guard.json").write_text(json.dumps(red_nce))
+            clean_nco = {"residual_confounding_alert": False}
+            benchmark = {"status": "benchmarked", "ipd_used": False, "negative_control": clean_nco,
+                         "negative_control_any_alert": False, "overall_validity_flag": "high_residual_bias_risk",
+                         "consistency_conclusion_allowed": True}
+            (root / "benchmark_result.json").write_text(json.dumps(benchmark))
+            only_nce = render_executive_dossier_from_run_dir(root)
+            html = only_nce["html"]
+            self.assertFalse(only_nce["nco_alert"])
+            self.assertIn('data-banner="nce-era-diagnostic-alert"', html)
+            self.assertNotIn('data-banner="negative-control-bias-alert"', html)
+            self.assertNotIn("NEGATIVE_CONTROL_BIAS_DETECTED", html)
+            self.assertNotIn('class="badge badge-proximity"', html)
+            self.assertIn('class="badge badge-revoked"', html)
+            benchmark["negative_control"] = {"residual_confounding_alert": True}
+            (root / "benchmark_result.json").write_text(json.dumps(benchmark))
+            both = render_executive_dossier_from_run_dir(root)
+            self.assertTrue(both["nco_alert"])
+            self.assertIn('data-banner="negative-control-bias-alert"', both["html"])
+            self.assertIn('data-banner="nce-era-diagnostic-alert"', both["html"])
+
     def test_syn_nce_03_perfect_separation_and_extreme_visit_ratio(self):
         payload = example_c()
         for row in payload["rows"]:

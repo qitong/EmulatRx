@@ -534,18 +534,9 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     )
     window_alerts = _extract_nco_window_alerts(benchmark_result)
     window_red = bool(benchmark_result.get("window_level_residual_confounding_alert") is True or window_alerts)
-    nce_receipt = benchmark_result.get("nce_era_guard")
-    nce_red = bool(isinstance(nce_receipt, dict) and nce_receipt.get("alert"))
-    is_alert = bool(
-        full_period_red
-        or window_red
-        or nce_red
-        or benchmark_result.get("overall_validity_flag") == "high_residual_bias_risk"
-    )
+    is_alert = bool(full_period_red or window_red)
     if not is_alert:
         return False, ""
-    if nce_red and not full_period_red and not window_red:
-        return True, "独立 NCE/年代/访视频次诊断检出偏倚风险；正向一致性徽章已置灰。该诊断不自动校正治疗效应。"
     if full_period_red:
         msg = _pick_scalar_text(
             (nco.get("message_zh"), "benchmark_result.negative_control.message_zh"),
@@ -575,6 +566,16 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
         "本运行存在已保留的残余未测混杂红灯告警（NEGATIVE_CONTROL_BIAS_DETECTED），"
         "正向一致性结论已按失败关闭原则强制撤销并置灰。"
     )
+
+
+def _detect_nce_era_alert(benchmark_result: dict | None) -> tuple[bool, str]:
+    """Keep the pre-baseline NCE diagnostic separate from NCO evidence."""
+    if not isinstance(benchmark_result, dict):
+        return False, ""
+    receipt = benchmark_result.get("nce_era_guard")
+    if not isinstance(receipt, dict) or receipt.get("alert") is not True:
+        return False, ""
+    return True, "独立 NCE/年代/访视频次诊断检出偏倚风险；正向一致性徽章已置灰，该诊断不自动扣减或校正治疗效应。"
 
 
 def _render_love_plot_svg(
@@ -1235,7 +1236,7 @@ def _render_chapter3_benchmark_html(
         )
     else:
         verdict_badge = (
-            '<span class="badge badge-revoked">统计汇总结论已撤销/置灰（存在阴性对照残余混杂告警、偏离或门禁阻断）</span>'
+            '<span class="badge badge-revoked">统计汇总结论已撤销/置灰（存在 NCO/NCE 诊断告警、偏离或门禁阻断）</span>'
         )
 
     guard_banner = f"""
@@ -1723,6 +1724,7 @@ def render_executive_dossier(
     if isinstance(benchmark_result, dict):
         benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result)
     nco_alert, nco_alert_msg = _detect_nco_alert(benchmark_result)
+    nce_alert, nce_alert_msg = _detect_nce_era_alert(benchmark_result)
 
     if code_commit is None or code_dirty is None:
         resolved_commit, resolved_dirty = code_provenance()
@@ -1768,6 +1770,14 @@ def render_executive_dossier(
             "<strong>🚨 阴性对照检出显著残余未测混杂警示（NEGATIVE_CONTROL_BIAS_DETECTED）</strong>"
             f"<p>{_esc(nco_alert_msg)}</p>"
             "<p class=\"small-code\">安全处置：任何正向对标汇总结论已强制撤销并置灰，严禁将第二章主分析数字解读为有效因果效应。</p>"
+            "</section>"
+        )
+    if nce_alert:
+        top_banners.append(
+            '<section class="red-alert-banner red-nce-era-banner" role="alert" data-banner="nce-era-diagnostic-alert">'
+            "<strong>🚨 NCE / 年代 / 访视频次诊断告警</strong>"
+            f"<p>{_esc(nce_alert_msg)}</p>"
+            "<p class=\"small-code\">安全处置：正向一致性徽章已撤销并置灰；诊断结果不自动调整治疗效应。</p>"
             "</section>"
         )
 
@@ -1859,11 +1869,11 @@ def render_executive_dossier(
             assert_no_row_level_data(subgroup_hte)
             svg = render_subgroup_svg(subgroup_hte)
             gray = (
-                '<p class="small-muted">阴性对照结局提示残余混杂：阳性亚组方向一致性解读已置灰。</p>'
-                if nco_alert else ""
+                '<p class="small-muted">阴性对照或 NCE/Era 诊断提示偏倚风险：阳性亚组方向一致性解读已置灰。</p>'
+                if (nco_alert or nce_alert) else ""
             )
-            subgroup_cls = "blocked-panel" if nco_alert else "subcard"
-            revoked = '<span class="badge badge-revoked">阴性对照红灯：亚组阳性解读已撤销</span>' if nco_alert else ""
+            subgroup_cls = "blocked-panel" if (nco_alert or nce_alert) else "subcard"
+            revoked = '<span class="badge badge-revoked">诊断红灯：亚组阳性解读已撤销</span>' if (nco_alert or nce_alert) else ""
             subgroup_html = (
                 '<section id="subgroup-hte"><h2 class="chapter-title">预设亚组效应异质性（HTE）森林图与层内均衡体检</h2>'
                 f'{revoked}<div class="{subgroup_cls}" style="overflow:auto">{svg}</div>{gray}<p>{_esc(DISCLAIMER)}</p></section>'
@@ -1873,7 +1883,7 @@ def render_executive_dossier(
     chapter3_html = _render_chapter3_benchmark_html(
         benchmark_result,
         gate_passed=gate_passed,
-        nco_alert=nco_alert,
+        nco_alert=nco_alert or nce_alert,
     )
 
     # Chapter 4
