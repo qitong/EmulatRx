@@ -354,9 +354,21 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 
 第 5 步 REST `POST /api/v1/tte/benchmark` 或 MCP `benchmark_rct_and_negative_control` 的已锁定 `run_id` 若指定 NCO，须显式提交 NCO 时间列、`negative_control_t0_day: 0` 及 1–4 个 `{label,start_day,end_day}` 闭区间；无默认窗口。服务端用运行的标准化方案锁定主结局 `[地标+1, 最长随访终点]`，拒绝缺窗、非正时间、窗口重叠/越期、t0 冲突与角色覆盖，REST HTTP 400 / MCP 工具错误含原因码且失败请求零新产物。页面卡片 C 和离线 `clinician_executive_dossier.html` 独立显示 `[1,14]`、`[15,90]` 等预设窗口的加权聚合诊断，以及治疗/NCO/时间角色、t0、主窗口和稳定运行 SHA-256 收据；边界 14/15 日各归所属窗。任一臂事件 `<5` 沿用稀疏无结论。窗口与主结局不完全相同即写明“时间窗不可比，不宜直接外推至主结局全随访期”，并抑制正向一致性徽章；匹配且未告警仍不证明无未测残余偏倚。原全期或任一窗口的 NCO 红灯保持最高优先级，切窗不能消除。详见 [NCO-TIME PRD / Feature List](EmulatRx-NCO-Time-Windows-PRD-Feature-List-2026-12-25.md)；验收 `SYN-NCO-TIME-01..03`。
 
-## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（同步至 `main@b50574c5`）
+## EmulatRx-T149-F02 · 纯合成目标人群外推可迁移性加权（IOSW / OR / DR）与源–目标正性重叠门禁
 
-下表以 `origin/main@b50574c5` 与本 PR 融合后的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **28 个规范工具、6 个兼容别名、34 个工具、11 项只读资源**。
+仅完全合成（`synthetic_only`；源 `SYN-S1-*`、目标 `SYN-S0-*`）与 $t_0$ 前效应修饰协变量（`assessed_day_offset <= 0`）。协议必须显式声明 `min_ess_transport`、`max_transport_weight` 与 `target_sampling_design`（零软件默认门禁）。存在任意零重叠目标亚群（含源样本 `source_n=0`、缺治疗臂参照或连续变量越界）或 `ESS_transport` / 权重越界时强制 `exit 3`（`TRANSPORT_POSITIVITY_VIOLATION` / `TRANSPORT_ESS_OR_WEIGHT_BLOCKED`），逐条列出缺少参照的目标人群，严禁自动裁切且零外推点估计输出；重叠与门禁通过后并排展示原源样本 ATE/RD 与 **IOSW + OR + DR** 三估计及 95% Bootstrap 区间。`target_sampling_design="unknown"` 强制隐藏“目标总体 ATE”标签而仅显示“两合成样本重加权对比”。报告置顶双层可交换性红框警示。详见 [F02 PRD](EmulatRx-T149-F02-Transportability-IOSW-PRD-2027-01-02.md)。
+
+| 入口 | 命令、路由或资源 | 失败关闭 |
+| --- | --- | --- |
+| CLI | `validate-transportability-protocol --protocol <json>`；`synth-transportability --protocol <json> --out <new-dir>`；`transportability`（别名 `transport-iosw`）`--protocol <json> --out <new-dir> [--source-cohort <csv> --target-cohort <csv>]` | 静态错误/非合成/post-$t_0$/缺门禁/`OUTPUT_EXISTS` → `exit 2` 零写盘；零重叠或 ESS/权重门禁 → `exit 3` 仅诊断与红灯报告。 |
+| REST / Web | `POST /api/v1/tte/transportability/run-synthetic`（强制 `_check_same_origin` 跨源 `403 ORIGIN_MISMATCH`）；通用报告、总报告、工件与 Scope-A 清单（零逐行数据导出） | 非合成 `403`；非法协议/post-$t_0$/缺门禁/逐行键 `422`；门禁阻断 `409`；回滚关闭 `503`。 |
+| HTTP / stdio MCP | `run_transportability_iosw`；`emulatrx://schemas/tte-transportability-v1` | 与 REST 共用合成边界及 `EMULATRX_ENABLE_TRANSPORTABILITY=0` 独立回滚开关；当前 29 个规范工具、6 个别名、35 个工具、12 项只读资源。 |
+
+`SYN-TRN-01..04` 覆盖算例 B 复现（目标真值 `-0.124`、IOSW `-0.129599`、`ESS_transport=196.327`、OR/DR 一致与重跑 `SHA-256` 恒等）、`unknown` 口径隐藏与 ESS/权重门禁、零重叠反例（`X=2` `target_n=130, source_n=0`）`exit 3` 硬阻断与跨源 CSRF `403`、以及 `EMULATRX_ENABLE_TRANSPORTABILITY=0` 回滚与 CI 零孤儿核验；`tte-foundation` 与 `service` 执行 `tests/test_transportability.py`，`arm64-image` 验证容器 CLI 与工具/资源注册。
+
+## EmulatRx-1221-CONTRACT · 实际注册表与必填输入（同步至 `main@dc43dd1d`）
+
+下表以 `origin/main@dc43dd1d` 与本 PR 融合后的 `emulatrx_tte/__main__.py`、`emulatrx_preview/app.py`、`emulatrx_preview/mcp_tools.py` 为准；HTTP 与 stdio MCP 共用注册函数。功能开关关闭时工具仍在 `tools/list` 中，但调用按下表失败关闭。当前为 **29 个规范工具、6 个兼容别名、35 个工具、12 项只读资源**。
 
 | 模块 | CLI 子命令（必填选项） | REST / MCP（必填字段） | 环境开关与拒绝码 |
 | --- | --- | --- | --- |
@@ -365,10 +377,11 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 | L4 | `validate-ltmle-protocol` (`--protocol`); `synth-ltmle` (`--protocol`, `--out`); `run-ltmle` (`--protocol`, `--cohort`, `--out`) | `POST /api/v1/tte/ltmle/run-synthetic` / `run_ltmle_synthetic` (`protocol`) | `EMULATRX_ENABLE_LTMLE=0` → `LTMLE_DISABLED` |
 | S3 | `validate-misclassification-protocol` (`--protocol`); `run-misclassification-qba` (`--protocol`, `--out`) | `POST /api/v1/tte/misclassification-qba` / `run_outcome_misclassification_qba` (`protocol`) | `EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA=0` → `OUTCOME_MISCLASSIFICATION_QBA_DISABLED`; 已存在 `--out` → `OUTPUT_EXISTS` / `exit 2` |
 | S4 | `validate-exposure-misclassification-protocol` (`--protocol`); `run-exposure-misclassification-qba` (`--protocol`, `--out`) | `POST /api/v1/tte/exposure-misclassification-qba` / `run_exposure_misclassification_qba` (`protocol`) | `EMULATRX_ENABLE_EXPOSURE_MISCLASSIFICATION_QBA=0` → `EXPOSURE_MISCLASSIFICATION_QBA_DISABLED`; 加权表/ESS → HTTP 422 |
+| F02 | `validate-transportability-protocol` (`--protocol`); `synth-transportability` (`--protocol`, `--out`); `transportability` (`--protocol`, `--out`) | `POST /api/v1/tte/transportability/run-synthetic` / `run_transportability_iosw` (`protocol`) | `EMULATRX_ENABLE_TRANSPORTABILITY=0` → `TRANSPORTABILITY_DISABLED`; 零重叠 → `exit 3` `TRANSPORT_POSITIVITY_VIOLATION` |
 | W3 | 无独立 CLI；调用 L2/L3 引擎子命令 | `POST /api/v1/tte/wizard-longitudinal/{method}/run-synthetic` (`protocol`)；无独立 MCP 向导工具 | `EMULATRX_ENABLE_WIZARD_LONGITUDINAL=0` → `WIZARD_LONGITUDINAL_DISABLED`；`raw_records` → `422 ROW_LEVEL_DATA_PROHIBITED`；外部会话 → `403 WIZARD_LONGITUDINAL_SYNTHETIC_ONLY` |
 | W4 | 无独立 CLI/MCP；调用 L4 与 S3 现有引擎 | `POST /api/v1/tte/wizard-longitudinal/ltmle/run-synthetic`、`POST /api/v1/tte/wizard-misclassification/run-synthetic`（均 `protocol`） | W3/L4/S3 各自功能开关独立 503；非合成 403、逐行 422、S3 抽样阻断 409 |
 
-28 个规范 MCP 工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`diagnose_synthetic_design_preflight`、`freeze_synthetic_design`、`run_frozen_synthetic_design`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`run_exposure_misclassification_qba`、`cancel_synthetic_run`、`get_tte_run_status`、`get_tte_artifact_manifest`、`acknowledge_tte_handback`、`get_tte_result_summary`、`analyze_prespecified_subgroup_hte`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。六个兼容别名为 `profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。
+29 个规范 MCP 工具：`parse_research_idea`、`ingest_cohort_session`、`delete_cohort_session`、`search_target_rcts`、`audit_target_rct_alignment`、`draft_tte_protocol`、`render_tte_protocol_document`、`validate_tte_protocol`、`validate_ccw_protocol`、`diagnose_tte_feasibility`、`diagnose_synthetic_design_preflight`、`freeze_synthetic_design`、`run_frozen_synthetic_design`、`run_static_or_landmark_tte`、`run_grace_period_ccw`、`run_sequential_target_trials`、`run_gformula_synthetic`、`run_ltmle_synthetic`、`run_outcome_misclassification_qba`、`run_exposure_misclassification_qba`、`run_transportability_iosw`、`cancel_synthetic_run`、`get_tte_run_status`、`get_tte_artifact_manifest`、`acknowledge_tte_handback`、`get_tte_result_summary`、`analyze_prespecified_subgroup_hte`、`export_tte_artifact`、`benchmark_rct_and_negative_control`。六个兼容别名为 `profile_cohort_session`、`start_user_cohort_tte`、`start_simulated_rct_tte`、`start_synthetic_tte`、`get_tte_run`、`read_tte_artifact`。
 
 `SYN-CONTRACT-01..03` 使用 `tests/test_contract_alignment_1221.py` 核对该清单、两份概览、官方 L2/L3 纵向样例及四作业 CI。
 

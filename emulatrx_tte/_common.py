@@ -489,3 +489,11 @@ def is_ltmle_enabled(env: dict[str, str] | None = None) -> bool:
         return parse_strict_bool_env("EMULATRX_ENABLE_LTMLE", default=True, env=env)
     except RuntimeError as exc:
         raise ContractError("LTMLE_DISABLED", f"LTMLE_DISABLED: {exc}") from exc
+
+
+def is_transportability_enabled(env: dict[str, str] | None = None) -> bool:
+    """Strict, default-on rollback switch for synthetic-only TTE transportability (IOSW/OR/DR)."""
+    try:
+        return parse_strict_bool_env("EMULATRX_ENABLE_TRANSPORTABILITY", default=True, env=env)
+    except RuntimeError as exc:
+        raise ContractError("TRANSPORTABILITY_DISABLED", f"TRANSPORTABILITY_DISABLED: {exc}") from exc

@@ -39,8 +39,29 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
                                         bootstrap_iterations=effective_boots)
 
 
+def register_transportability_tool(mcp, runner) -> None:
+    """Register the synthetic-only target-population transportability (IOSW/OR/DR) MCP tool."""
+
+    @mcp.tool(
+        description=(
+            "Run synthetic-only target-population transportability (IOSW, OR, and DR side-by-side) "
+            "with fail-closed zero-overlap positivity and Kish ESS_transport gates."
+        )
+    )
+    def run_transportability_iosw(
+        protocol: dict,
+        source_cohort_csv: str | None = None,
+        target_cohort_csv: str | None = None,
+    ) -> dict:
+        return runner.run_transportability_iosw(
+            protocol,
+            source_cohort_csv=source_cohort_csv,
+            target_cohort_csv=target_cohort_csv,
+        )
+
+
 def make_stdio_server(runs_dir, *, allow_ingest_dirs=None):
-    """Create the shared stdio MCP registry, including subgroup, sequential, g-formula, and LTMLE tools."""
+    """Create the shared stdio MCP registry, including subgroup, sequential, g-formula, LTMLE, and transportability tools."""
     from mcp.server.fastmcp import FastMCP
     from emulatrx_preview.mcp_tools import register_tools
     from emulatrx_preview.tte_runner import TTERunner

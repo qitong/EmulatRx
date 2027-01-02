@@ -1,0 +1,28 @@
+{
+  "data_mode": "synthetic_only",
+  "study_label": "Example B synthetic binary effect-modifier transportability benchmark",
+  "effect_modifier_covariates": [
+    {
+      "name": "X",
+      "type": "binary",
+      "assessed_day_offset": 0
+    }
+  ],
+  "min_ess_transport": 100,
+  "max_transport_weight": 10.0,
+  "target_sampling_design": "simple_random_sample",
+  "source_treatment_weighting": "none",
+  "outcome_horizon_days": 365,
+  "seed": 20261227,
+  "bootstrap_iterations": 200,
+  "synthetic_fixture": {
+    "preset": "example_b",
+    "n_source": 400,
+    "n_target": 400,
+    "p_x1_source": 0.2,
+    "p_x1_target": 0.7,
+    "delta_x0": -0.04,
+    "delta_x1": -0.16,
+    "baseline_risk": 0.3
+  }
+}

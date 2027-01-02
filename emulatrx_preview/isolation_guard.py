@@ -74,6 +74,7 @@ _ALLOWED_RUN_KINDS = frozenset(
         "ltmle",
         "outcome_misclassification_qba",
         "exposure_misclassification_qba",
+        "transportability_iosw",
     }
 )
 _AGGREGATE_NON_COHORT_CSV_BASENAMES = frozenset(
@@ -624,6 +625,37 @@ def inspect_synthetic_run_dir(
                 _safe_public(json.loads(raw) if name.endswith(".json") else raw)
         except (OSError, UnicodeError, ValueError, ContractError):
             return False, "exposure misclassification artifact failed public-output scan", None
+        return True, "ok", status
+
+    if kind == "transportability_iosw":
+        from emulatrx_tte.transportability import _safe_public
+        manifest, man_err = _read_json_dict(rdir / "run_manifest.json", f"run {rdir.name} run_manifest.json")
+        if man_err or manifest is None or manifest.get("source_mode") != "synthetic_only":
+            return False, man_err or "transportability run manifest is invalid", None
+        common = {"transportability_diagnostics.json", "transportability_report.html"}
+        effects = {"transportability_estimates.json", "transportability_comparison.svg"}
+        expected = common | (effects if state == "completed" else set())
+        permitted = expected | {"run_manifest.json", "status.json"} | sidecars
+        if actual_rel_files - permitted or not expected.issubset(actual_rel_files):
+            return False, "transportability run has unexpected or missing artifacts", None
+        if state == "blocked" and actual_rel_files.intersection(effects):
+            return False, "blocked transportability run exposes effect artifacts", None
+        if not isinstance(manifest.get("output_sha256"), dict):
+            return False, "transportability manifest lacks hash map", None
+        ok_sha, sha_err = _verify_sha_map_against_files(
+            rdir,
+            manifest["output_sha256"],
+            actual_rel_files,
+            exempt_meta_files=frozenset({"status.json", "run_manifest.json"}) | sidecars,
+        )
+        if not ok_sha:
+            return False, sha_err, None
+        try:
+            for name in expected:
+                raw = (rdir / name).read_text(encoding="utf-8")
+                _safe_public(json.loads(raw) if name.endswith(".json") else raw)
+        except (OSError, UnicodeError, ValueError, ContractError):
+            return False, "transportability artifact failed public-output scan", None
         return True, "ok", status
 
     if kind == "grace_period_ccw":

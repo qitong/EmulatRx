@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://emulatrx.local/schemas/tte-transportability-v1.schema.json",
+  "title": "Synthetic-only TTE target-population transportability (IOSW / OR / DR) protocol",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "data_mode",
+    "effect_modifier_covariates",
+    "min_ess_transport",
+    "max_transport_weight",
+    "target_sampling_design",
+    "source_treatment_weighting",
+    "outcome_horizon_days",
+    "seed",
+    "bootstrap_iterations"
+  ],
+  "properties": {
+    "data_mode": {
+      "const": "synthetic_only"
+    },
+    "study_label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "effect_modifier_covariates": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "type", "assessed_day_offset"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "maxLength": 64
+          },
+          "type": {
+            "enum": ["binary", "categorical", "continuous"]
+          },
+          "assessed_day_offset": {
+            "type": "number",
+            "maximum": 0
+          }
+        }
+      }
+    },
+    "min_ess_transport": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "max_transport_weight": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "target_sampling_design": {
+      "enum": [
+        "nested_census",
+        "known_probability_sample",
+        "simple_random_sample",
+        "unknown"
+      ]
+    },
+    "source_treatment_weighting": {
+      "enum": ["none", "iptw"]
+    },
+    "outcome_horizon_days": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "bootstrap_iterations": {
+      "type": "integer",
+      "minimum": 20,
+      "maximum": 2000
+    },
+    "synthetic_fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset"],
+      "properties": {
+        "preset": {
+          "enum": ["example_b", "zero_overlap_x2", "observational_confounded"]
+        },
+        "n_source": {
+          "type": "integer",
+          "minimum": 40,
+          "maximum": 10000
+        },
+        "n_target": {
+          "type": "integer",
+          "minimum": 40,
+          "maximum": 10000
+        },
+        "p_x1_source": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "p_x1_target": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "delta_x0": {
+          "type": "number",
+          "minimum": -0.5,
+          "maximum": 0.5
+        },
+        "delta_x1": {
+          "type": "number",
+          "minimum": -0.5,
+          "maximum": 0.5
+        },
+        "baseline_risk": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        }
+      }
+    }
+  }
+}

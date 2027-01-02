@@ -6,10 +6,12 @@ import sys
 
 from .__main__ import main
 from .tipping_point import tipping_contour_command
+from .transportability import transportability_command
 
 __all__ = [
     "main",
     "tipping_contour_command",
+    "transportability_command",
 ]
 
 if __name__ == "__main__":
