@@ -334,19 +334,53 @@ def has_binary_complete_separation_lp(X, y, *, w=None, probs=None, margin_tol: f
     if p == 0 or not np.all(np.isfinite(Z)):
         return False
 
-    # Exact mathematical upper bound: for any feasible (w, b, m) with ||w||_inf <= 1 and
-    # strictly interior probs in (0, 1)^n, m <= (||g_Z||_1 + p*|g_b|) / sum(w_i * |p_i - y_i|).
+    # Exact dual LP non-separation upper bound: for ANY strictly interior probs in (0, 1)^n
+    # and any feasible separating hyperplane (w, b, m) with ||w||_inf <= 1, weak duality gives
+    # m <= (||Z^T (w_obs * (p - y))||_1 + p*|sum(w_obs * (p - y))|) / sum(w_obs * |p - y|).
     if probs is not None:
-        p_arr = np.asarray(probs, dtype=np.float64)
-        if p_arr.shape == (n,) and np.all(np.isfinite(p_arr)) and np.all((p_arr > 0.0) & (p_arr < 1.0)):
-            resid = w_arr * (p_arr - y_arr)
+        from scipy.special import expit
+
+        def _binary_dual_upper_bound(p_vec) -> float:
+            if not (np.all(np.isfinite(p_vec)) and np.all((p_vec > 0.0) & (p_vec < 1.0))):
+                return float("inf")
+            resid = w_arr * (p_vec - y_arr)
             denom = float(np.sum(np.abs(resid)))
-            if denom > 0.0 and math.isfinite(denom):
-                g_z = Z.T @ resid
-                g_b = abs(float(np.sum(resid))) if has_intercept else 0.0
-                m_upper = (float(np.sum(np.abs(g_z))) + float(p) * g_b) / denom
-                if math.isfinite(m_upper) and m_upper < 0.5 * margin_tol:
-                    return False
+            if denom <= 0.0 or not math.isfinite(denom):
+                return float("inf")
+            g_z = Z.T @ resid
+            g_b = abs(float(np.sum(resid))) if has_intercept else 0.0
+            val = (float(np.sum(np.abs(g_z))) + float(p) * g_b) / denom
+            return val if math.isfinite(val) else float("inf")
+
+        p_arr = np.asarray(probs, dtype=np.float64)
+        if p_arr.shape == (n,):
+            m_upper = _binary_dual_upper_bound(p_arr)
+            if m_upper < 0.5 * margin_tol:
+                return False
+            # Read-only Newton tightening of the dual probability vector (never mutates caller beta):
+            # removes ridge/ULP gradient residuals on healthy interior fits so weak duality proves
+            # non-separation in O(n*p^2) without invoking HiGHS LP.
+            if m_upper < 0.05 and np.all((p_arr > 1e-12) & (p_arr < 1.0 - 1e-12)):
+                Z_aug = np.column_stack([Z, np.ones(n, dtype=np.float64)]) if has_intercept else Z
+                eta = np.log(p_arr / (1.0 - p_arr))
+                pv = p_arr
+                for _ in range(4):
+                    resid = w_arr * (pv - y_arr)
+                    wt = w_arr * pv * (1.0 - pv)
+                    g = Z_aug.T @ resid
+                    H = (Z_aug * wt[:, None]).T @ Z_aug
+                    try:
+                        step, *_ = np.linalg.lstsq(H, g, rcond=1e-12)
+                    except np.linalg.LinAlgError:
+                        break
+                    if not np.all(np.isfinite(step)):
+                        break
+                    eta = eta - Z_aug @ step
+                    if not np.all(np.isfinite(eta)) or float(np.max(np.abs(eta))) > 30.0:
+                        break
+                    pv = expit(eta)
+                    if _binary_dual_upper_bound(pv) < 0.5 * margin_tol:
+                        return False
 
     signs = 2.0 * y_arr - 1.0
     n_vars = p + (1 if has_intercept else 0) + 1
