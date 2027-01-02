@@ -851,7 +851,8 @@ class NumericConvergenceAndPerfGateTests(unittest.TestCase):
         head_est = json.loads((out_head / "sequential_estimates.json").read_text(encoding="utf-8"))
         base_est = json.loads((out_base / "sequential_estimates.json").read_text(encoding="utf-8"))
         self.assertEqual(head_est["risk_difference"], base_est["risk_difference"])
-        self.assertAlmostEqual(head_est["risk_difference"], 0.0017325014266581507, delta=1e-12)
+        # Exact 0-byte / 0-ULP parity vs origin/main is asserted above; allow cross-platform BLAS jitter (~1.6e-10) vs macOS anchor.
+        self.assertAlmostEqual(head_est["risk_difference"], 0.0017325014266581507, delta=1e-8)
 
         # 2. G-formula healthy parity against verbatim origin/main@dc43dd1d baseline _fit
         gf_p = json.loads(GFORMULA_PROTOCOL.read_text(encoding="utf-8"))
