@@ -7,6 +7,7 @@ for ``run_id``-anchored study-level benchmarking (``ipd_used=false``; zero patie
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -26,7 +27,12 @@ from emulatrx_tte.benchmarking import (
 )
 from emulatrx_tte.cohort_ingest import read_tabular_cohort_bytes
 from .mcp_tools import benchmark_from_payload, load_run_weights
-from .nco_time import evaluate_prespecified_nco_windows, validate_prespecified_nco_time_request
+from .nco_time import (
+    evaluate_prespecified_nco_windows,
+    sanitize_nco_report_small_cells,
+    sanitize_nco_small_cells,
+    validate_prespecified_nco_time_request,
+)
 
 
 _FORBIDDEN_IPD_KEYS_LOWER = frozenset(
@@ -433,6 +439,187 @@ def _lock_persisted_run_roles_on_cohort(
     return enriched, locked_treatment_col, locked_outcome_col, locked_weight_col
 
 
+def _extract_red_window_alerts(report: dict) -> list[dict]:
+    alerts = report.get("negative_control_window_alerts")
+    if isinstance(alerts, list) and alerts:
+        return [dict(item) for item in alerts if isinstance(item, dict)]
+    windows = report.get("negative_control_windows")
+    if not isinstance(windows, list):
+        return []
+    extracted: list[dict] = []
+    for item in windows:
+        if not isinstance(item, dict):
+            continue
+        diag = item.get("diagnostic")
+        win = item.get("window")
+        rset = item.get("risk_set") if isinstance(item.get("risk_set"), dict) else {}
+        if isinstance(diag, dict) and diag.get("residual_confounding_alert"):
+            extracted.append(
+                {
+                    "label": win.get("label") if isinstance(win, dict) else None,
+                    "start_day": win.get("start_day") if isinstance(win, dict) else None,
+                    "end_day": win.get("end_day") if isinstance(win, dict) else None,
+                    "alert_code": diag.get("alert_code") or diag.get("gate_code"),
+                    "estimate": diag.get("estimate"),
+                    "p_nco": diag.get("p_nco"),
+                    "n_at_risk": rset.get("n_at_risk"),
+                    "events": rset.get("events"),
+                    "sparse_risk_set_denominator": rset.get("sparse_risk_set_denominator"),
+                    "risk_metrics_suppressed": bool(diag.get("risk_metrics_suppressed")),
+                }
+            )
+    return extracted
+
+
+def _has_red_nco_alert(report: object) -> bool:
+    if not isinstance(report, dict):
+        return False
+    nco = report.get("negative_control")
+    if isinstance(nco, dict) and nco.get("residual_confounding_alert"):
+        return True
+    full_nco = report.get("negative_control_full_period")
+    if isinstance(full_nco, dict) and full_nco.get("residual_confounding_alert"):
+        return True
+    if report.get("window_level_residual_confounding_alert") or report.get("negative_control_any_alert"):
+        return True
+    if report.get("overall_validity_flag") == "high_residual_bias_risk":
+        return True
+    return bool(_extract_red_window_alerts(report))
+
+
+def _load_prior_benchmark_report(runner, run_id: str) -> dict | None:
+    prior_path = runner._path(run_id) / "benchmark_result.json"  # noqa: SLF001
+    if not prior_path.is_file():
+        return None
+    prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
+    with prior_path.open("r", encoding="utf-8") as stream:
+        previous = json.load(stream)
+    return sanitize_nco_report_small_cells(previous) if isinstance(previous, dict) else None
+
+
+def _canonical_window_plan(time_col: str, windows: list[dict]) -> dict:
+    spans = sorted(
+        (
+            {"start_day": int(item["start_day"]), "end_day": int(item["end_day"])}
+            for item in windows
+            if isinstance(item, dict) and "start_day" in item and "end_day" in item
+        ),
+        key=lambda item: (item["start_day"], item["end_day"]),
+    )
+    return {"time_col": str(time_col).strip(), "windows": spans}
+
+
+def _extract_locked_window_plans(report: object) -> dict[str, dict]:
+    if not isinstance(report, dict):
+        return {}
+    plans: dict[str, dict] = {}
+    stored = report.get("locked_nco_window_plans")
+    if isinstance(stored, dict):
+        for col, plan in stored.items():
+            if (
+                isinstance(col, str)
+                and col.strip()
+                and isinstance(plan, dict)
+                and isinstance(plan.get("windows"), list)
+            ):
+                plans[col.strip()] = _canonical_window_plan(
+                    str(plan.get("time_col") or ""),
+                    plan["windows"],
+                )
+    receipt = report.get("negative_control_time_receipt")
+    if isinstance(receipt, dict):
+        col = str(receipt.get("negative_control_outcome_col") or "").strip()
+        time_col = str(receipt.get("negative_control_time_col") or "").strip()
+        windows = receipt.get("risk_windows")
+        if col and time_col and isinstance(windows, list) and col not in plans:
+            plans[col] = _canonical_window_plan(time_col, windows)
+    return plans
+
+
+def _merge_locked_window_plans(result: dict, previous: dict | None) -> dict:
+    merged = _extract_locked_window_plans(previous)
+    merged.update(_extract_locked_window_plans(result))
+    if merged:
+        result["locked_nco_window_plans"] = merged
+    return result
+
+
+def _sanitize_report_nco_small_cells(result: dict) -> dict:
+    if not isinstance(result, dict):
+        return result
+    sanitized = sanitize_nco_report_small_cells(result)
+    if isinstance(sanitized, dict):
+        result.clear()
+        result.update(sanitized)
+    return result
+
+
+def _preserve_prior_red_nco_alert(result: dict, previous: dict | None, *, nco_requested: bool) -> dict:
+    """Fail-closed guard: preserve locked window plans and any prior red NCO alert (full-period or window)."""
+    clean_previous = sanitize_nco_report_small_cells(previous) if isinstance(previous, dict) else None
+    _merge_locked_window_plans(result, clean_previous)
+    _sanitize_report_nco_small_cells(result)
+    if not isinstance(clean_previous, dict) or not _has_red_nco_alert(clean_previous):
+        return result
+
+    prior_nco = clean_previous.get("negative_control")
+    prior_full_nco = clean_previous.get("negative_control_full_period")
+    prior_full_red = bool(
+        (isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"))
+        or (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert"))
+    )
+    prior_window_alerts = _extract_red_window_alerts(clean_previous)
+    prior_window_red = bool(clean_previous.get("window_level_residual_confounding_alert") or prior_window_alerts)
+
+    current_nco = result.get("negative_control")
+    current_full_red = bool(isinstance(current_nco, dict) and current_nco.get("residual_confounding_alert"))
+    current_window_alerts = _extract_red_window_alerts(result)
+    current_window_red = bool(result.get("window_level_residual_confounding_alert") or current_window_alerts)
+
+    preserved = False
+    if prior_full_red and not current_full_red:
+        source_full_red = prior_full_nco if (isinstance(prior_full_nco, dict) and prior_full_nco.get("residual_confounding_alert")) else prior_nco
+        if isinstance(source_full_red, dict):
+            result["negative_control"] = copy.deepcopy(source_full_red)
+            result["negative_control_full_period"] = copy.deepcopy(source_full_red)
+            preserved = True
+    elif not nco_requested and isinstance(prior_nco, dict) and result.get("negative_control") is None:
+        result["negative_control"] = copy.deepcopy(prior_nco)
+        if isinstance(prior_full_nco, dict):
+            result["negative_control_full_period"] = copy.deepcopy(prior_full_nco)
+        preserved = True
+
+    if prior_window_red and not current_window_red:
+        result["window_level_residual_confounding_alert"] = True
+        if prior_window_alerts:
+            result["negative_control_window_alerts"] = copy.deepcopy(prior_window_alerts)
+        preserved = True
+
+    if not nco_requested:
+        for key in (
+            "negative_control_time_receipt",
+            "negative_control_windows",
+            "negative_control_window_comparability",
+            "negative_control_window_message_zh",
+        ):
+            if key not in result and key in clean_previous:
+                result[key] = copy.deepcopy(clean_previous[key])
+                preserved = True
+
+    effective_full_red = bool((result.get("negative_control") or {}).get("residual_confounding_alert"))
+    effective_window_red = bool(result.get("window_level_residual_confounding_alert") or _extract_red_window_alerts(result))
+    result["negative_control_any_alert"] = True
+    result["negative_control_alert_sources"] = [
+        src for src, active in (("full_period", effective_full_red), ("window", effective_window_red)) if active
+    ] or list(clean_previous.get("negative_control_alert_sources") or ["prior_red_alert"])
+    if preserved or not nco_requested or not (current_full_red or current_window_red):
+        result["prior_negative_control_alert_preserved"] = True
+    result["consistency_conclusion_allowed"] = False
+    if result.get("status") == "benchmarked":
+        result["overall_validity_flag"] = "high_residual_bias_risk"
+    return _sanitize_report_nco_small_cells(result)
+
+
 def execute_rest_benchmark(payload: dict, runner) -> dict:
     """Execute ``POST /api/v1/tte/benchmark`` preserving authoritative persisted run state."""
     if not is_benchmarking_enabled():
@@ -510,6 +697,8 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             if key in payload
         }
 
+        previous = _load_prior_benchmark_report(runner, run_id)
+
         # Strict persisted NCT parity guard: a run already bound to a specific NCT######## cannot swap to another NCT########
         persisted_nct = _extract_persisted_target_nct(sanitized_record)
         if persisted_nct:
@@ -518,7 +707,11 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
             if (_NCT_ID_RE.fullmatch(req_nct_token) and req_nct_token != persisted_nct) or (
                 study_nct_token and study_nct_token != persisted_nct
             ):
-                blocked_nct_report = _build_locked_nct_mismatch_report()
+                blocked_nct_report = _preserve_prior_red_nco_alert(
+                    _build_locked_nct_mismatch_report(),
+                    previous,
+                    nco_requested=False,
+                )
                 runner.record_benchmark_artifact(run_id, blocked_nct_report)
                 return blocked_nct_report
 
@@ -541,7 +734,15 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
         if nco_requested:
             if cohort is None or weights is None:
                 raise ContractError("NCO_WEIGHTED_COHORT_UNAVAILABLE", "缺少已锁定加权队列，不能执行预设 NCO 时间窗诊断。")
-            validate_prespecified_nco_time_request(effective_payload, sanitized_record, cohort)
+            parsed_nco = validate_prespecified_nco_time_request(effective_payload, sanitized_record, cohort)
+            nco_col_key = str(effective_payload.get("negative_control_outcome_col") or "").strip()
+            locked_plans = _extract_locked_window_plans(previous)
+            current_plan = _canonical_window_plan(parsed_nco["time_col"], parsed_nco["windows"])
+            if nco_col_key in locked_plans and locked_plans[nco_col_key] != current_plan:
+                raise ContractError(
+                    "NCO_WINDOW_RESLICE_PROHIBITED",
+                    "同一运行中同一阴性对照列的风险时间窗方案已预设锁定，严禁反复重切起止时间窗以防止事后挑选窗口与跨请求小单元格差分泄露。",
+                )
 
         result = execute_benchmark_request(
             effective_payload,
@@ -560,20 +761,14 @@ def execute_rest_benchmark(payload: dict, runner) -> dict:
                 result,
             )
 
-            # A prior red NCO result for this locked run cannot be erased by
-            # narrowing or switching a later window request.
-            prior_path = runner._path(run_id) / "benchmark_result.json"  # noqa: SLF001
-            if prior_path.is_file():
-                prior_path = runner._assert_run_artifact_contained(runner._path(run_id), prior_path)  # noqa: SLF001
-                with prior_path.open("r", encoding="utf-8") as stream:
-                    previous = json.load(stream)
-                prior_nco = previous.get("negative_control") if isinstance(previous, dict) else None
-                if isinstance(prior_nco, dict) and prior_nco.get("residual_confounding_alert"):
-                    if not (result.get("negative_control") or {}).get("residual_confounding_alert"):
-                        result["negative_control"] = prior_nco
-                        result["prior_negative_control_alert_preserved"] = True
-                    result["consistency_conclusion_allowed"] = False
-                    result["overall_validity_flag"] = "high_residual_bias_risk"
+        # A prior red NCO alert (full-period or window-level) for this locked run
+        # cannot be whitewashed by narrowing/switching windows OR by a follow-up
+        # benchmark request that omits NCO parameters.
+        result = _preserve_prior_red_nco_alert(
+            result,
+            previous,
+            nco_requested=nco_requested,
+        )
 
         if (
             result.get("status") == "benchmarked"

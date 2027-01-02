@@ -1911,25 +1911,34 @@ def benchmark_from_payload(payload: dict, runner) -> dict:
 
         return execute_rest_benchmark(payload, runner)
     if run_id:
-        run_record = runner.get(run_id)
-        if run_record.get("state") in ("queued", "running"):
-            raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
-        if run_record.get("state") not in ("completed", "blocked"):
-            raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
-        run_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
-        # Persisted run state is authoritative. Drop caller overrides before they can
-        # upgrade gate_passed, alignment, or a synthetic demo pasted next to run_id.
-        payload = {
-            key: value
-            for key, value in payload.items()
-            if key not in {"tte_result", "alignment_audit", "synthetic_demo"}
-        }
-        if payload.get("negative_control_outcome_col"):
-            cohort, weights = load_run_weights(runner, run_id)
-    result = execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
-    if run_id:
-        runner.record_benchmark_artifact(run_id, result)
-    return result
+        with runner._tenant_lock(runner._namespace(), shared=False):  # noqa: SLF001
+            run_record = runner.get(run_id)
+            if run_record.get("state") in ("queued", "running"):
+                raise ContractError("HANDBACK_RUN_NOT_READY", "[HANDBACK_RUN_NOT_READY] run is not ready for benchmarking")
+            if run_record.get("state") not in ("completed", "blocked"):
+                raise ContractError("HANDBACK_RUN_FAILED", "[HANDBACK_RUN_FAILED] failed or interrupted run cannot be benchmarked")
+            from .wizard_benchmark import _load_prior_benchmark_report, _preserve_prior_red_nco_alert
+
+            previous = _load_prior_benchmark_report(runner, run_id)
+            run_record = {key: value for key, value in run_record.items() if key != "sample_cases"}
+            # Persisted run state is authoritative. Drop caller overrides before they can
+            # upgrade gate_passed, alignment, or a synthetic demo pasted next to run_id.
+            payload = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"tte_result", "alignment_audit", "synthetic_demo"}
+            }
+            if payload.get("negative_control_outcome_col"):
+                cohort, weights = load_run_weights(runner, run_id)
+            result = execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+            result = _preserve_prior_red_nco_alert(result, previous, nco_requested=False)
+            runner.record_benchmark_artifact(run_id, result)
+            return result
+    from .wizard_benchmark import _sanitize_report_nco_small_cells
+
+    return _sanitize_report_nco_small_cells(
+        execute_benchmark_request(payload, run_record=run_record, cohort=cohort, weights=weights)
+    )
 
 
 def register_benchmark_tools(mcp, runner) -> None:

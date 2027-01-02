@@ -440,9 +440,73 @@ def _detect_gate_passed(
     return False, "blocked", failures
 
 
+def _fmt_small_cell(val: Any) -> str:
+    if val is None or val == "":
+        return "—"
+    if val == "suppressed_complementary":
+        return "互补遮蔽"
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 5:
+        return "<5"
+    return str(val)
+
+
+def _extract_nco_window_alerts(benchmark_result: dict) -> list[dict]:
+    alerts = benchmark_result.get("negative_control_window_alerts")
+    if isinstance(alerts, list) and alerts:
+        return [item for item in alerts if isinstance(item, dict)]
+    windows = benchmark_result.get("negative_control_windows")
+    if not isinstance(windows, list):
+        return []
+    extracted: list[dict] = []
+    for entry in windows:
+        if not isinstance(entry, dict):
+            continue
+        diag = entry.get("diagnostic")
+        win = entry.get("window")
+        if isinstance(diag, dict) and diag.get("residual_confounding_alert") is True:
+            extracted.append(
+                {
+                    "label": win.get("label") if isinstance(win, dict) else None,
+                    "start_day": win.get("start_day") if isinstance(win, dict) else None,
+                    "end_day": win.get("end_day") if isinstance(win, dict) else None,
+                    "estimate": diag.get("estimate"),
+                    "p_nco": diag.get("p_nco"),
+                    "alert_code": diag.get("alert_code") or diag.get("gate_code"),
+                }
+            )
+    return extracted
+
+
+def _is_full_period_nco_red(benchmark_result: dict | None) -> bool:
+    if not isinstance(benchmark_result, dict):
+        return False
+    nco = benchmark_result.get("negative_control_full_period")
+    if not isinstance(nco, dict):
+        nco = benchmark_result.get("negative_control")
+    if not isinstance(nco, dict):
+        nco = {}
+    return bool(
+        nco.get("residual_confounding_alert") is True
+        or nco.get("bias_detected") is True
+        or nco.get("alert_code") == "NEGATIVE_CONTROL_BIAS_DETECTED"
+        or nco.get("gate_code") == "NEGATIVE_CONTROL_BIAS_DETECTED"
+        or benchmark_result.get("gate_code") == "NEGATIVE_CONTROL_BIAS_DETECTED"
+        or benchmark_result.get("error_code") == "NEGATIVE_CONTROL_BIAS_DETECTED"
+    )
+
+
+def _sanitize_dossier_benchmark_result(benchmark_result: dict | None) -> dict | None:
+    if not isinstance(benchmark_result, dict):
+        return benchmark_result
+    from emulatrx_preview.nco_time import sanitize_nco_report_small_cells
+
+    return sanitize_nco_report_small_cells(benchmark_result)
+
+
 def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
     if not isinstance(benchmark_result, dict):
         return False, ""
+    benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result) or benchmark_result
     nco_raw = benchmark_result.get("negative_control")
     if nco_raw is not None and not isinstance(nco_raw, dict):
         raise ContractError(
@@ -462,20 +526,49 @@ def _detect_nco_alert(benchmark_result: dict | None) -> tuple[bool, str]:
             (nco.get("status"), "benchmark_result.negative_control.status"),
         )
     )
-    is_alert = bool(
+    full_period_red = bool(
         nco.get("residual_confounding_alert") is True
         or nco.get("bias_detected") is True
         or "NEGATIVE_CONTROL_BIAS_DETECTED" in codes
+    )
+    window_alerts = _extract_nco_window_alerts(benchmark_result)
+    window_red = bool(benchmark_result.get("window_level_residual_confounding_alert") is True or window_alerts)
+    is_alert = bool(
+        full_period_red
+        or window_red
         or benchmark_result.get("overall_validity_flag") == "high_residual_bias_risk"
     )
     if not is_alert:
         return False, ""
-    msg = _pick_scalar_text(
-        (nco.get("message_zh"), "benchmark_result.negative_control.message_zh"),
-        (benchmark_result.get("message_zh"), "benchmark_result.message_zh"),
-        fallback="预设阴性对照结局在倾向加权后仍检出具有统计学意义的非零偏移（NEGATIVE_CONTROL_BIAS_DETECTED），提示存在显著未测残余混杂风险，主要因果效应估计与目标 RCT 公开结果正向汇总结论均不可采信。",
+    if full_period_red:
+        msg = _pick_scalar_text(
+            (nco.get("message_zh"), "benchmark_result.negative_control.message_zh"),
+            (benchmark_result.get("message_zh"), "benchmark_result.message_zh"),
+            fallback="预设阴性对照结局在倾向加权后仍检出具有统计学意义的非零偏移（NEGATIVE_CONTROL_BIAS_DETECTED），提示存在显著未测残余混杂风险，主要因果效应估计与目标 RCT 公开结果正向汇总结论均不可采信。",
+        )
+        return True, msg
+    if window_red:
+        parts = []
+        for item in window_alerts:
+            lbl = _require_scalar_text(item.get("label"), "negative_control_window_alerts[].label", default="window")
+            sd = item.get("start_day")
+            ed = item.get("end_day")
+            span = f" [{sd}, {ed}] 日" if sd is not None and ed is not None else ""
+            if item.get("risk_metrics_suppressed") or (item.get("p_nco") is None and item.get("estimate") is None):
+                parts.append(f"{lbl}{span}（风险与效应数值因小单元格互补遮蔽已隐去）")
+            else:
+                p_txt = _fmt_f(item.get("p_nco"), 4)
+                est_txt = _fmt_f(item.get("estimate"), 3)
+                parts.append(f"{lbl}{span}（估计值 = {est_txt}，p = {p_txt}）")
+        detail = "；".join(parts) if parts else "预设子时间窗检出显著偏移"
+        return True, (
+            f"全周期阴性对照未报警，但预设风险时间窗检出显著残余未测混杂或监测时序偏移（NEGATIVE_CONTROL_BIAS_DETECTED）："
+            f"{detail}。正向一致性结论已强制撤销并置灰。"
+        )
+    return True, (
+        "本运行存在已保留的残余未测混杂红灯告警（NEGATIVE_CONTROL_BIAS_DETECTED），"
+        "正向一致性结论已按失败关闭原则强制撤销并置灰。"
     )
-    return True, msg
 
 
 def _render_love_plot_svg(
@@ -1110,6 +1203,7 @@ def _render_chapter3_benchmark_html(
           <p class="small-muted">如需补充对标：在确保上游诊断门禁通过且四维 PICO-T 完全对齐的前提下对本 <code>run_id</code> 执行公开汇总结果对标（强制 <code>ipd_used = false</code>），系统将自动原子刷新本总报告与 SHA-256 回传清单。</p>
         </div>
         """
+    benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result) or benchmark_result
 
     guard = benchmark_result.get("interpretive_guardrail") if isinstance(benchmark_result.get("interpretive_guardrail"), dict) else INTERPRETIVE_GUARDRAIL
     guard_zh = _pick_scalar_text(
@@ -1270,6 +1364,9 @@ def _render_chapter3_benchmark_html(
 
     # 4. Negative Control Outcome (NCO) probe card
     nco = benchmark_result.get("negative_control") if isinstance(benchmark_result.get("negative_control"), dict) else None
+    full_period_red = _is_full_period_nco_red(benchmark_result)
+    window_alerts_list = _extract_nco_window_alerts(benchmark_result)
+    window_red = bool(benchmark_result.get("window_level_residual_confounding_alert") is True or window_alerts_list)
     time_receipt = benchmark_result.get("negative_control_time_receipt")
     window_results = benchmark_result.get("negative_control_windows")
     nco_time_html = ""
@@ -1282,18 +1379,32 @@ def _render_chapter3_benchmark_html(
             if not isinstance(entry, dict):
                 continue
             window = entry.get("window") if isinstance(entry.get("window"), dict) else {}
+            risk_set = entry.get("risk_set") if isinstance(entry.get("risk_set"), dict) else {}
             diagnostic = entry.get("diagnostic") if isinstance(entry.get("diagnostic"), dict) else {}
+            is_win_red = bool(diagnostic.get("residual_confounding_alert") is True)
+            risk_set_frag = (
+                f"风险集（试验/对照）{_esc(_fmt_small_cell(risk_set.get('n_at_risk_treated')))}/{_esc(_fmt_small_cell(risk_set.get('n_at_risk_control')))}"
+                f"{'（小单元格已遮蔽）' if risk_set.get('small_cell_suppressed') else ''}"
+                f"{'（稀疏分母警示）' if risk_set.get('sparse_risk_set_denominator') else ''}；"
+                if risk_set
+                else ""
+            )
+            win_alert_frag = "<strong>🔴 时间窗红灯（NEGATIVE_CONTROL_BIAS_DETECTED）</strong>；" if is_win_red else ""
+            p_frag = f"p = {_esc(_fmt_f(diagnostic.get('p_nco'), 4))}；" if diagnostic.get("p_nco") is not None else ""
+            suppressed_frag = "小单元格互补遮蔽：精确风险与效应数值已隐去；" if diagnostic.get("risk_metrics_suppressed") else ""
+            li_attr = ' data-nco-window-alert="1"' if is_win_red else ""
             window_lines.append(
-                f"<li><strong>{_esc(window.get('label', '—'))} "
+                f"<li{li_attr}><strong>{_esc(window.get('label', '—'))} "
                 f"[{_esc(window.get('start_day', '—'))}, {_esc(window.get('end_day', '—'))}] 日</strong>："
-                f"{_esc(diagnostic.get('status', '—'))}；事件数（试验/对照）"
-                f"{_esc(diagnostic.get('events_treated', '—'))}/{_esc(diagnostic.get('events_control', '—'))}；"
+                f"{_esc(diagnostic.get('status', '—'))}；{win_alert_frag}{risk_set_frag}事件数（试验/对照）"
+                f"{_esc(_fmt_small_cell(diagnostic.get('events_treated')))}/{_esc(_fmt_small_cell(diagnostic.get('events_control')))}；"
                 f"{_esc(diagnostic.get('primary_estimand', '—'))} = {_esc(_fmt_f(diagnostic.get('estimate')))}；"
-                f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；"
+                f"95% CI {_esc(_fmt_ci(diagnostic.get('ci_lower'), diagnostic.get('ci_upper')))}；{p_frag}{suppressed_frag}"
                 f"{_esc(diagnostic.get('message_zh', ''))}</li>"
             )
+        nco_time_cls = "blocked-panel" if window_red else "subcard"
         nco_time_html = f"""
-        <div class="subcard" data-nco-time-receipt="1">
+        <div class="{nco_time_cls}" data-nco-time-receipt="1">
           <h3>3.5 预设 NCO 风险时间窗与主结局窗口可比性收据</h3>
           <p>本收据记录研究者本次显式声明的窗口，不构成结果前独立冻结证明。</p>
           <p>治疗列 <code>{_esc(time_receipt.get('treatment_col', ''))}</code> · NCO 列 <code>{_esc(time_receipt.get('negative_control_outcome_col', ''))}</code> · 时间列 <code>{_esc(time_receipt.get('negative_control_time_col', ''))}</code></p>
@@ -1305,15 +1416,22 @@ def _render_chapter3_benchmark_html(
         </div>
         """
     if nco:
-        nco_cls = "blocked-panel" if nco_alert else "subcard"
+        nco_cls = "blocked-panel" if full_period_red else "subcard"
+        full_period_flag = nco.get("residual_confounding_alert") if "residual_confounding_alert" in nco else full_period_red
+        window_note = (
+            "<li><strong>子时间窗状态说明</strong>：全周期探针本身未触发红灯，但第 3.5 节预设子时间窗检出显著偏移，正向一致性结论已强制撤销。</li>"
+            if (not full_period_red and window_red)
+            else ""
+        )
         nco_html = f"""
-        <div class="{nco_cls}">
+        <div class="{nco_cls}" data-full-period-nco-status="{'alerted' if full_period_red else 'not_alerted'}">
           <h3>3.4 预设阴性对照结局（NCO）残余未测混杂探针详情</h3>
           <ul>
-            <li><strong>检验状态与警报码</strong>：<code>status = {_esc(nco.get("status", "—"))}</code> · <code>alert_code = {_esc(nco.get("alert_code") or nco.get("gate_code") or "none")}</code> · <code>residual_confounding_alert = {_esc(nco.get("residual_confounding_alert", nco_alert))}</code></li>
-            <li><strong>加权阴性对照效应估计</strong>：尺度 <code>{_esc(nco.get("primary_estimand", "—"))}</code> = <code>{_esc(_fmt_f(nco.get("estimate")))}</code>，95% CI <code>{_esc(_fmt_ci(nco.get("ci_lower"), nco.get("ci_upper")))}</code>，<code>p_nco = {_esc(_fmt_f(nco.get("p_nco")))}</code>（精确值: <code>{_esc(_fmt_exact_or_dash(nco.get("estimate")))}</code>）</li>
-            <li><strong>双臂阴性对照事件数</strong>：干预臂 <code>{_esc(nco.get("events_treated", "—"))}</code> 例 vs 对照臂 <code>{_esc(nco.get("events_control", "—"))}</code> 例</li>
+            <li><strong>检验状态与警报码</strong>：<code>status = {_esc(nco.get("status", "—"))}</code> · <code>alert_code = {_esc(nco.get("alert_code") or nco.get("gate_code") or "none")}</code> · <code>residual_confounding_alert = {_esc(full_period_flag)}</code></li>
+            <li><strong>加权阴性对照效应估计</strong>：尺度 <code>{_esc(nco.get("primary_estimand", "—"))}</code> = <code>{_esc(_fmt_f(nco.get("estimate")))}</code>，95% CI <code>{_esc(_fmt_ci(nco.get("ci_lower"), nco.get("ci_upper")))}</code>，<code>p_nco = {_esc(_fmt_f(nco.get("p_nco")))}</code>（精确值: <code>{_esc(_fmt_exact_or_dash(nco.get("estimate")))}</code>）{' · 小单元格互补遮蔽：精确风险与效应数值已隐去' if nco.get('risk_metrics_suppressed') else ''}</li>
+            <li><strong>双臂阴性对照事件数</strong>：干预臂 <code>{_esc(_fmt_small_cell(nco.get("events_treated")))}</code> 例 vs 对照臂 <code>{_esc(_fmt_small_cell(nco.get("events_control")))}</code> 例</li>
             <li><strong>方法学结论</strong>：{_esc(nco.get("message_zh") or "阴性对照探针用于排查加权后仍存留的隐藏选择/健康使用者偏倚。")}</li>
+            {window_note}
           </ul>
         </div>
         """
@@ -1568,6 +1686,8 @@ def render_executive_dossier(
     eff_curves = list(curve_series or []) if gate_passed else []
     eff_tipping = tipping_contour if gate_passed else None
 
+    if isinstance(benchmark_result, dict):
+        benchmark_result = _sanitize_dossier_benchmark_result(benchmark_result)
     nco_alert, nco_alert_msg = _detect_nco_alert(benchmark_result)
 
     if code_commit is None or code_dirty is None:

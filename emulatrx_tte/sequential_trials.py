@@ -249,16 +249,17 @@ def _check_pre_truncation_weights(raw_weights, protocol):
 
 def _visit_diagnostics(follow, fidx, A, u, W, protocol):
     visits=np.array([r['visit'] if r['visit'] is not None else np.nan for r in follow],float)
+    pos=W>0
     rates={}
     for a in (0,1):
-        mask=A[fidx]==a
+        mask=(A[fidx]==a)&pos
         rates[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.any(mask) and np.all(np.isfinite(visits[mask])) else None
     overall_vrr=math.inf if None in rates.values() or min(rates.values())<=0 else max(rates['1']/rates['0'],rates['0']/rates['1'])
     period_rates=[];finite=[]
     for t in range(protocol['trial_followup_periods']):
         cell={}
         for a in (0,1):
-            mask=(A[fidx]==a)&(u==t)
+            mask=(A[fidx]==a)&(u==t)&pos
             cell[str(a)]=float(np.average(visits[mask],weights=W[mask])) if np.any(mask) and np.all(np.isfinite(visits[mask])) else None
         ratio=math.inf if None in cell.values() or min(cell.values())<=0 else max(cell['1']/cell['0'],cell['0']/cell['1'])
         period_rates.append({'followup_period':t,'rates':cell,'visit_rate_ratio':ratio if math.isfinite(ratio) else None})
@@ -306,7 +307,13 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
     CT=None;CNum=None;eta=None;delta=None;cp=None;cn=None;AD=None;ANum=None;zeta=None;AY=None;gamma=None;den=None;numerator=None;adherence_keys=[]
     if len(set(retained))>1:
         CNum=np.array([[1.,float(A[j]),float(t)/max(1,protocol['trial_followup_periods']-1),float(M[j])/max(1,protocol['enrollment_periods']-1)]+[starts[j]['x'][c] for c in cov] for j,t in zip(fidx,u)])
-        CT=np.array([list(base)+[(starts[j]['trajectory'][M[j]+t+int(protocol['covariates'][c]['assessed_period_offset'])][c]-starts[j]['x'][c]) if t>=1 and M[j]+t+int(protocol['covariates'][c]['assessed_period_offset'])>=0 and M[j]+t+int(protocol['covariates'][c]['assessed_period_offset']) in starts[j]['trajectory'] else 0. for c in cov] for base,j,t in zip(CNum,fidx,u)])
+        def _censor_delta_terms(j,t):
+            deltas=[]
+            for c in cov:
+                idx=M[j]+t+int(protocol['covariates'][c]['assessed_period_offset'])
+                deltas.append((starts[j]['trajectory'][idx][c]-starts[j]['x'][c]) if t>=1 and idx>=0 and idx in starts[j]['trajectory'] else 0.)
+            return deltas+[float(A[j])*d for d in deltas]
+        CT=np.array([list(base)+_censor_delta_terms(j,t) for base,j,t in zip(CNum,fidx,u)])
         CT=_drop_zero_change_columns(CT,CNum.shape[1])
         delta=_logistic_fit(CT,retained)
         eta=_logistic_fit(CNum,retained)
@@ -315,8 +322,14 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
         except GateBlockedError as exc: block(exc.code,str(exc).split(': ',1)[-1])
         running=np.ones(n)
         for h,(j,t) in enumerate(zip(fidx,u)):
-            W[h]*=running[j]
-            if retained[h]: running[j]*=cn[h]/cp[h]
+            if retained[h]:
+                running[j]*=cn[h]/cp[h]
+                W[h]*=running[j]
+            else:
+                W[h]=0.0
+                running[j]=0.0
+    elif len(retained) and not np.all(retained):
+        W[:]=0.0
     if protocol.get('estimand','itt').lower()=='per_protocol':
         adherence_features=[]; adherence_y=[]
         observed_keys={(r['start'],r['u']):j for j,r in enumerate(follow)}
@@ -347,13 +360,15 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
     cluster_index={sid:k for k,sid in enumerate(sorted(set(ids)))}
     follow_cluster=np.fromiter((cluster_index[sid] for sid in follow_ids),dtype=int,count=len(follow_ids))
     for a in (0,1):
-        mask=follow_arm==a;sums=np.bincount(follow_cluster[mask],weights=W[mask],minlength=N);ess[str(a)]=float(sum(sums)**2/sum(sums*sums))
+        mask=follow_arm==a;sums=np.bincount(follow_cluster[mask],weights=W[mask],minlength=N);denom=float(sum(sums*sums));ess[str(a)]=float(sum(sums)**2/denom) if denom>0 else 0.0
     partial['ess_by_arm']=ess
     surveillance,overall_vrr=_visit_diagnostics(follow,fidx,A,u,W,protocol)
     partial['surveillance_diagnostics']=surveillance
-    partial['max_pre_truncation_weight']=float(np.max(W))
-    partial['clipped_fraction']=float(np.mean(W>protocol.get('weight_truncation_cap',min(10.,protocol.get('max_pre_truncation_stabilized_weight',20.)*.5))))
-    try: _,clipped=_check_pre_truncation_weights(W,protocol)
+    obs=retained==1
+    active_w=W[obs] if np.any(obs) else W
+    partial['max_pre_truncation_weight']=float(np.max(active_w))
+    partial['clipped_fraction']=float(np.mean(active_w>protocol.get('weight_truncation_cap',min(10.,protocol.get('max_pre_truncation_stabilized_weight',20.)*.5))))
+    try: _,clipped=_check_pre_truncation_weights(active_w,protocol)
     except GateBlockedError as exc: block(exc.code,str(exc).split(': ',1)[-1])
     if any(v<protocol.get('min_cluster_ess_per_arm',30.) for v in ess.values()): block('SEQUENTIAL_SPARSE_EFFECTIVE_SAMPLE','subject-level arm ESS below threshold')
     if smd_blocked: block('COVARIATE_IMBALANCE_BLOCKED','weighted covariate SMD exceeds threshold')
@@ -365,7 +380,7 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
         tt=t/max(1,protocol['trial_followup_periods']-1);mm=s['m']/max(1,protocol['enrollment_periods']-1)
         return [1.,float(a),tt,*([tt*tt] if protocol['trial_followup_periods']>=3 else []),float(a)*tt,mm,*([mm*mm] if protocol['enrollment_periods']>=3 else [])]+[s['x'][c] for c in cov]
     Z=np.array([outcome_row(A[j],uu,starts[j]) for j,uu in zip(fidx,u)])
-    codes=[1]+sorted(set(protocol['outcome'].get('competing_event_codes',[])) & set(event)); betas=[_logistic_fit(Z,(event==code).astype(float),W) for code in codes]
+    codes=[1]+sorted(set(protocol['outcome'].get('competing_event_codes',[])) & set(event[obs])); betas=[_logistic_fit(Z[obs],(event[obs]==code).astype(float),W[obs]) for code in codes]
     def curves(beta_list):
         out=[]
         for a in (1,0):
@@ -416,14 +431,16 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
             dim=CT.shape[1]; nc=np.zeros((N,dim)); tc=np.zeros((n,dim)); sensitivity=np.zeros((len(follow),dim));running={}
             for h,j in enumerate(fidx):
                 sid=starts[j]['subject_id'];contribution=CT[h]*(retained[h]-cp[h]);nc[loc[sid]]+=contribution;tc[j]+=contribution
-                sensitivity[h]=running.get(j,np.zeros(dim))
-                if retained[h]: running[j]=sensitivity[h]-(1-cp[h])*CT[h]
+                if retained[h]:
+                    running[j]=running.get(j,np.zeros(dim))-(1-cp[h])*CT[h]
+                    sensitivity[h]=running[j]
             nuisance.append((nc,tc,-CT.T@((cp*(1-cp))[:,None]*CT),sensitivity,None))
             dim=CNum.shape[1];score=np.zeros((N,dim));trial_score=np.zeros((n,dim));sens=np.zeros((len(follow),dim));running={}
             for h,j in enumerate(fidx):
                 contribution=CNum[h]*(retained[h]-cn[h]);score[loc[starts[j]['subject_id']]]+=contribution;trial_score[j]+=contribution
-                sens[h]=running.get(j,np.zeros(dim))
-                if retained[h]: running[j]=sens[h]+(1-cn[h])*CNum[h]
+                if retained[h]:
+                    running[j]=running.get(j,np.zeros(dim))+(1-cn[h])*CNum[h]
+                    sens[h]=running[j]
             hess=-CNum.T@((cn*(1-cn))[:,None]*CNum)
             nuisance.append((score,trial_score,hess,sens,None))
         if gamma is not None:

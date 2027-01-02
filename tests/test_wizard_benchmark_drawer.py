@@ -372,12 +372,20 @@ process.stdout.write(JSON.stringify({ html }));
         self.assertTrue(switched_report["negative_control"]["residual_confounding_alert"])
         self.assertFalse(switched_report["consistency_conclusion_allowed"])
 
-        # The established run_id call without NCO and the unbound SYN demo remain valid.
-        for arguments in ({"run_id": rid, "nct_id": "NCT01243424"},
-                          {"synthetic_demo": "clean_null", "n": 400}):
-            legacy = mcp_call(arguments)
-            self.assertFalse(legacy.get("isError"), legacy)
-            self.assertEqual(json.loads(legacy["content"][0]["text"])["status"], "benchmarked")
+        # The established run_id call without NCO and the unbound SYN demo remain valid,
+        # AND the locked run without NCO must still preserve its prior red alert (no whitewashing).
+        legacy_run = mcp_call({"run_id": rid, "nct_id": "NCT01243424"})
+        self.assertFalse(legacy_run.get("isError"), legacy_run)
+        legacy_run_report = json.loads(legacy_run["content"][0]["text"])
+        self.assertEqual(legacy_run_report["status"], "benchmarked")
+        self.assertTrue(legacy_run_report["prior_negative_control_alert_preserved"])
+        self.assertTrue(legacy_run_report["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(legacy_run_report["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(legacy_run_report["consistency_conclusion_allowed"])
+
+        legacy_demo = mcp_call({"synthetic_demo": "clean_null", "n": 400})
+        self.assertFalse(legacy_demo.get("isError"), legacy_demo)
+        self.assertEqual(json.loads(legacy_demo["content"][0]["text"])["status"], "benchmarked")
 
     def test_positive_1_carolina_public_results_receipt_smd_bars_and_rct_duplicate(self):
         home = self.client.get("/", headers=self.auth)
@@ -1684,6 +1692,1817 @@ process.stdout.write(JSON.stringify({ cols, selectHtml: dom['bm-nco-col'].innerH
         self.assertTrue(bm_shadow_body["negative_control"]["residual_confounding_alert"])
         self.assertEqual(bm_shadow_body["negative_control"]["alert_code"], "NEGATIVE_CONTROL_BIAS_DETECTED")
         self.assertFalse(bm_shadow_body["consistency_conclusion_allowed"])
+
+    def test_syn_p01_06_no_nco_followup_cannot_whitewash_prior_red_alert_full_or_window(self):
+        # Part A: Full-period red NCO alert on a locked run cannot be whitewashed by
+        # a subsequent REST or MCP benchmark request omitting NCO parameters (nor via a mismatched NCT bounce).
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        red_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                **_nco_window_fields("nco_frailty_time_days"),
+            },
+        )
+        self.assertEqual(red_resp.status_code, 200, red_resp.text[:600])
+        red_report = red_resp.json()
+        self.assertTrue(red_report["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(red_report["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(red_report["consistency_conclusion_allowed"])
+
+        # Follow-up REST request WITHOUT any NCO parameters must stay fail-closed and preserve the red alert.
+        followup_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(followup_resp.status_code, 200, followup_resp.text[:600])
+        followup = followup_resp.json()
+        self.assertEqual(followup["status"], "benchmarked")
+        self.assertTrue(followup["prior_negative_control_alert_preserved"])
+        self.assertTrue(followup["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(followup["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(followup["consistency_conclusion_allowed"])
+        self.assertEqual(
+            followup["negative_control_time_receipt"]["run_sha256"],
+            red_report["negative_control_time_receipt"]["run_sha256"],
+        )
+
+        # Persisted benchmark_result.json, executive dossier, and rendered UI must all remain red/locked.
+        persisted = json.loads((self.service.runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted["prior_negative_control_alert_preserved"])
+        self.assertEqual(persisted["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted["consistency_conclusion_allowed"])
+        html = self._render_report_in_vm(followup)
+        self.assertIn('data-nco-bias-alert="1"', html)
+        self.assertNotIn("bm-badge-ok", html)
+        dossier = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier.status_code, 200)
+        self.assertNotIn('class="badge badge-proximity"', dossier.text)
+        self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", dossier.text)
+
+        # Even bouncing through a mismatched NCT (blocked) and back to a non-NCO request cannot launder the red alert.
+        mismatch = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT02578680"},
+        )
+        self.assertEqual(mismatch.status_code, 200, mismatch.text[:600])
+        self.assertEqual(mismatch.json()["status"], "blocked_protocol_mismatch")
+        after_bounce = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(after_bounce.status_code, 200, after_bounce.text[:600])
+        after_bounce_body = after_bounce.json()
+        self.assertTrue(after_bounce_body["prior_negative_control_alert_preserved"])
+        self.assertEqual(after_bounce_body["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(after_bounce_body["consistency_conclusion_allowed"])
+
+        # Part B: Window-only red alert (full-period NCO is green, short window is red) must neither
+        # overwrite full-period status nor be whitewashed by a follow-up non-NCO request.
+        import pandas as pd
+        from emulatrx_tte.sample_cohorts import generate_sample_cohort_csv_bytes
+
+        _fname, raw_csv = generate_sample_cohort_csv_bytes("t2dm_cv_carolina")
+        df = pd.read_csv(io.BytesIO(raw_csv))
+        # Equal full-period NCO rates across arms (green), but timing strongly differs by arm (red short/long windows).
+        df["nco_window_only"] = 0
+        df["nco_window_time_days"] = 90
+        for arm_val, early_count in (("Linagliptin", 40), ("Glimepiride", 10)):
+            arm_idx = df.index[df["initiated_drug"] == arm_val].tolist()
+            event_idx = arm_idx[:50]
+            df.loc[event_idx, "nco_window_only"] = 1
+            df.loc[event_idx[:early_count], "nco_window_time_days"] = 10
+            df.loc[event_idx[early_count:], "nco_window_time_days"] = 45
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up_win = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_window_only_red.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up_win.status_code, 200, up_win.text)
+        sid_win = up_win.json()["session_id"]
+        sr_win = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid_win, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr_win.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        win_map = dict(up_win.json()["default_mapping"])
+        win_map["treatment_column"] = "initiated_drug"
+        win_map["covariate_columns"] = ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"]
+        win_map["bootstrap_iterations"] = 20
+        run_win = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid_win, "mapping": win_map, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_win.status_code, 202, run_win.text)
+        fin_win = self._wait_dual_run(run_win.json()["run_id"])
+        self.assertEqual(fin_win["state"], "completed")
+        win_rid = fin_win["run_id"]
+
+        win_red_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": win_rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_window_only",
+                **_nco_window_fields("nco_window_time_days"),
+            },
+        )
+        self.assertEqual(win_red_resp.status_code, 200, win_red_resp.text[:600])
+        win_red = win_red_resp.json()
+        self.assertFalse(win_red["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(win_red["negative_control_full_period"]["residual_confounding_alert"])
+        self.assertIs(win_red["primary_nco_overwritten_by_window"], False)
+        self.assertTrue(win_red["window_level_residual_confounding_alert"])
+        self.assertTrue(win_red["negative_control_window_alerts"])
+        self.assertEqual(win_red["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(win_red["consistency_conclusion_allowed"])
+
+        # Follow-up non-NCO request on the window-only-red run must preserve the window red alert!
+        win_followup_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": win_rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(win_followup_resp.status_code, 200, win_followup_resp.text[:600])
+        win_followup = win_followup_resp.json()
+        self.assertTrue(win_followup["prior_negative_control_alert_preserved"])
+        self.assertTrue(win_followup["window_level_residual_confounding_alert"])
+        self.assertTrue(win_followup["negative_control_window_alerts"])
+        self.assertFalse(win_followup["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(win_followup["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(win_followup["consistency_conclusion_allowed"])
+
+    def test_syn_p01_08_concurrent_mcp_no_nco_cannot_whitewash_rest_red_alert(self):
+        # Blocking 1 regression: interleaved concurrent MCP (no-NCO) and REST (red NCO) requests
+        # must serialize under the tenant exclusive lock, and record_benchmark_artifact must also
+        # preserve on-disk red alerts against any stale writeback.
+        import threading
+        from emulatrx_preview.mcp_tools import benchmark_from_payload
+        from emulatrx_preview.wizard_benchmark import execute_rest_benchmark
+        from emulatrx_tte import benchmarking as bench_mod
+
+        _upload, _preflight, finished = self._start_sample_run(
+            "t2dm_cv_carolina_hidden_u", "NCT01243424"
+        )
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+        runner = self.service.runner
+
+        # 1. Two-thread interleaved concurrency test: REST red NCO starts first and holds lock while
+        # MCP no-NCO starts concurrently; when both finish, persisted artifact MUST keep the red alert.
+        rest_entered = threading.Event()
+        release_rest = threading.Event()
+        real_exec = bench_mod.execute_benchmark_request
+
+        def gated_exec(*args, **kwargs):
+            if args and isinstance(args[0], dict) and args[0].get("negative_control_outcome_col"):
+                rest_entered.set()
+                release_rest.wait(timeout=5.0)
+            return real_exec(*args, **kwargs)
+
+        errors = []
+        outcomes = {}
+
+        def run_rest_red():
+            try:
+                outcomes["rest"] = execute_rest_benchmark(
+                    {
+                        "run_id": rid,
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                        **_nco_window_fields("nco_frailty_time_days"),
+                    },
+                    runner,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        def run_mcp_no_nco():
+            try:
+                rest_entered.wait(timeout=5.0)
+                # Let MCP contend on the tenant lock while REST is mid-flight, then release REST.
+                threading.Timer(0.15, release_rest.set).start()
+                outcomes["mcp"] = benchmark_from_payload(
+                    {"run_id": rid, "nct_id": "NCT01243424"},
+                    runner,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch("emulatrx_preview.wizard_benchmark.execute_benchmark_request", side_effect=gated_exec):
+            t_rest = threading.Thread(target=run_rest_red)
+            t_mcp = threading.Thread(target=run_mcp_no_nco)
+            t_rest.start()
+            t_mcp.start()
+            t_rest.join(timeout=15.0)
+            t_mcp.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(outcomes["rest"]["negative_control"]["residual_confounding_alert"])
+        self.assertTrue(outcomes["mcp"]["prior_negative_control_alert_preserved"])
+        self.assertTrue(outcomes["mcp"]["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(outcomes["mcp"]["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(outcomes["mcp"]["consistency_conclusion_allowed"])
+
+        persisted = json.loads((runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(persisted["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted["consistency_conclusion_allowed"])
+
+        # 1b. Reverse interleaving (exact Codex race): MCP no-NCO enters first on a fresh run,
+        # pauses mid-flight while REST red NCO starts; exclusive tenant lock must serialize them so
+        # REST red NCO runs AFTER MCP finishes and cannot be overwritten by MCP's stale green writeback.
+        _up2, _pf2, finished2 = self._start_sample_run("t2dm_cv_carolina_hidden_u", "NCT01243424")
+        self.assertEqual(finished2["state"], "completed")
+        rid2 = finished2["run_id"]
+        mcp_entered = threading.Event()
+        release_mcp = threading.Event()
+        errors2 = []
+        outcomes2 = {}
+
+        def gated_mcp_exec(*args, **kwargs):
+            if args and isinstance(args[0], dict) and not args[0].get("negative_control_outcome_col"):
+                mcp_entered.set()
+                release_mcp.wait(timeout=5.0)
+            return real_exec(*args, **kwargs)
+
+        def run_mcp_first():
+            try:
+                outcomes2["mcp"] = benchmark_from_payload({"run_id": rid2, "nct_id": "NCT01243424"}, runner)
+            except Exception as exc:
+                errors2.append(exc)
+
+        def run_rest_second():
+            try:
+                mcp_entered.wait(timeout=5.0)
+                threading.Timer(0.15, release_mcp.set).start()
+                outcomes2["rest"] = execute_rest_benchmark(
+                    {
+                        "run_id": rid2,
+                        "nct_id": "NCT01243424",
+                        "negative_control_outcome_col": "nco_frailty_fall_fracture",
+                        **_nco_window_fields("nco_frailty_time_days"),
+                    },
+                    runner,
+                )
+            except Exception as exc:
+                errors2.append(exc)
+
+        with mock.patch("emulatrx_tte.benchmarking.execute_benchmark_request", side_effect=gated_mcp_exec):
+            t1 = threading.Thread(target=run_mcp_first)
+            t2 = threading.Thread(target=run_rest_second)
+            t1.start()
+            t2.start()
+            t1.join(timeout=15.0)
+            t2.join(timeout=15.0)
+        self.assertEqual(errors2, [])
+        self.assertTrue(outcomes2["rest"]["negative_control"]["residual_confounding_alert"])
+        persisted2 = json.loads((runner._path(rid2) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted2["negative_control"]["residual_confounding_alert"])
+        self.assertEqual(persisted2["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(persisted2["consistency_conclusion_allowed"])
+
+        # 2. Defense-in-depth: even if a stale green dict computed BEFORE the red alert is written
+        # directly to record_benchmark_artifact, the locked merge must preserve the on-disk red alert.
+        stale_green = {
+            "status": "benchmarked",
+            "ipd_used": False,
+            "benchmarkable": True,
+            "consistency_conclusion_allowed": True,
+            "overall_validity_flag": "numerical_proximity_only",
+            "negative_control": None,
+            "effect_comparison": persisted.get("effect_comparison"),
+            "source_receipt": persisted.get("source_receipt"),
+            "interpretive_guardrail": persisted.get("interpretive_guardrail"),
+        }
+        runner.record_benchmark_artifact(rid, stale_green)
+        self.assertTrue(stale_green["prior_negative_control_alert_preserved"])
+        self.assertEqual(stale_green["overall_validity_flag"], "high_residual_bias_risk")
+        self.assertFalse(stale_green["consistency_conclusion_allowed"])
+        persisted_after = json.loads((runner._path(rid) / "benchmark_result.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted_after["negative_control"]["residual_confounding_alert"])
+        self.assertFalse(persisted_after["consistency_conclusion_allowed"])
+
+    def test_syn_p01_09_window_only_red_ui_and_dossier_decouple_full_period_and_mask_small_cells(self):
+        # Blocking 2 & 3 regression: when full-period NCO is green (p=0.7000) while a sub-window
+        # triggers red (short [1, 14], p=0.0010), UI and executive dossier must keep full-period
+        # green, cite the alerting window's p=0.0010 in the red banner (never p=0.7000 or "未报警"),
+        # still grey out consistency badges, and render masked <5 small-cell risk sets safely.
+        from emulatrx_tte.executive_dossier import _detect_nco_alert, _render_chapter3_benchmark_html
+
+        synthetic_window_red_report = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "primary_nco_overwritten_by_window": False,
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["window"],
+            "negative_control_window_comparability": "incomparable",
+            "negative_control_window_message_zh": "时间窗不可比，不宜直接外推至主结局全随访期；正向一致性徽章已抑制。",
+            "interpretive_guardrail": {
+                "numerical_proximity_proves_causality": False,
+                "clinical_efficacy_claim_prohibited": True,
+                "summary_zh": "数值接近绝不证明因果效应。",
+                "summary_en": "Numerical proximity never proves causality.",
+            },
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "clinicaltrials_results_section",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "effect_comparison": {
+                "effect_scale": "hr",
+                "rwd": {"point_estimate": 0.99, "ci_lower": 0.85, "ci_upper": 1.15},
+                "rct": {"point_estimate": 0.98, "ci_lower": 0.84, "ci_upper": 1.14},
+                "prediction_interval_95": [0.78, 1.23],
+                "estimate_within_95_pi": True,
+                "standardized_difference_z": 0.09,
+                "p_difference": 0.92,
+                "standardized_difference_within_196": True,
+                "regulatory_direction_agreement": {"rwd_direction": "nonsignificant", "rct_direction": "nonsignificant", "agree": True},
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": False,
+                "alert_code": None,
+                "primary_estimand": "rr",
+                "estimate": 1.04,
+                "ci_lower": 0.85,
+                "ci_upper": 1.27,
+                "p_nco": 0.7,
+                "events_treated": 24,
+                "events_control": 24,
+                "message_zh": "阴性对照的加权 95% 区间覆盖无效值。这只说明该探针未报警，不能解释为没有残余混杂。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "residual_confounding_alert": False,
+                "alert_code": None,
+                "primary_estimand": "rr",
+                "estimate": 1.04,
+                "ci_lower": 0.85,
+                "ci_upper": 1.27,
+                "p_nco": 0.7,
+                "events_treated": 24,
+                "events_control": 24,
+                "message_zh": "阴性对照的加权 95% 区间覆盖无效值。这只说明该探针未报警，不能解释为没有残余混杂。",
+            },
+            "negative_control_window_alerts": [
+                {
+                    "label": "short",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 0.33,
+                    "p_nco": 0.001,
+                    "n_at_risk": 120,
+                    "events": 24,
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_window_only",
+                "negative_control_time_col": "nco_window_time_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 90],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "short", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": 120,
+                        "n_at_risk_treated": 60,
+                        "n_at_risk_control": 60,
+                        "sparse_risk_set_denominator": False,
+                        "small_cell_suppressed": False,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 0.33,
+                        "ci_lower": 0.16,
+                        "ci_upper": 0.68,
+                        "p_nco": 0.001,
+                        "events_treated": 6,
+                        "events_control": 18,
+                        "message_zh": "短时间窗检出显著偏移。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 60, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "suppressed_complementary",
+                        "n_at_risk_treated": "<5",
+                        "n_at_risk_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "<5",
+                        "events_control": "suppressed_complementary",
+                        "message_zh": "任一治疗组阴性对照事件数少于 5，结果无结论。",
+                    },
+                },
+            ],
+        }
+
+        # 1. Verify UI rendering via Node VM
+        html = self._render_report_in_vm(synthetic_window_red_report, selected_nco="nco_window_only")
+        banner_match = re.search(r'<div class="bm-nco-red-banner"[^>]*>.*?</div>', html, re.S)
+        self.assertIsNotNone(banner_match, html)
+        banner_html = banner_match.group(0)
+        self.assertIn('data-nco-alert-scope="window"', banner_html)
+        self.assertIn("short", banner_html)
+        self.assertIn("0.0010", banner_html)
+        self.assertNotIn("0.7000", banner_html)
+        # Card B badges must remain greyed out
+        self.assertIn("bm-badge-greyed", html)
+        self.assertNotIn("bm-badge-ok", html)
+        # Card C full-period card must stay green/not_alerted while short window is marked red
+        self.assertIn('class="bm-lamp-green" role="status" data-full-period-nco-status="not_alerted"', html)
+        self.assertIn('data-nco-window="short" data-nco-window-alert="1"', html)
+        # Late window small cells must be rendered as masked placeholders (never raw suppressed_complementary)
+        self.assertIn("&lt;5 / 互补遮蔽", html)
+        self.assertIn("小单元格已遮蔽", html)
+        self.assertNotIn("suppressed_complementary", html)
+
+        # 2. Verify Executive Dossier alert detection & HTML rendering
+        is_alert, alert_msg = _detect_nco_alert(synthetic_window_red_report)
+        self.assertTrue(is_alert)
+        self.assertIn("short [1, 14] 日", alert_msg)
+        self.assertIn("0.0010", alert_msg)
+        self.assertIn("全周期阴性对照未报警", alert_msg)
+        self.assertNotIn("加权 95% 区间覆盖无效值", alert_msg)
+
+        section_html = _render_chapter3_benchmark_html(
+            synthetic_window_red_report,
+            gate_passed=True,
+            nco_alert=is_alert,
+        )
+        self.assertNotIn("badge-proximity", section_html)
+        self.assertIn("badge-revoked", section_html)
+        self.assertIn('<div class="subcard" data-full-period-nco-status="not_alerted">', section_html)
+        self.assertIn("residual_confounding_alert = False", section_html)
+        self.assertIn('<div class="blocked-panel" data-nco-time-receipt="1">', section_html)
+        self.assertIn('data-nco-window-alert="1"', section_html)
+        self.assertIn("&lt;5/互补遮蔽", section_html)
+        self.assertNotIn("suppressed_complementary", section_html)
+
+    def test_syn_p01_12_full_period_sparse_1_per_arm_and_cross_request_reslice_blocked_e2e(self):
+        # Round-2 Blocking 1 & 2 E2E (REST + MCP + UI + Executive Dossier):
+        # Part A: 1 NCO event/arm full-period must be masked to <5 across API, UI, and dossier.
+        # Part B: Re-slicing the same (run_id, nco_col) from start_day=15 to start_day=30 must
+        # fail closed with NCO_WINDOW_RESLICE_PROHIBITED across REST and MCP (even after a non-NCO call).
+        import pandas as pd
+        from emulatrx_tte.sample_cohorts import generate_sample_cohort_csv_bytes
+
+        _fname, raw_csv = generate_sample_cohort_csv_bytes("t2dm_cv_carolina")
+        df = pd.read_csv(io.BytesIO(raw_csv))
+        # Sparse 1-event-per-arm NCO column
+        df["nco_sparse_one"] = 0
+        df["nco_sparse_time_days"] = 90
+        # Reslice-probe NCO column (>=5 events in both [15,90] and [30,90], 2 exits between day 15 and 30)
+        df["nco_reslice_probe"] = 0
+        df["nco_reslice_time_days"] = 90
+        for arm_val in ("Linagliptin", "Glimepiride"):
+            arm_idx = df.index[df["initiated_drug"] == arm_val].tolist()
+            df.loc[arm_idx[0], "nco_sparse_one"] = 1
+            df.loc[arm_idx[0], "nco_sparse_time_days"] = 10
+            # 10 exits before day 15, 2 exits on day 20, 10 events on day 50
+            df.loc[arm_idx[:10], "nco_reslice_probe"] = 1
+            df.loc[arm_idx[:10], "nco_reslice_time_days"] = 10
+            df.loc[arm_idx[10:12], "nco_reslice_time_days"] = 20
+            df.loc[arm_idx[12:22], "nco_reslice_probe"] = 1
+            df.loc[arm_idx[12:22], "nco_reslice_time_days"] = 50
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_round2_privacy.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = dict(up.json()["default_mapping"])
+        mapping["treatment_column"] = "initiated_drug"
+        mapping["covariate_columns"] = ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"]
+        mapping["bootstrap_iterations"] = 20
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        # Part A: 1 event/arm full-period NCO
+        sparse_resp = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={
+                "run_id": rid,
+                "nct_id": "NCT01243424",
+                "negative_control_outcome_col": "nco_sparse_one",
+                **_nco_window_fields("nco_sparse_time_days"),
+            },
+        )
+        self.assertEqual(sparse_resp.status_code, 200, sparse_resp.text[:600])
+        sparse_report = sparse_resp.json()
+        self.assertEqual(sparse_report["negative_control"]["status"], "insufficient_events_inconclusive")
+        self.assertEqual(sparse_report["negative_control"]["events_treated"], "<5")
+        self.assertEqual(sparse_report["negative_control"]["events_control"], "<5")
+        self.assertEqual(sparse_report["negative_control_full_period"]["events_treated"], "<5")
+        self.assertEqual(sparse_report["negative_control_full_period"]["events_control"], "<5")
+        self.assertFalse(sparse_report["consistency_conclusion_allowed"])
+
+        sparse_ui = self._render_report_in_vm(sparse_report, selected_nco="nco_sparse_one")
+        self.assertIn("试验臂事件数：&lt;5 · 对照臂事件数：&lt;5", sparse_ui)
+        self.assertNotIn("试验臂事件数：1", sparse_ui)
+        self.assertNotIn("对照臂事件数：1", sparse_ui)
+
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        self.assertIn("干预臂 <code>&lt;5</code> 例 vs 对照臂 <code>&lt;5</code> 例", dossier_resp.text)
+        self.assertNotIn("干预臂 <code>1</code> 例", dossier_resp.text)
+        self.assertNotIn("对照臂 <code>1</code> 例", dossier_resp.text)
+
+        # Part B: Prespecified window lock blocks cross-request 15d vs 30d re-slicing (REST & MCP)
+        w15_payload = {
+            "run_id": rid,
+            "nct_id": "NCT01243424",
+            "negative_control_outcome_col": "nco_reslice_probe",
+            "negative_control_time_col": "nco_reslice_time_days",
+            "negative_control_t0_day": 0,
+            "negative_control_risk_windows": [{"label": "from15", "start_day": 15, "end_day": 90}],
+        }
+        r15 = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w15_payload)
+        self.assertEqual(r15.status_code, 200, r15.text[:600])
+        r15_body = r15.json()
+        rs15 = r15_body["negative_control_windows"][0]["risk_set"]
+        self.assertEqual(rs15["risk_set_coarsening_width"], 5)
+        self.assertIsInstance(rs15["n_at_risk_treated"], str)
+        self.assertRegex(rs15["n_at_risk_treated"], r"^\d+-\d+$")
+        self.assertRegex(rs15["at_risk_fraction_treated"], r"^(?:<10%|\d+-\d+%)$")
+
+        # Identical repeat succeeds; intermediate non-NCO request preserves locked_nco_window_plans.
+        self.assertEqual(self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w15_payload).status_code, 200)
+        self.assertEqual(
+            self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json={"run_id": rid, "nct_id": "NCT01243424"}).status_code,
+            200,
+        )
+        manifest_before = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"]
+
+        # Re-slicing the same (run_id, nco_reslice_probe) to start_day=30 fails closed via REST
+        w30_payload = {
+            **w15_payload,
+            "negative_control_risk_windows": [{"label": "from30", "start_day": 30, "end_day": 90}],
+        }
+        r30 = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=w30_payload)
+        self.assertEqual(r30.status_code, 400, r30.text)
+        self.assertEqual(r30.json()["code"], "NCO_WINDOW_RESLICE_PROHIBITED")
+        self.assertEqual(
+            self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()["manifest_sha256"],
+            manifest_before,
+        )
+
+        # Same re-slice attempt via MCP also fails closed with NCO_WINDOW_RESLICE_PROHIBITED
+        mcp_r30 = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {"name": "benchmark_rct_and_negative_control", "arguments": w30_payload},
+            },
+        )
+        self.assertEqual(mcp_r30.status_code, 200, mcp_r30.text[:600])
+        mcp_res = mcp_r30.json()["result"]
+        self.assertTrue(mcp_res.get("isError"), mcp_res)
+        self.assertIn("NCO_WINDOW_RESLICE_PROHIBITED", mcp_res["content"][0]["text"])
+
+    def test_syn_p01_13_full_rest_and_mcp_response_no_weighted_risk_inversion_10_6_4(self):
+        # Round-3 Blocking 1 E2E regression: 60 subjects/arm with identical covariates across arms
+        # (uniform overlap weights -> weighted_risk would equal exact 10/60=0.166666... and 6/60=0.1),
+        # full-period=10, early [1,14]=6, late [15,90]=4. Recursively verify BOTH full REST and MCP
+        # JSON payloads cannot invert 10, 6, or 4 from any float or integer in any NCO subtree,
+        # while UI and executive dossier render cleanly without NaN/undefined.
+        import pandas as pd
+
+        rows = []
+        for arm_idx, drug in enumerate(("Glimepiride", "Linagliptin")):
+            for i in range(60):
+                if i < 6:
+                    nco_ev, nco_day = 1, 10
+                elif i < 10:
+                    nco_ev, nco_day = 1, 45
+                else:
+                    nco_ev, nco_day = 0, 90
+                rows.append({
+                    "deid_patient_id": f"SYN-R3-{arm_idx}-{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                    "nco_10_6_4": nco_ev,
+                    "nco_10_6_4_days": nco_day,
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r3_10_6_4.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-3 10/6/4 Risk Inversion Guard",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        req_payload = {
+            "run_id": rid,
+            "nct_id": "NCT01243424",
+            "negative_control_outcome_col": "nco_10_6_4",
+            "negative_control_time_col": "nco_10_6_4_days",
+            "negative_control_t0_day": 0,
+            "negative_control_risk_windows": [
+                {"label": "early", "start_day": 1, "end_day": 14},
+                {"label": "late", "start_day": 15, "end_day": 90},
+            ],
+        }
+        rest_resp = self.client.post(BENCHMARK_ENDPOINT, headers=self.auth, json=req_payload)
+        self.assertEqual(rest_resp.status_code, 200, rest_resp.text[:600])
+        rest_body = rest_resp.json()
+
+        mcp_resp = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1064,
+                "method": "tools/call",
+                "params": {"name": "benchmark_rct_and_negative_control", "arguments": req_payload},
+            },
+        )
+        self.assertEqual(mcp_resp.status_code, 200, mcp_resp.text[:600])
+        mcp_result = mcp_resp.json()["result"]
+        self.assertFalse(mcp_result.get("isError"), mcp_result)
+        mcp_body = json.loads(mcp_result["content"][0]["text"])
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        for source_name, body in (("REST", rest_body), ("MCP", mcp_body)):
+            with self.subTest(source=source_name):
+                self.assertEqual(body["status"], "benchmarked")
+                self.assertFalse(body["consistency_conclusion_allowed"])
+                self.assertTrue(body["negative_control"]["risk_metrics_suppressed"])
+                self.assertTrue(body["negative_control_full_period"]["risk_metrics_suppressed"])
+                self.assertEqual(body["negative_control"]["events_treated"], "suppressed_complementary")
+                self.assertEqual(body["negative_control_windows"][0]["diagnostic"]["events_treated"], "suppressed_complementary")
+                self.assertEqual(body["negative_control_windows"][1]["diagnostic"]["events_treated"], "<5")
+                # Recursively verify NO invertible floats (e.g. 10/60=0.1666..., 6/60=0.1, SE/CI) or
+                # exact counts (10, 6, 4, 60) leak anywhere across all NCO subtrees.
+                nco_subtrees = {
+                    k: body.get(k)
+                    for k in (
+                        "negative_control",
+                        "negative_control_full_period",
+                        "negative_control_windows",
+                        "negative_control_window_alerts",
+                    )
+                }
+                leaked = _collect_numbers(nco_subtrees)
+                self.assertEqual(leaked, [], f"{source_name} leaked numeric fields in suppressed NCO response: {leaked}")
+                raw_json = json.dumps(nco_subtrees)
+                self.assertNotIn("0.1666", raw_json)
+                self.assertNotIn("0.0666", raw_json)
+
+        # Verify UI and Executive Dossier render gracefully with zero NaN/undefined
+        ui_html = self._render_report_in_vm(rest_body, selected_nco="nco_10_6_4")
+        self.assertNotIn("NaN", ui_html)
+        self.assertNotIn("undefined", ui_html)
+        self.assertIn("风险与效应数值因小单元格互补遮蔽已隐去", ui_html)
+        self.assertIn("互补遮蔽", ui_html)
+        self.assertIn("&lt;5", ui_html)
+
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        self.assertNotIn("NaN", dossier_resp.text)
+        self.assertNotIn("undefined", dossier_resp.text)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
+
+    def test_syn_p01_14_legacy_b9c52b3_red_json_replay_rest_mcp_nct_mismatch_and_dossier(self):
+        """Replaying legacy b9c52b3 red benchmark_result.json via REST/MCP no-NCO, NCT mismatch, and dossier scrubs window metrics."""
+        import copy
+        import pandas as pd
+
+        # Build a clean completed 60/arm run locked to NCT01243424
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R4_LEG_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r4_legacy_replay.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-4 Legacy Red Replay Scrub",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        # Exact b9c52b3-style persisted red benchmark_result.json:
+        # 60/arm; control full=10, early=6, late=4; treated full=30, early=25, late=5.
+        # Counts were complementarily suppressed, but early weighted_risk_control=0.1 and
+        # window_alerts estimate/p_nco remained unsanitized on disk.
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["full_period", "window"],
+            "primary_nco_overwritten_by_window": False,
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "curated_published_summary",
+                "source_citation": "CAROLINA (JAMA 2019)",
+                "official_title": "CAROLINA",
+                "primary_outcome_title": "3P-MACE",
+                "primary_outcome_timeframe": "Up to 6.3 years",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801, "ci_lower": 0.1763, "ci_upper": 0.4904, "p_value": 0.00003},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162, "ci_lower": 1.6137, "ci_upper": 5.5772, "p_value": 0.0005123},
+                "weighted_hr": None,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162},
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_legacy",
+                "negative_control_time_col": "nco_legacy_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 1095],
+                "risk_windows": [
+                    {"label": "early", "start_day": 1, "end_day": 14},
+                    {"label": "late", "start_day": 15, "end_day": 90},
+                ],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": False,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "n_baseline_total": "120-124",
+                        "n_baseline_treated": "60-64",
+                        "n_baseline_control": "60-64",
+                        "at_risk_fraction_treated": "90-100%",
+                        "at_risk_fraction_control": "90-100%",
+                        "weighted_at_risk_ess_treated": "60-64",
+                        "weighted_at_risk_ess_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "ci_lower": 1.8412,
+                        "ci_upper": 9.4281,
+                        "p_nco": 0.0002345,
+                        "null_value": 1.0,
+                        "ci_excludes_null": True,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "weighted_rd": {"estimate": 19.0 / 60.0, "se": 0.0748},
+                        "weighted_rr": {"estimate": 25.0 / 6.0, "se_log": 0.4167},
+                        "weighted_hr": None,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "small_cell_suppressed": True,
+                        "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": True,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "p_nco": None,
+                        "small_cell_suppressed": True,
+                        "message_zh": "任一治疗组阴性对照事件数少于 5，结果无结论。",
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+        }
+
+        # Locate the persisted run directory for the default auth namespace
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+
+        def _seed_legacy_disk_json():
+            bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        def _assert_clean_replay(label: str, body: dict):
+            self.assertFalse(body["consistency_conclusion_allowed"], f"{label}: must block consistency conclusion")
+            self.assertTrue(body.get("prior_negative_control_alert_preserved"), f"{label}: must flag preserved alert")
+            self.assertTrue(body.get("negative_control_any_alert"), f"{label}: must keep any_alert")
+            self.assertTrue(body.get("window_level_residual_confounding_alert"), f"{label}: must keep window red alert")
+            self.assertTrue(body["negative_control"]["residual_confounding_alert"], f"{label}: must keep full red alert")
+            self.assertTrue(body["negative_control"]["risk_metrics_suppressed"], f"{label}: full risk_metrics_suppressed")
+            self.assertTrue(body["negative_control_windows"][0]["diagnostic"]["risk_metrics_suppressed"], f"{label}: early risk_metrics_suppressed")
+            self.assertTrue(body["negative_control_window_alerts"][0]["risk_metrics_suppressed"], f"{label}: alert risk_metrics_suppressed")
+            nco_subtrees = {
+                k: body.get(k)
+                for k in (
+                    "negative_control",
+                    "negative_control_full_period",
+                    "negative_control_windows",
+                    "negative_control_window_alerts",
+                )
+            }
+            leaked = _collect_numbers(nco_subtrees)
+            self.assertEqual(leaked, [], f"{label} leaked residual numbers from legacy benchmark_result.json: {leaked}")
+            serialized = json.dumps(nco_subtrees)
+            for forbidden in ("0.1", "0.1666", "0.4166", "4.166", "0.0002345", "0.0005123"):
+                self.assertNotIn(forbidden, serialized, f"{label} leaked {forbidden}")
+
+        # 0. Direct executive dossier rendering straight from unsanitized legacy benchmark_result.json on disk
+        _seed_legacy_disk_json()
+        from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
+
+        direct_dossier = render_executive_dossier_from_run_dir(run_dir)
+        self.assertIsNotNone(direct_dossier)
+        direct_html = direct_dossier["html"]
+        self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", direct_html)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", direct_html)
+        for forbidden in ("0.1666", "4.167", "4.166", "0.0002", "0.0005", "NaN", "undefined"):
+            self.assertNotIn(forbidden, direct_html)
+
+        # 1. REST no-NCO replay
+        _seed_legacy_disk_json()
+        rest_replay = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT01243424"},
+        )
+        self.assertEqual(rest_replay.status_code, 200, rest_replay.text[:600])
+        _assert_clean_replay("REST_no_NCO", rest_replay.json())
+
+        # 2. MCP no-NCO replay
+        _seed_legacy_disk_json()
+        mcp_replay = self.client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1401,
+                "method": "tools/call",
+                "params": {
+                    "name": "benchmark_rct_and_negative_control",
+                    "arguments": {"run_id": rid, "nct_id": "NCT01243424"},
+                },
+            },
+        )
+        self.assertEqual(mcp_replay.status_code, 200, mcp_replay.text[:600])
+        mcp_res = mcp_replay.json()["result"]
+        self.assertFalse(mcp_res.get("isError"), mcp_res)
+        _assert_clean_replay("MCP_no_NCO", json.loads(mcp_res["content"][0]["text"]))
+
+        # 3. NCT mismatch fallback replay
+        _seed_legacy_disk_json()
+        nct_mismatch_replay = self.client.post(
+            BENCHMARK_ENDPOINT,
+            headers=self.auth,
+            json={"run_id": rid, "nct_id": "NCT09999999"},
+        )
+        self.assertEqual(nct_mismatch_replay.status_code, 200, nct_mismatch_replay.text[:600])
+        nct_body = nct_mismatch_replay.json()
+        self.assertEqual(nct_body["status"], "blocked_protocol_mismatch")
+        _assert_clean_replay("NCT_mismatch_fallback", nct_body)
+        _assert_clean_replay("Persisted_benchmark_result_after_replay", json.loads(bench_path.read_text(encoding="utf-8")))
+
+        # 4. Executive dossier endpoint after replay must also remain scrubbed
+        dossier_resp = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(dossier_resp.status_code, 200)
+        for forbidden in ("0.1666", "4.167", "4.166", "0.0002", "0.0005", "NaN", "undefined"):
+            self.assertNotIn(forbidden, dossier_resp.text)
+        self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", dossier_resp.text)
+
+    def test_syn_p01_15_direct_artifact_download_mcp_export_and_cached_dossier_scrub_before_replay(self):
+        """Direct REST/MCP artifact downloads & cached executive dossier scrub legacy b9c52b3 files before any benchmark replay."""
+        import copy
+        import hashlib
+        import pandas as pd
+
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R5_DIR_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r5_direct_read.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-5 Direct Artifact & Cached Dossier Scrub",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+        dossier_path = run_dir / "clinician_executive_dossier.html"
+
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control_alert_sources": ["full_period", "window"],
+            "primary_nco_overwritten_by_window": False,
+            "source_receipt": {
+                "nct_id": "NCT01243424",
+                "source_mode": "curated_published_summary",
+                "source_citation": "CAROLINA (JAMA 2019)",
+                "official_title": "CAROLINA",
+                "primary_outcome_title": "3P-MACE",
+                "primary_outcome_timeframe": "Up to 6.3 years",
+                "payload_sha256": "a" * 64,
+                "ipd_used": False,
+            },
+            "negative_control": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "inconclusive_warning": False,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "alert_severity": "high",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "weighted_rd": {"estimate": 20.0 / 60.0, "se": 0.0801},
+                "weighted_rr": {"estimate": 3.0, "se_log": 0.3162},
+                "weighted_hr": None,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_full_period": {
+                "status": "evaluated",
+                "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "ci_lower": 1.6137,
+                "ci_upper": 5.5772,
+                "p_nco": 0.0005123,
+                "null_value": 1.0,
+                "ci_excludes_null": True,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+                "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+            },
+            "negative_control_time_receipt": {
+                "treatment_col": "initiated_drug",
+                "negative_control_outcome_col": "nco_legacy",
+                "negative_control_time_col": "nco_legacy_days",
+                "t0_day": 0,
+                "main_outcome_window_days": [1, 1095],
+                "risk_windows": [
+                    {"label": "early", "start_day": 1, "end_day": 14},
+                    {"label": "late", "start_day": 15, "end_day": 90},
+                ],
+                "run_sha256": "b" * 64,
+                "ipd_used": False,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "denominator_basis": "baseline_cohort_event_indicator",
+                        "risk_set_coarsening_width": 5,
+                        "is_late_window": False,
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "sparse_risk_set_denominator": False,
+                        "risk_set_small_cell_suppressed": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "gate_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "ci_lower": 1.8412,
+                        "ci_upper": 9.4281,
+                        "p_nco": 0.0002345,
+                        "null_value": 1.0,
+                        "ci_excludes_null": True,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "weighted_rd": {"estimate": 19.0 / 60.0, "se": 0.0748},
+                        "weighted_rr": {"estimate": 25.0 / 6.0, "se_log": 0.4167},
+                        "weighted_hr": None,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "small_cell_suppressed": True,
+                        "message_zh": "预先指定的阴性对照在加权后仍显著偏离无效值。",
+                    },
+                },
+                {
+                    "window": {"label": "late", "start_day": 15, "end_day": 90},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "n_at_risk_treated": "60-64",
+                        "n_at_risk_control": "60-64",
+                        "events": "suppressed_complementary",
+                        "events_total": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "sparse_risk_set_denominator": False,
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "insufficient_events_inconclusive",
+                        "residual_confounding_alert": False,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "<5",
+                        "p_nco": None,
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                    "sparse_risk_set_denominator": False,
+                }
+            ],
+        }
+        stale_cached_dossier_html = (
+            "<!doctype html><html><body><h1>LEGACY CACHED DOSSIER</h1>"
+            "<p>early weighted_risk_control=0.1 estimate=4.167 p_nco=0.0002345 full_p=0.0005123</p>"
+            "</body></html>"
+        )
+
+        def _seed_legacy_files():
+            bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+            dossier_path.write_text(stale_cached_dossier_html, encoding="utf-8")
+
+        def _collect_numbers(obj, path=""):
+            found = []
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("start_day", "end_day", "t0_day", "main_outcome_window_days", "risk_set_coarsening_width", "null_value"):
+                        continue
+                    found.extend(_collect_numbers(v, f"{path}.{k}" if path else k))
+            elif isinstance(obj, list):
+                for idx, v in enumerate(obj):
+                    found.extend(_collect_numbers(v, f"{path}[{idx}]"))
+            elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+                found.append((path, obj))
+            return found
+
+        def _assert_clean_bench(label: str, parsed: dict):
+            self.assertFalse(parsed["consistency_conclusion_allowed"], label)
+            self.assertTrue(parsed["negative_control"]["residual_confounding_alert"], label)
+            self.assertTrue(parsed["negative_control"]["risk_metrics_suppressed"], label)
+            self.assertTrue(parsed["negative_control_windows"][0]["diagnostic"]["risk_metrics_suppressed"], label)
+            self.assertTrue(parsed["negative_control_window_alerts"][0]["risk_metrics_suppressed"], label)
+            nco_subtrees = {
+                k: parsed.get(k)
+                for k in (
+                    "negative_control",
+                    "negative_control_full_period",
+                    "negative_control_windows",
+                    "negative_control_window_alerts",
+                )
+            }
+            leaked = _collect_numbers(nco_subtrees)
+            self.assertEqual(leaked, [], f"{label} leaked numeric values: {leaked}")
+            serialized = json.dumps(nco_subtrees)
+            for tok in ("0.1", "0.1666", "0.4166", "4.166", "0.0002345", "0.0005123"):
+                self.assertNotIn(tok, serialized, f"{label} leaked {tok}")
+
+        def _assert_clean_html(label: str, html_text: str):
+            self.assertNotIn("LEGACY CACHED DOSSIER", html_text, label)
+            self.assertIn("NEGATIVE_CONTROL_BIAS_DETECTED", html_text, label)
+            self.assertIn("小单元格互补遮蔽：精确风险与效应数值已隐去", html_text, label)
+            for tok in ("weighted_risk_control=0.1", "4.167", "0.0002345", "0.0005123", "0.1666", "NaN", "undefined"):
+                self.assertNotIn(tok, html_text, f"{label} leaked {tok}")
+
+        mcp_headers = {"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"}
+
+        def _mcp_call(req_id: int, tool_name: str, args: dict) -> dict:
+            resp = self.client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text[:600])
+            res = resp.json()["result"]
+            self.assertFalse(res.get("isError"), res)
+            return json.loads(res["content"][0]["text"])
+
+        # Seed legacy disk artifacts WITHOUT calling POST /api/v1/tte/benchmark (zero replay!)
+        # 1. Direct REST /runs/{run_id}/artifacts/benchmark_result.json & clinician_executive_dossier.html
+        _seed_legacy_files()
+        rest_bench = self.client.get(f"/runs/{rid}/artifacts/benchmark_result.json", headers=self.auth)
+        self.assertEqual(rest_bench.status_code, 200)
+        _assert_clean_bench("REST_artifact_benchmark_result", json.loads(rest_bench.content.decode("utf-8")))
+
+        rest_dossier_art = self.client.get(f"/runs/{rid}/artifacts/clinician_executive_dossier.html", headers=self.auth)
+        self.assertEqual(rest_dossier_art.status_code, 200)
+        _assert_clean_html("REST_artifact_dossier", rest_dossier_art.content.decode("utf-8"))
+
+        _seed_legacy_files()
+        rest_alias_art = self.client.get(f"/runs/{rid}/artifacts/clinical_summary_report.html", headers=self.auth)
+        self.assertEqual(rest_alias_art.status_code, 200)
+        _assert_clean_html("REST_artifact_dossier_alias", rest_alias_art.content.decode("utf-8"))
+
+        # Verify Scope-A manifest sha256/size_bytes match returned bytes 100%
+        manifest = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+        by_name = {item["name"]: item for item in manifest["artifacts"]}
+        self.assertEqual(by_name["benchmark_result.json"]["size_bytes"], len(rest_bench.content))
+        self.assertEqual(by_name["benchmark_result.json"]["sha256"], hashlib.sha256(rest_bench.content).hexdigest())
+        self.assertEqual(by_name["clinician_executive_dossier.html"]["size_bytes"], len(rest_dossier_art.content))
+        self.assertEqual(by_name["clinician_executive_dossier.html"]["sha256"], hashlib.sha256(rest_dossier_art.content).hexdigest())
+
+        # 2. Direct REST /api/v1/tte/runs/{run_id}/executive-dossier against fresh legacy cached files
+        _seed_legacy_files()
+        direct_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertEqual(direct_exec.status_code, 200)
+        _assert_clean_html("REST_executive_dossier_endpoint", direct_exec.text)
+
+        # 3. Direct MCP export_tte_artifact (json, text, base64_chunk) & read_tte_artifact alias before any replay
+        _seed_legacy_files()
+        exp_json = _mcp_call(1501, "export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "json"})
+        _assert_clean_bench("MCP_export_json", exp_json["json"])
+
+        _seed_legacy_files()
+        exp_text = _mcp_call(1502, "export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "text"})
+        _assert_clean_bench("MCP_export_text", json.loads(exp_text["text"]))
+
+        _seed_legacy_files()
+        chunks = []
+        offset = 0
+        last_chunk = None
+        while True:
+            last_chunk = _mcp_call(
+                1503,
+                "export_tte_artifact",
+                {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "base64_chunk", "offset": offset, "limit": 16384},
+            )
+            chunks.append(base64.b64decode(last_chunk["data"]))
+            if last_chunk["eof"]:
+                break
+            offset = last_chunk["next_offset"]
+        raw_b64_bench = b"".join(chunks)
+        self.assertEqual(len(raw_b64_bench), last_chunk["size_bytes"])
+        self.assertEqual(hashlib.sha256(raw_b64_bench).hexdigest(), last_chunk["sha256"])
+        _assert_clean_bench("MCP_export_base64_chunk", json.loads(raw_b64_bench.decode("utf-8")))
+
+        _seed_legacy_files()
+        read_chunks = []
+        r_offset = 0
+        while True:
+            rc = _mcp_call(1504, "read_tte_artifact", {"run_id": rid, "name": "benchmark_result.json", "offset": r_offset, "limit": 16384})
+            read_chunks.append(base64.b64decode(rc["data"]))
+            if rc["next_offset"] >= rc["total_bytes"]:
+                break
+            r_offset = rc["next_offset"]
+        raw_read_bench = b"".join(read_chunks)
+        _assert_clean_bench("MCP_read_tte_artifact", json.loads(raw_read_bench.decode("utf-8")))
+
+        # MCP export clinician_executive_dossier.html (text & base64_chunk) & read_tte_artifact alias
+        _seed_legacy_files()
+        exp_dossier_txt = _mcp_call(
+            1505,
+            "export_tte_artifact",
+            {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"},
+        )
+        _assert_clean_html("MCP_export_dossier_text", exp_dossier_txt["text"])
+
+        _seed_legacy_files()
+        d_chunks = []
+        d_off = 0
+        d_last = None
+        while True:
+            d_last = _mcp_call(
+                1506,
+                "export_tte_artifact",
+                {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "base64_chunk", "offset": d_off, "limit": 16384},
+            )
+            d_chunks.append(base64.b64decode(d_last["data"]))
+            if d_last["eof"]:
+                break
+            d_off = d_last["next_offset"]
+        raw_d_bytes = b"".join(d_chunks)
+        self.assertEqual(len(raw_d_bytes), d_last["size_bytes"])
+        self.assertEqual(hashlib.sha256(raw_d_bytes).hexdigest(), d_last["sha256"])
+        _assert_clean_html("MCP_export_dossier_base64", raw_d_bytes.decode("utf-8"))
+
+        mcp_manifest = _mcp_call(1507, "get_tte_artifact_manifest", {"run_id": rid})
+        mcp_by_name = {item["name"]: item for item in mcp_manifest["artifacts"]}
+        self.assertEqual(mcp_by_name["benchmark_result.json"]["sha256"], last_chunk["sha256"])
+        self.assertEqual(mcp_by_name["benchmark_result.json"]["size_bytes"], last_chunk["size_bytes"])
+        self.assertEqual(mcp_by_name["clinician_executive_dossier.html"]["sha256"], d_last["sha256"])
+        self.assertEqual(mcp_by_name["clinician_executive_dossier.html"]["size_bytes"], d_last["size_bytes"])
+
+        # 4. Read-only fallback: even when atomic write fails (simulated OSError), zero raw legacy bytes leak
+        _seed_legacy_files()
+        with mock.patch("emulatrx_preview.tte_runner._atomic_write_private_json", side_effect=PermissionError("read-only mount")):
+            ro_manifest = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth).json()
+            ro_bench = self.client.get(f"/runs/{rid}/artifacts/benchmark_result.json", headers=self.auth)
+            ro_dossier = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+            self.assertEqual(ro_bench.status_code, 200)
+            self.assertEqual(ro_dossier.status_code, 200)
+            _assert_clean_bench("ReadOnly_REST_bench", json.loads(ro_bench.content.decode("utf-8")))
+            _assert_clean_html("ReadOnly_REST_dossier", ro_dossier.text)
+            ro_by_name = {item["name"]: item for item in ro_manifest["artifacts"]}
+            self.assertEqual(ro_by_name["benchmark_result.json"]["size_bytes"], len(ro_bench.content))
+            self.assertEqual(ro_by_name["benchmark_result.json"]["sha256"], hashlib.sha256(ro_bench.content).hexdigest())
+            self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["size_bytes"], len(ro_dossier.text.encode("utf-8")))
+            self.assertEqual(ro_by_name["clinician_executive_dossier.html"]["sha256"], hashlib.sha256(ro_dossier.text.encode("utf-8")).hexdigest())
+
+    def test_syn_p01_16_corrupted_benchmark_json_and_dossier_rerender_failure_fail_closed(self):
+        """Corrupted legacy benchmark_result.json or dossier re-render exceptions fail closed with zero raw-byte leakage."""
+        import copy
+        import pandas as pd
+        from emulatrx_tte._common import ContractError
+
+        rows = []
+        for arm_idx, drug in ((1, "Linagliptin"), (0, "Glimepiride")):
+            for i in range(60):
+                rows.append({
+                    "deid_patient_id": f"SYN_R6_FC_{arm_idx}_{i:03d}",
+                    "initiated_drug": drug,
+                    "age_years": 62.0 + (i % 10),
+                    "female": int(i % 2 == 0),
+                    "egfr_ml_min": 75.0 + (i % 8),
+                    "hba1c_pct": 7.4 + 0.1 * (i % 5),
+                    "prior_ascvd": int(i % 3 == 0),
+                    "followup_months": 12.0 + float(i % 24),
+                    "mace_outcome": "3P_MACE" if i < 18 else "Censored_Alive",
+                })
+        df = pd.DataFrame(rows)
+        csv_bytes = df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+        up = self.client.post(
+            "/api/sessions/upload",
+            headers=self.auth,
+            files={"file": ("syn_r6_fail_closed.csv", io.BytesIO(csv_bytes), "text/csv")},
+            data={"user_note": ""},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        sid = up.json()["session_id"]
+        sr = self.client.post(
+            "/api/rcts/search",
+            headers=self.auth,
+            json={"session_id": sid, "project_mode": "user_cohort", "query": "NCT01243424"},
+        )
+        carolina_rct = next(c for c in sr.json()["candidates"] if c["nct_id"] == "NCT01243424")
+        mapping = {
+            "id_column": "deid_patient_id",
+            "study_title": "SYN Round-6 Fail-Closed Sanitization",
+            "treatment_column": "initiated_drug",
+            "comparator_value": "Glimepiride",
+            "active_value": "Linagliptin",
+            "time_column": "followup_months",
+            "time_unit": "months",
+            "outcome_column": "mace_outcome",
+            "primary_event_values": ["3P_MACE"],
+            "competing_event_values": [],
+            "censor_values": ["Censored_Alive"],
+            "covariate_columns": ["age_years", "female", "egfr_ml_min", "hba1c_pct", "prior_ascvd"],
+            "eligibility_criteria": [],
+            "horizon_days": [365, 730, 1095],
+            "administrative_end_day": 1200,
+            "weight_method": "overlap",
+            "max_abs_smd": 0.10,
+            "min_ess_ratio": 0.20,
+            "positivity_epsilon": 0.01,
+            "bootstrap_iterations": 20,
+            "seed": 42,
+        }
+        run_resp = self.client.post(
+            "/api/v1/tte/run",
+            headers=self.auth,
+            json={"project_mode": "user_cohort", "session_id": sid, "mapping": mapping, "target_rct": carolina_rct},
+        )
+        self.assertEqual(run_resp.status_code, 202, run_resp.text)
+        finished = self._wait_dual_run(run_resp.json()["run_id"])
+        self.assertEqual(finished["state"], "completed")
+        rid = finished["run_id"]
+
+        run_dirs = list(self.runs_dir.rglob(rid))
+        run_dir = next(d for d in run_dirs if d.is_dir() and (d / "status.json").is_file())
+        bench_path = run_dir / "benchmark_result.json"
+        dossier_path = run_dir / "clinician_executive_dossier.html"
+        alias_path = run_dir / "clinical_summary_report.html"
+
+        legacy_b9c52b3_json = {
+            "status": "benchmarked",
+            "benchmarkable": True,
+            "ipd_used": False,
+            "consistency_conclusion_allowed": False,
+            "overall_validity_flag": "high_residual_bias_risk",
+            "window_level_residual_confounding_alert": True,
+            "negative_control_any_alert": True,
+            "negative_control": {
+                "status": "evaluated",
+                "residual_confounding_alert": True,
+                "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                "primary_estimand": "rr",
+                "estimate": 3.0,
+                "p_nco": 0.0005123,
+                "weighted_risk_treated": 0.5,
+                "weighted_risk_control": 10.0 / 60.0,
+                "events_treated": "suppressed_complementary",
+                "events_control": "suppressed_complementary",
+                "small_cell_suppressed": True,
+            },
+            "negative_control_windows": [
+                {
+                    "window": {"label": "early", "start_day": 1, "end_day": 14},
+                    "risk_set": {
+                        "n_at_risk": "120-124",
+                        "events": "suppressed_complementary",
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "events_small_cell_suppressed": True,
+                        "small_cell_suppressed": True,
+                    },
+                    "diagnostic": {
+                        "status": "evaluated",
+                        "residual_confounding_alert": True,
+                        "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                        "primary_estimand": "rr",
+                        "estimate": 25.0 / 6.0,
+                        "p_nco": 0.0002345,
+                        "weighted_risk_treated": 25.0 / 60.0,
+                        "weighted_risk_control": 0.1,
+                        "events_treated": "suppressed_complementary",
+                        "events_control": "suppressed_complementary",
+                        "small_cell_suppressed": True,
+                    },
+                },
+            ],
+            "negative_control_window_alerts": [
+                {
+                    "label": "early",
+                    "start_day": 1,
+                    "end_day": 14,
+                    "alert_code": "NEGATIVE_CONTROL_BIAS_DETECTED",
+                    "estimate": 25.0 / 6.0,
+                    "p_nco": 0.0002345,
+                    "n_at_risk": "120-124",
+                    "events": "suppressed_complementary",
+                }
+            ],
+        }
+        stale_cached_html = (
+            "<!doctype html><html><body><h1>STALE_RAW_DOSSIER_SENTINEL</h1>"
+            "<p>weighted_risk_control=0.1 estimate=4.167 p_nco=0.0002345</p></body></html>"
+        )
+        forbidden_leaks = (
+            "weighted_risk_control",
+            "0.1666",
+            "4.167",
+            "0.0002345",
+            "0.0005123",
+            "STALE_RAW_DOSSIER_SENTINEL",
+            "CORRUPT_TAIL_SENTINEL",
+        )
+        mcp_headers = {"Authorization": "Bearer " + "m" * 40, "Accept": "application/json, text/event-stream"}
+
+        def _mcp_raw(req_id: int, tool_name: str, args: dict) -> dict:
+            resp = self.client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text[:600])
+            return resp.json()
+
+        def _assert_no_leaks(label: str, text: str):
+            for tok in forbidden_leaks:
+                self.assertNotIn(tok, text, f"{label} leaked {tok!r} in error body: {text[:400]}")
+
+        # Scenario A: Corrupted legacy benchmark_result.json (valid JSON prefix containing 0.1 + trailing garbage)
+        corrupted_payload = json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False) + "\nCORRUPT_TAIL_SENTINEL{{{"
+        bench_path.write_text(corrupted_payload, encoding="utf-8")
+        dossier_path.write_text(stale_cached_html, encoding="utf-8")
+        alias_path.write_text(stale_cached_html, encoding="utf-8")
+
+        # Direct runner method must raise ARTIFACT_SANITIZATION_FAILED (never return raw_bytes)
+        with self.assertRaises(ContractError) as direct_ctx:
+            self.service.runner._read_sanitized_artifact_bytes(rid, bench_path, "benchmark_result.json")  # noqa: SLF001
+        self.assertEqual(direct_ctx.exception.code, "ARTIFACT_SANITIZATION_FAILED")
+        _assert_no_leaks("direct_read_sanitized_corrupt", str(direct_ctx.exception))
+
+        # REST downloads (benchmark_result.json, clinician_executive_dossier.html, clinical_summary_report.html)
+        for art_name in ("benchmark_result.json", "clinician_executive_dossier.html", "clinical_summary_report.html"):
+            r = self.client.get(f"/runs/{rid}/artifacts/{art_name}", headers=self.auth)
+            self.assertGreaterEqual(r.status_code, 400, f"REST artifact {art_name} must fail closed on corrupt JSON")
+            _assert_no_leaks(f"REST_artifact_{art_name}_corrupt", r.text)
+
+        # REST executive-dossier endpoint & manifest endpoint
+        r_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+        self.assertGreaterEqual(r_exec.status_code, 400)
+        self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_exec.text)
+        _assert_no_leaks("REST_exec_dossier_corrupt", r_exec.text)
+
+        r_man = self.client.get(f"/api/runs/{rid}/manifest", headers=self.auth)
+        self.assertGreaterEqual(r_man.status_code, 400)
+        self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_man.text)
+        _assert_no_leaks("REST_manifest_corrupt", r_man.text)
+
+        # MCP export_tte_artifact (json, text, base64_chunk) & read_tte_artifact on benchmark_result.json and dossier
+        for idx, (tool_name, args) in enumerate([
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "json"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "text"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "benchmark_result.json", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+            ("read_tte_artifact", {"run_id": rid, "name": "benchmark_result.json", "offset": 0, "limit": 16384}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"}),
+            ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinical_summary_report.html", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+            ("read_tte_artifact", {"run_id": rid, "name": "clinician_executive_dossier.html", "offset": 0, "limit": 16384}),
+        ], start=1601):
+            mcp_out = _mcp_raw(idx, tool_name, args)
+            mcp_res = mcp_out.get("result") or {}
+            self.assertTrue(mcp_res.get("isError") or "error" in mcp_out, f"MCP {tool_name}({args}) must fail closed: {mcp_out}")
+            raw_txt = json.dumps(mcp_out, ensure_ascii=False)
+            self.assertIn("ARTIFACT_SANITIZATION_FAILED", raw_txt)
+            _assert_no_leaks(f"MCP_{tool_name}_{idx}_corrupt", raw_txt)
+
+        # Scenario B: Valid legacy benchmark_result.json + stale cached dossier/alias HTML,
+        # while dossier re-rendering raises ValueError, ContractError, or OSError.
+        for exc_idx, exc_obj in enumerate([
+            ValueError("synthetic render value error"),
+            ContractError("INVALID_DOSSIER_FIELD_TYPE", "synthetic dossier contract error"),
+            OSError("synthetic dossier read failure"),
+        ], start=1):
+            with self.subTest(render_exception=type(exc_obj).__name__):
+                bench_path.write_text(json.dumps(copy.deepcopy(legacy_b9c52b3_json), ensure_ascii=False), encoding="utf-8")
+                dossier_path.write_text(stale_cached_html, encoding="utf-8")
+                alias_path.write_text(stale_cached_html, encoding="utf-8")
+                with mock.patch("emulatrx_preview.tte_runner.render_executive_dossier_from_run_dir", side_effect=exc_obj):
+                    for art_name in ("clinician_executive_dossier.html", "clinical_summary_report.html"):
+                        r = self.client.get(f"/runs/{rid}/artifacts/{art_name}", headers=self.auth)
+                        self.assertGreaterEqual(r.status_code, 400, f"REST {art_name} must fail closed on {exc_obj!r}")
+                        _assert_no_leaks(f"REST_{art_name}_{type(exc_obj).__name__}", r.text)
+
+                    r_exec = self.client.get(f"/api/v1/tte/runs/{rid}/executive-dossier", headers=self.auth)
+                    self.assertGreaterEqual(r_exec.status_code, 400)
+                    self.assertIn("ARTIFACT_SANITIZATION_FAILED", r_exec.text)
+                    _assert_no_leaks(f"REST_exec_{type(exc_obj).__name__}", r_exec.text)
+
+                    for sub_i, (tool_name, args) in enumerate([
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "text"}),
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinician_executive_dossier.html", "mode": "base64_chunk", "offset": 0, "limit": 16384}),
+                        ("export_tte_artifact", {"run_id": rid, "artifact_name": "clinical_summary_report.html", "mode": "text"}),
+                        ("read_tte_artifact", {"run_id": rid, "name": "clinician_executive_dossier.html", "offset": 0, "limit": 16384}),
+                    ], start=1):
+                        mcp_out = _mcp_raw(1650 + exc_idx * 10 + sub_i, tool_name, args)
+                        mcp_res = mcp_out.get("result") or {}
+                        self.assertTrue(mcp_res.get("isError") or "error" in mcp_out, f"MCP {tool_name} must fail closed: {mcp_out}")
+                        raw_txt = json.dumps(mcp_out, ensure_ascii=False)
+                        self.assertIn("ARTIFACT_SANITIZATION_FAILED", raw_txt)
+                        _assert_no_leaks(f"MCP_{tool_name}_{type(exc_obj).__name__}", raw_txt)
 
 
 if __name__ == "__main__":
