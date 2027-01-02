@@ -222,6 +222,34 @@ def _mask_small(n: int) -> int | str:
     return "<5" if n < 5 else n
 
 
+def _attach_optimizer_failure_diagnostics(row: dict, exc: _GateBlockedError) -> None:
+    code = str(getattr(exc, "code", "") or "OPTIMIZER_CONVERGENCE_FAILED")
+    if code and code not in row["block_reasons"]:
+        row["block_reasons"].append(code)
+    diag = getattr(exc, "diagnostics", None)
+    if not isinstance(diag, dict):
+        diag = {}
+    nested = diag.get("optimizer_convergence_diagnostics")
+    src = nested if isinstance(nested, dict) else diag
+    nit_val = src.get("nit")
+    status_val = src.get("optimizer_status")
+    row["optimizer_converged"] = False
+    row["optimizer_error_code"] = code
+    row["optimizer_convergence_diagnostics"] = {
+        "error_code": code,
+        "estimator": str(src.get("estimator", "weighting.binary_logistic_mle")),
+        "method": str(src.get("method", "newton_raphson")),
+        "nit": int(nit_val) if nit_val is not None else None,
+        "grad_norm": src.get("grad_norm"),
+        "grad_norm_finite": bool(src.get("grad_norm_finite", False)),
+        "param_norm": src.get("param_norm"),
+        "param_norm_finite": bool(src.get("param_norm_finite", False)),
+        "optimizer_status": int(status_val) if status_val is not None else None,
+        "optimizer_message": str(src.get("optimizer_message", str(exc))),
+        "policy_mode": str(src.get("policy_mode", "")),
+    }
+
+
 def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], horizon: float,
                       origin_day: float, min_ratio: float, positivity_eps: float, smd_limit: float,
                       rng: np.random.Generator, bootstrap_iterations: int) -> dict:
@@ -243,7 +271,11 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         return row
     try:
         w, ess0, ess1, smd, constant, e = _fit(X, arm, positivity_eps)
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError, _GateBlockedError):
+    except _GateBlockedError as exc:
+        reasons.append("PROPENSITY_SEPARATION")
+        _attach_optimizer_failure_diagnostics(row, exc)
+        return row
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
         reasons.append("PROPENSITY_SEPARATION")
         return row
     row.update(ess_control=round(ess0, 6) if n0 >= 5 else None,
@@ -267,6 +299,7 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         return row
     log_rrs: list[float] = []
     rds: list[float] = []
+    last_opt_exc: _GateBlockedError | None = None
     for _ in range(bootstrap_iterations):
         idx = rng.integers(0, len(df), len(df))
         ba, bt, be = arm[idx], time[idx], event[idx]
@@ -275,6 +308,9 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         try:
             bw, *_ = _fit(X[idx], ba, positivity_eps)
             bc0, bc1 = _cif(bt, be, ba, bw, horizon, origin_day)
+        except _GateBlockedError as exc:
+            last_opt_exc = exc
+            continue
         except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             continue
         if bc0 > 0 and bc1 > 0:
@@ -282,6 +318,8 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
             rds.append(bc1 - bc0)
     if len(log_rrs) < max(20, math.ceil(bootstrap_iterations * 0.8)):
         reasons.append("PROPENSITY_SEPARATION")
+        if last_opt_exc is not None:
+            _attach_optimizer_failure_diagnostics(row, last_opt_exc)
         return row
     var = float(np.var(log_rrs, ddof=1))
     if var <= 0 or not math.isfinite(var):

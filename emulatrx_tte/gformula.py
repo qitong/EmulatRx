@@ -173,28 +173,24 @@ def _transition_features(cur,history,p,cov_index):
     x += [prior,sum(h['treatment'] for h in history)]
     return x
 
-def _gformula_binary_complete_separation(z, y, beta):
-    if z.size == 0 or not np.all(np.isfinite(z)) or not np.all(np.isfinite(beta)):
+def _gformula_binary_complete_separation(z, y):
+    """Scale-invariant Albert & Anderson (1984) strict linear separation certificate."""
+    if z.size == 0 or not np.all(np.isfinite(z)):
         return False
     if not np.all((y == 0.0) | (y == 1.0)):
         return False
     n0 = int(np.sum(y == 0.0)); n1 = int(np.sum(y == 1.0))
-    if n0 < 2 or n1 < 2:
-        return False
-    max_slope = float(np.max(np.abs(beta[1:]))) if beta.size > 1 else 0.0
-    if max_slope <= 25.0:
+    if n0 < 1 or n1 < 1:
         return False
     return bool(np.all(((2.0 * y - 1.0) * z) > 0.0))
 
-def _gformula_multinomial_complete_separation(eta, y, codes, beta):
-    if eta.size == 0 or not np.all(np.isfinite(eta)) or not np.all(np.isfinite(beta)):
+def _gformula_multinomial_complete_separation(eta, y, codes):
+    """Scale-invariant Albert & Anderson (1984) strict multinomial separation certificate."""
+    if eta.size == 0 or not np.all(np.isfinite(eta)):
         return False
     all_codes = [0, *codes]
     counts = [int(np.sum(y == c)) for c in all_codes]
-    if sum(1 for c in counts if c >= 2) < 2:
-        return False
-    max_slope = float(np.max(np.abs(beta[:, 1:]))) if beta.shape[1] > 1 else 0.0
-    if max_slope <= 25.0:
+    if sum(1 for c in counts if c >= 1) < 2:
         return False
     code_to_col = {c: idx for idx, c in enumerate(all_codes)}
     cols = np.array([code_to_col[int(v)] for v in y], dtype=int)
@@ -233,8 +229,11 @@ def _fit(X,y,kind,*,maxiter=None):
         return b,sigma
     def fun(b):
         z=X@b;p=expit(z);ridge=1e-6*np.dot(b[1:],b[1:])
-        nll_terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y)*z,np.logaddexp(0.0,z)-y*z)
-        loss=float(nll_terms.sum())+ridge
+        if np.all(np.isfinite(z)) and float(np.max(np.abs(z)))<=500.0:
+            loss=np.logaddexp(0,z).sum()-y@z+ridge
+        else:
+            nll_terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y)*z,np.logaddexp(0.0,z)-y*z)
+            loss=float(nll_terms.sum())+ridge
         grad=X.T@(p-y);grad[1:]+=2e-6*b[1:]
         return float(loss),grad
     opts={'maxiter':int(maxiter)} if maxiter is not None else None
@@ -253,7 +252,7 @@ def _fit(X,y,kind,*,maxiter=None):
     finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(z_final)))
     grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
     param_norm=float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float('nan')
-    separated=bool(finite_all and _gformula_binary_complete_separation(z_final,y,beta))
+    separated=bool(finite_all and _gformula_binary_complete_separation(z_final,y))
     converged=bool(fit.success and finite_all and not separated)
     if not finite_all:
         status=3;message='Non-finite parameters, objective, or gradient in g-formula binary GLM'
@@ -301,7 +300,7 @@ def _multinomial_fit(X,y,codes,*,maxiter=500):
     finite_all=bool(np.all(np.isfinite(flat_x)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(eta_final)))
     grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
     param_norm=float(np.max(np.abs(flat_x))) if np.all(np.isfinite(flat_x)) else float('nan')
-    separated=bool(finite_all and _gformula_multinomial_complete_separation(eta_final,y,codes,beta))
+    separated=bool(finite_all and _gformula_multinomial_complete_separation(eta_final,y,codes))
     converged=bool(fitted.success and finite_all and not separated)
     if not finite_all:
         status=3;message='Non-finite parameters, objective, or gradient in g-formula multinomial GLM'

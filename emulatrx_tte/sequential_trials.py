@@ -227,8 +227,12 @@ def _logistic_fit(X,y,w=None,*,maxiter=300,gtol=1e-7):
         return np.zeros(width,float)
     def loss(b):
         z=X_arr@b;p=expit(z)
-        terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y_arr)*z,np.logaddexp(0.0,z)-y_arr*z)
-        return float(np.dot(terms,w_arr))/scale,(X_arr.T@(w_arr*(p-y_arr)))/scale
+        if np.all(np.isfinite(z)) and float(np.max(np.abs(z)))<=500.0:
+            nll=float(np.logaddexp(0,z)@w_arr-(y_arr*z)@w_arr)
+        else:
+            terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y_arr)*z,np.logaddexp(0.0,z)-y_arr*z)
+            nll=float(np.dot(terms,w_arr))
+        return nll,X_arr.T@(w_arr*(p-y_arr))
     fit=minimize(loss,np.zeros(width),jac=True,method='BFGS',options={'gtol':gtol,'maxiter':int(maxiter)})
     beta=np.asarray(fit.x,float)
     nit=int(getattr(fit,'nit',0))
@@ -243,35 +247,23 @@ def _logistic_fit(X,y,w=None,*,maxiter=300,gtol=1e-7):
         nll=float('nan');grad=np.full_like(beta,np.nan);z_cur=np.full(len(X_arr),np.nan)
     finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(nll) and np.all(np.isfinite(grad)) and np.all(np.isfinite(z_cur)))
     grad_norm=float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else float('nan')
+    mean_grad_norm=(grad_norm/max(scale,1.0)) if math.isfinite(grad_norm) else float('nan')
     separated=bool(finite_all and _has_weighted_binary_complete_separation(z_cur,y_arr,w_arr))
-    converged=bool(fit.success and finite_all and not separated and grad_norm<=max(gtol,1e-6))
-    if (not converged) and finite_all and (not separated) and status==2 and nit<int(maxiter) and grad_norm<=1e-4:
-        for _ in range(10):
-            if grad_norm<=gtol:
-                converged=True;status=0;message='Optimization terminated successfully after exact Newton polish'
-                break
-            p_cur=expit(z_cur)
-            wt=w_arr*p_cur*(1.0-p_cur)
-            H=(X_arr*(wt/scale)[:,None]).T@X_arr
-            try: step=np.linalg.solve(H,grad)
-            except np.linalg.LinAlgError: break
-            if not np.all(np.isfinite(step)): break
-            alpha=1.0;improved=False
-            while alpha>=1e-6:
-                cand=beta-alpha*step
-                cand_nll,cand_grad=loss(cand)
-                if math.isfinite(cand_nll) and np.all(np.isfinite(cand_grad)):
-                    cand_gn=float(np.max(np.abs(cand_grad)))
-                    if cand_nll<=nll+1e-11 and cand_gn<grad_norm:
-                        beta=cand;nll=cand_nll;grad=cand_grad;grad_norm=cand_gn;z_cur=X_arr@beta;nit+=1;improved=True
-                        break
-                alpha*=0.5
-            if not improved: break
-        if np.all(np.isfinite(z_cur)) and _has_weighted_binary_complete_separation(z_cur,y_arr,w_arr):
-            separated=True;converged=False
-        elif np.all(np.isfinite(beta)) and np.all(np.isfinite(grad)) and grad_norm<=gtol:
-            converged=True;status=0;message='Optimization terminated successfully after exact Newton polish'
-    finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(nll) and np.all(np.isfinite(grad)) and np.all(np.isfinite(z_cur)))
+    precision_floor_converged=bool(
+        (not fit.success)
+        and finite_all
+        and (not separated)
+        and status==2
+        and 'precision loss' in message.lower()
+        and 0<nit<int(maxiter)
+        and scale>1.0
+        and math.isfinite(mean_grad_norm)
+        and mean_grad_norm<=max(gtol,1e-7)
+    )
+    converged=bool((fit.success or precision_floor_converged) and finite_all and (not separated) and math.isfinite(mean_grad_norm) and mean_grad_norm<=max(gtol,1e-6))
+    if precision_floor_converged and converged:
+        status=0
+        message='Optimization converged to per-weight KKT tolerance at float64 unscaled-sum line-search floor'
     param_norm=float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float('nan')
     if not finite_all:
         converged=False;status=3;message='Non-finite parameters, objective, or gradient in sequential logistic MLE'

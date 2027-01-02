@@ -17,13 +17,13 @@
 - **修复方案（零口径改写）**：
   - 多项路径（`multinomial_logistic_nll_and_grad`）：移除硬截断，使用无截断稳定 `scipy.special.logsumexp` 计算负对数似然 $\sum_{i=1}^n (\operatorname{lse}_i - \eta_{i, A_i})$ 与完全匹配的解析梯度 $(P_{:,1:} - Y_{:,1:})^T X_{\text{aug}}$；准分离夹具梯度误差由 `~24.5` 降至 `< 1e-6`（实测 `10^-9 ~ 10^-7` 量级）。
   - 二元路径（`binary_logistic_nll_and_grad`）：采用分段无抵消稳定形式 $\eta \ge 0 \Rightarrow \operatorname{logaddexp}(0,-\eta)+(1-y)\eta$，$\eta < 0 \Rightarrow \operatorname{logaddexp}(0,\eta)-y\eta$，保持精确无惩罚 MLE 得分方程 $X_{\text{aug}}^T (y - \hat{p}) = 0$（确保 Li et al. 2018 重叠加权有限样本精确均衡），严禁引入 Firth/Ridge 惩罚。
-- **BFGS 浮点线搜索精度瓶颈与无偏精化**：
-  - 在大样本无归一化求和目标下，当梯度范数已低至 $10^{-10}$ 时，目标函数二次下降量 $\Delta f < \epsilon_{\text{mach}} f$ 会使 SciPy `BFGS` 报 `status=2`（`precision loss`）。
-  - `sequential_trials._logistic_fit` 改用等价常数缩放的加权平均负对数似然（最小化点完全一致，零惩罚）；对真正已处于健康内点二次收敛域内的 `status=2`（要求非完全分离、全有限、`nit < maxiter`、均值梯度范数 $\le 10^{-4}$），执行精确牛顿步精化直至满足梯度阈值，使健康队列 100% 达标收敛、零误杀且保持既有 `SYN-*` 回归零漂移。
-- **完全线性分离精确判据（Albert & Anderson 1984）**：
+- **BFGS 浮点线搜索精度下界与健康零漂移保障**：
+  - 在大样本无归一化求和目标下，当每权重平均梯度范数 $\|\nabla L(\beta)\|_\infty / \sum w_i$ 已降至 $\sqrt{2\epsilon_{\text{mach}}} \approx 2 \times 10^{-8} < \text{gtol}=10^{-7}$ 时，二次下降量 $\Delta f < \epsilon_{\text{mach}} f$ 会使 SciPy `BFGS` 报 `status=2`（`precision loss`）。
+  - `sequential_trials._logistic_fit` 在健康非分离路径原样保留基线无缩放 BFGS 目标、梯度与容差（`np.logaddexp(0, z) @ w - (y * z) @ w`，`gtol=1e-7, maxiter=300`），仅当 `status=2` 且消息确为 `precision loss`、`0 < nit < maxiter`、参数/目标/梯度全有限、无完全分离且独立重算的每权重梯度范数 $\le \text{gtol}$ 时只读认定其已达浮点线搜索最优下界（绝不改写 `fit.x`），既保证健康队列相对 `origin/main@dc43dd1d` 逐字节零漂移，又对 `maxiter=1`、非零梯度 `status=2`、完全分离及 `NaN/Inf` 严格失败关闭。
+- **尺度不变完全线性分离精确判据（Albert & Anderson 1984）**：
   - 二元：$(2 y_i - 1)\eta_i > 0\ \forall i$（两类均存在）$\iff$ 存在严格分离超平面，无惩罚 MLE 无有限解。
   - 多项：$\eta_{i, A_i} > \max_{k \ne A_i} \eta_{i, k}\ \forall i$（至少两臂存在）$\iff$ 存在严格分离超平面，无有限 MLE。
-  - 该充要定理不会对非分离强混杂队列（如现有 `dgp_extreme` 测试夹具）产生任何误报。
+  - 判据直接作用于尺度不变的线性预测子 $\eta = X\beta$（不依赖任何尺度敏感的斜率阈值如 $|\beta| > 25$），对任意协变量放缩（如 $X = \pm 100$、$-100/0/+100$、$\pm 10^{-4}$）均保持 100% 检出率，且不会对健康非分离队列产生误报。
 
 ---
 
@@ -52,8 +52,8 @@
 | ID | 交付模块 | 可审验结果 |
 | --- | --- | --- |
 | P05-01 | `emulatrx_tte/_convergence.py` | 单一策略边界（选项 A 默认阻断 + `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` 应急回滚告警），JSON 安全（无 NaN/Inf）诊断模型。 |
-| P05-02 | `emulatrx_tte/weighting.py` + `diagnostics.py` + `subgroup_hte.py` + `tests/test_wizard_benchmark_drawer.py`（重锚 `weighting.py` 冻结哈希） | 无截断稳定 log-sum-exp 目标与精确解析梯度（准分离误差 `< 1e-6`）、完全分离与非有限收敛门禁、健康队列零漂移；其余 6 个冻结文件零改动。 |
-| P05-03 | `emulatrx_tte/gformula.py` + `sequential_trials.py` | `_fit`/`_multinomial_fit`（`L-BFGS-B`）与 `_logistic_fit`（`BFGS` 均值缩放+牛顿精化）全覆盖收敛门禁；不改 `gformula.py` `<svg>` 行，原样保留 `#69` 删失 IPCW 修复。 |
+| P05-02 | `emulatrx_tte/weighting.py` + `diagnostics.py` + `subgroup_hte.py` + `tests/test_wizard_benchmark_drawer.py`（重锚 `weighting.py` 冻结哈希） | 无截断稳定 log-sum-exp 目标与精确解析梯度（准分离误差 `< 1e-6`）、完全分离与非有限收敛门禁、健康队列零漂移；`subgroup_hte` 捕获优化器阻断时完整保留 `OPTIMIZER_CONVERGENCE_FAILED` 及 `nit`/`grad_norm`/`optimizer_status` 结构化诊断；其余 6 个冻结文件零改动。 |
+| P05-03 | `emulatrx_tte/gformula.py` + `sequential_trials.py` | `_fit`/`_multinomial_fit`（`L-BFGS-B` + 尺度不变分离判据 + 健康基线逐字节零漂移）与 `_logistic_fit`（原样基线无缩放 `BFGS` 逐字节零漂移 + 只读 KKT 精度下界校验）全覆盖收敛门禁；不改 `gformula.py` `<svg>` 行，原样保留 `#69` 删失 IPCW 修复与 `#70` 原子发布。 |
 | P05-04 | `scripts/tte_numeric_perf_bench.py` | 单线程确定性耗时/峰值 RSS JSON 基准与可配置预算超限可解释失败诊断。 |
 | P05-05 | `tests/test_tte_numeric_convergence.py` + `scripts/tte_ci_shards.py` | `SYN-NUM-01..04` 全矩阵验收通过，`tte_ci_shards.py inventory` 0 孤儿测试。 |
 
