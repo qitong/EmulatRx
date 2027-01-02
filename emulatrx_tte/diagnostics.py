@@ -12,6 +12,7 @@ import pandas as pd
 
 from ._common import (
     ContractError,
+    GateBlockedError,
     METHODOLOGICAL_DISCLAIMER,
     PROTOCOL_VERSION,
     atomic_publish,
@@ -24,6 +25,7 @@ from ._common import (
     sha256_file,
     utc_now_iso,
 )
+from ._convergence import OPTIMIZER_CONVERGENCE_ERROR_CODE
 from .protocol import load_and_validate_protocol
 from .weighting import (
     ALLOWED_WEIGHT_METHODS,
@@ -448,17 +450,34 @@ def diagnose_cohort(
     ess_by_group: dict = {}
     propensity_summary: dict = {}
     w_res = None
+    optimizer_converged = True
+    optimizer_convergence_diagnostics: list[dict] = []
 
     if not zero_arms:
         X = df_ret[cov_names].to_numpy(dtype=np.float64)
         arm_idx = df_ret["treatment_arm"].map(arm_to_idx).to_numpy(dtype=np.int64)
-        w_res = compute_weights(
-            X,
-            arm_idx,
-            arm_ids,
-            weight_method=weight_method,
-            truncate_quantiles=parsed_trunc,
-        )
+        try:
+            w_res = compute_weights(
+                X,
+                arm_idx,
+                arm_ids,
+                weight_method=weight_method,
+                truncate_quantiles=parsed_trunc,
+            )
+        except GateBlockedError as exc:
+            if exc.code != OPTIMIZER_CONVERGENCE_ERROR_CODE:
+                raise
+            optimizer_converged = False
+            if isinstance(getattr(exc, "diagnostics", None), dict):
+                optimizer_convergence_diagnostics.append(exc.diagnostics)
+            gate_failures.extend(exc.gate_failures)
+            w_res = None
+
+        if w_res is not None and not w_res.optimizer_converged:
+            optimizer_converged = False
+            optimizer_convergence_diagnostics.extend(w_res.optimizer_diagnostics)
+
+    if w_res is not None:
 
         if w_res.pairwise_results is not None:
             pair_summaries = {}
@@ -645,6 +664,9 @@ def diagnose_cohort(
             else None
         ),
     }
+    if not optimizer_converged:
+        diagnostics_summary["optimizer_converged"] = False
+        diagnostics_summary["optimizer_convergence_warnings"] = optimizer_convergence_diagnostics
 
     output_paths = ["attrition_table.csv", "balance_diagnostics.csv", "diagnostics_summary.json"]
     if gate_status == "passed":

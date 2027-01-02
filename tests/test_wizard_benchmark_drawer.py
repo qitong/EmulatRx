@@ -48,7 +48,7 @@ FROZEN_SHA256 = {
     "environment.yml": "22f7c435f9858d907d292826c24eeb5b04aa6500d9afe149a4d26d667d307b2e",
     "emulatrx_tte/ccw.py": "627c60649dfc7b7879ecf732590313a565fb12b0fe6dc03e98dbc7c8f9072b1e",
     "emulatrx_tte/competing_risks.py": "e261e14637172a5d392ba18559ccb192f16725b847ab7129390376866a1662b7",
-    "emulatrx_tte/weighting.py": "8efa2dd6e3c85a355c6289443b147c5a8b5e283f3c074e5128d62e32ccc57287",
+    "emulatrx_tte/weighting.py": "b9c6e313fdf95691c3655d1ce31b41b0be3d853b31b37955a2e632d6f881484c",  # re-anchored for approved Issue #72 (EmulatRx-T149-P05)
     "emulatrx_tte/evalue.py": "c15ee5e3b84594b5bc1d014b172906c9f1a533f802aa6885bb059f2a061f1760",
     "emulatrx_tte/benchmarking.py": "31be65e18971ab958d4ab93462a57f228a4ff4765bcdbc951f4b86f0af297640",
 }

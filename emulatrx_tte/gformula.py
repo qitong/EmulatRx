@@ -23,6 +23,12 @@ from ._common import (
     json_bytes,
     read_strict_json,
 )
+from ._convergence import (
+    convergence_trace_scope,
+    handle_optimizer_convergence,
+    has_binary_complete_separation_lp,
+    has_multinomial_complete_separation_lp,
+)
 
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
@@ -172,24 +178,116 @@ def _transition_features(cur,history,p,cov_index):
     x += [prior,sum(h['treatment'] for h in history)]
     return x
 
-def _fit(X,y,kind):
+def _gformula_binary_complete_separation(z, y):
+    """Scale-invariant Albert & Anderson (1984) strict linear separation certificate."""
+    if z.size == 0 or not np.all(np.isfinite(z)):
+        return False
+    if not np.all((y == 0.0) | (y == 1.0)):
+        return False
+    n0 = int(np.sum(y == 0.0)); n1 = int(np.sum(y == 1.0))
+    if n0 < 1 or n1 < 1:
+        return False
+    return bool(np.all(((2.0 * y - 1.0) * z) > 0.0))
+
+def _gformula_multinomial_complete_separation(eta, y, codes):
+    """Scale-invariant Albert & Anderson (1984) strict multinomial separation certificate."""
+    if eta.size == 0 or not np.all(np.isfinite(eta)):
+        return False
+    all_codes = [0, *codes]
+    counts = [int(np.sum(y == c)) for c in all_codes]
+    if sum(1 for c in counts if c >= 1) < 2:
+        return False
+    code_to_col = {c: idx for idx, c in enumerate(all_codes)}
+    cols = np.array([code_to_col[int(v)] for v in y], dtype=int)
+    assigned = eta[np.arange(len(y)), cols]
+    mask = np.zeros_like(eta, dtype=bool)
+    mask[np.arange(len(y)), cols] = True
+    max_other = np.max(np.where(mask, -np.inf, eta), axis=1)
+    return bool(np.all(assigned > max_other))
+
+def _fit(X,y,kind,*,maxiter=None):
     X=np.asarray(X,float);y=np.asarray(y,float)
+    width = X.shape[1] if X.ndim == 2 else 0
+    if X.ndim!=2 or y.ndim!=1 or len(X)!=len(y) or len(X)==0 or not np.all(np.isfinite(X)) or not np.all(np.isfinite(y)):
+        handle_optimizer_convergence(
+            estimator=f'gformula.{kind}_glm',
+            method='lstsq' if kind=='continuous' else 'L-BFGS-B',
+            converged=False,nit=0,grad_norm=float('nan'),param_norm=0.0,
+            optimizer_status=3,optimizer_message='Non-finite or invalid design matrix / response in g-formula fit',
+        )
+        return np.zeros(max(width,1),float),0.
     if kind=='continuous':
         b=np.linalg.lstsq(X,y,rcond=None)[0]
         rank=np.linalg.matrix_rank(X)
         sigma=float(np.sqrt(np.sum((y-X@b)**2)/max(len(y)-rank,1)))
+        finite_ok=bool(np.all(np.isfinite(b)) and math.isfinite(sigma))
+        handle_optimizer_convergence(
+            estimator='gformula.continuous_glm',method='lstsq',
+            converged=finite_ok,nit=1,grad_norm=0.0 if finite_ok else float('nan'),
+            param_norm=float(np.max(np.abs(b))) if np.all(np.isfinite(b)) else float('nan'),
+            optimizer_status=0 if finite_ok else 3,
+            optimizer_message='Linear least squares solved' if finite_ok else 'Non-finite least-squares estimate',
+        )
+        if not finite_ok:
+            b=np.nan_to_num(b,nan=0.0,posinf=0.0,neginf=0.0)
+            sigma=0.0
         return b,sigma
     def fun(b):
         z=X@b;p=expit(z);ridge=1e-6*np.dot(b[1:],b[1:])
-        loss=np.logaddexp(0,z).sum()-y@z+ridge
+        if np.all(np.isfinite(z)) and float(np.max(np.abs(z)))<=500.0:
+            loss=np.logaddexp(0,z).sum()-y@z+ridge
+        else:
+            nll_terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y)*z,np.logaddexp(0.0,z)-y*z)
+            loss=float(nll_terms.sum())+ridge
         grad=X.T@(p-y);grad[1:]+=2e-6*b[1:]
         return float(loss),grad
-    fit=minimize(fun,np.zeros(X.shape[1]),jac=True,method='L-BFGS-B')
-    return fit.x,0.
+    opts={'maxiter':int(maxiter)} if maxiter is not None else None
+    fit=minimize(fun,np.zeros(X.shape[1]),jac=True,method='L-BFGS-B',options=opts)
+    beta=np.asarray(fit.x,float)
+    nit=int(getattr(fit,'nit',0))
+    status=int(getattr(fit,'status',0 if fit.success else 2))
+    message=str(getattr(fit,'message',''))
+    fit_jac=getattr(fit,'jac',None)
+    jac_finite=True if fit_jac is None else bool(np.all(np.isfinite(np.asarray(fit_jac,float))))
+    if np.all(np.isfinite(beta)):
+        loss_val,grad_val=fun(beta)
+        z_final=X@beta
+    else:
+        loss_val=float('nan');grad_val=np.full_like(beta,np.nan);z_final=np.full(len(X),np.nan)
+    finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(z_final)))
+    grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
+    param_norm=float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float('nan')
+    separated=bool(
+        finite_all
+        and (
+            _gformula_binary_complete_separation(z_final,y)
+            or has_binary_complete_separation_lp(X,y,probs=expit(z_final))
+        )
+    )
+    converged=bool(fit.success and finite_all and not separated)
+    if not finite_all:
+        status=3;message='Non-finite parameters, objective, or gradient in g-formula binary GLM'
+    elif separated:
+        status=4;message='Complete linear separation detected in g-formula binary GLM'
+    handle_optimizer_convergence(
+        estimator='gformula.binary_glm',method='L-BFGS-B',
+        converged=converged,nit=nit,grad_norm=grad_norm,param_norm=param_norm,
+        optimizer_status=status,optimizer_message=message,
+    )
+    if not np.all(np.isfinite(beta)):
+        beta=np.nan_to_num(beta,nan=0.0,posinf=35.0,neginf=-35.0)
+    return beta,0.
 
-def _multinomial_fit(X,y,codes):
+def _multinomial_fit(X,y,codes,*,maxiter=500):
     from scipy.special import logsumexp
-    X=np.asarray(X,float);y=np.asarray(y,int);q=len(codes);width=X.shape[1]
+    X=np.asarray(X,float);y=np.asarray(y,int);q=len(codes);width=X.shape[1] if X.ndim==2 else 0
+    if X.ndim!=2 or y.ndim!=1 or len(X)!=len(y) or len(X)==0 or not np.all(np.isfinite(X)):
+        handle_optimizer_convergence(
+            estimator='gformula.multinomial_hazard_glm',method='L-BFGS-B',
+            converged=False,nit=0,grad_norm=float('nan'),param_norm=0.0,
+            optimizer_status=3,optimizer_message='Non-finite or invalid design matrix in g-formula multinomial fit',
+        )
+        return {code:np.zeros(max(width,1),float) for code in codes}
     targets=np.column_stack([y==code for code in codes]).astype(float)
     def fun(flat):
         beta=flat.reshape(q,width);eta=np.column_stack([np.zeros(len(X)),X@beta.T]);lse=logsumexp(eta,axis=1)
@@ -197,8 +295,42 @@ def _multinomial_fit(X,y,codes):
         loss=lse.sum()-np.sum(targets*(X@beta.T))+1e-6*np.sum(beta[:,1:]**2)
         grad=(probs-targets).T@X;grad[:,1:]+=2e-6*beta[:,1:]
         return float(loss),grad.ravel()
-    fitted=minimize(fun,np.zeros(q*width),jac=True,method='L-BFGS-B',options={'maxiter':500})
-    beta=fitted.x.reshape(q,width)
+    fitted=minimize(fun,np.zeros(q*width),jac=True,method='L-BFGS-B',options={'maxiter':int(maxiter)})
+    flat_x=np.asarray(fitted.x,float)
+    nit=int(getattr(fitted,'nit',0))
+    status=int(getattr(fitted,'status',0 if fitted.success else 2))
+    message=str(getattr(fitted,'message',''))
+    fit_jac=getattr(fitted,'jac',None)
+    jac_finite=True if fit_jac is None else bool(np.all(np.isfinite(np.asarray(fit_jac,float))))
+    if np.all(np.isfinite(flat_x)):
+        loss_val,grad_val=fun(flat_x)
+        beta=flat_x.reshape(q,width)
+        eta_final=np.column_stack([np.zeros(len(X)),X@beta.T])
+    else:
+        loss_val=float('nan');grad_val=np.full_like(flat_x,np.nan);beta=np.full((q,width),np.nan);eta_final=np.full((len(X),q+1),np.nan)
+    finite_all=bool(np.all(np.isfinite(flat_x)) and jac_finite and math.isfinite(loss_val) and np.all(np.isfinite(grad_val)) and np.all(np.isfinite(eta_final)))
+    grad_norm=float(np.max(np.abs(grad_val))) if np.all(np.isfinite(grad_val)) else float('nan')
+    param_norm=float(np.max(np.abs(flat_x))) if np.all(np.isfinite(flat_x)) else float('nan')
+    probs_final=np.exp(eta_final-logsumexp(eta_final,axis=1,keepdims=True)) if finite_all else None
+    separated=bool(
+        finite_all
+        and (
+            _gformula_multinomial_complete_separation(eta_final,y,codes)
+            or has_multinomial_complete_separation_lp(X,y,[0,*codes],probs=probs_final)
+        )
+    )
+    converged=bool(fitted.success and finite_all and not separated)
+    if not finite_all:
+        status=3;message='Non-finite parameters, objective, or gradient in g-formula multinomial GLM'
+    elif separated:
+        status=4;message='Complete linear separation detected in g-formula multinomial GLM'
+    handle_optimizer_convergence(
+        estimator='gformula.multinomial_hazard_glm',method='L-BFGS-B',
+        converged=converged,nit=nit,grad_norm=grad_norm,param_norm=param_norm,
+        optimizer_status=status,optimizer_message=message,
+    )
+    if not np.all(np.isfinite(beta)):
+        beta=np.nan_to_num(beta,nan=0.0,posinf=35.0,neginf=-35.0)
     return {code:beta[j] for j,code in enumerate(codes)}
 
 def _model(data,p):
@@ -379,47 +511,56 @@ def _dynamic_zero_support(data,p,g):
     return False
 
 def analyze_gformula(data,p,*,bootstrap=True,_skip_enabled=False):
-    p=validate_gformula_protocol(p,_skip_enabled=_skip_enabled);models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
-    diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/max(se[i],1e-12)} for i in range(len(nc))]
-    suppressed=_needs_suppression(data,p)
-    period_diag=_period_diagnostics(data,p)
-    if suppressed:period_diag['n_unique_subjects']=SMALL_CELL;period_diag['n_period_rows']=SMALL_CELL
-    out={'status':'passed','gate_status':'passed','natural_course':diagnostics,'period_diagnostics':period_diag,'primary_time':p['followup_periods'],'estimates':None}
-    if any(d['absolute_residual']>threshold or d['standardized_residual']>zlim for d in diagnostics):
-        out.update(status='blocked',gate_status='blocked',error_code='NATURAL_COURSE_MISCALIBRATION_BLOCKED');return out
-    regimes={}
-    for g in p['interventions']:
-        check_synthetic_execution_guard()
-        curve,minimum,extrap=_simulate(data,p,models,g,p.get('seed',42));followers=_followers(data,p,g)
-        regimes[g['id']]={'cif_curve':curve,'risk':curve[-1],'followers_per_period':followers,'minimum_adherence_probability':minimum,'extrapolated_trajectory_fraction':extrap}
-        if min(followers)<p.get('min_regime_followers_per_period',10) or _dynamic_zero_support(data,p,g) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
-            out.update(status='blocked',gate_status='blocked',error_code='DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED',support_diagnostics={name:{k:v for k,v in item.items() if k not in ('cif_curve','risk')} for name,item in regimes.items()});return _suppress_counts(out) if suppressed else out
-    ref=regimes[p['reference_regime_id']]['risk']
-    for item in regimes.values():item['risk_difference']=item['risk']-ref;item['risk_ratio']=item['risk']/ref if ref else None
-    if bootstrap:
-        by={}
-        for r in data: by.setdefault(r['subject_id'],[]).append(r)
-        clusters=list(by.values());rng=np.random.default_rng(p.get('seed',42)+501)
-        draws={name:[] for name in regimes}
-        for b in range(p.get('bootstrap_iterations',100)):
+    p=validate_gformula_protocol(p,_skip_enabled=_skip_enabled)
+    with convergence_trace_scope() as conv_trace:
+        models=_model(data,p);obs,se=_observed(data,p);nc,_,_= _simulate(data,p,models,None,p.get('seed',42));threshold=p['calibration_gate']['max_abs_natural_course_cif_residual'];zlim=p['calibration_gate'].get('max_standardized_cif_z',3.)
+        diagnostics=[{'time':i+1,'observed_cif':obs[i],'predicted_cif':nc[i],'absolute_residual':abs(obs[i]-nc[i]),'standardized_residual':abs(obs[i]-nc[i])/max(se[i],1e-12)} for i in range(len(nc))]
+        suppressed=_needs_suppression(data,p)
+        period_diag=_period_diagnostics(data,p)
+        if suppressed:period_diag['n_unique_subjects']=SMALL_CELL;period_diag['n_period_rows']=SMALL_CELL
+        out={'status':'passed','gate_status':'passed','natural_course':diagnostics,'period_diagnostics':period_diag,'primary_time':p['followup_periods'],'estimates':None}
+        def _attach_convergence(payload):
+            if conv_trace.has_failures:
+                payload['optimizer_converged']=False
+                payload['optimizer_convergence_warnings']=conv_trace.failures
+            return payload
+        if any(d['absolute_residual']>threshold or d['standardized_residual']>zlim for d in diagnostics):
+            out.update(status='blocked',gate_status='blocked',error_code='NATURAL_COURSE_MISCALIBRATION_BLOCKED');return _attach_convergence(out)
+        regimes={}
+        for g in p['interventions']:
             check_synthetic_execution_guard()
-            sample=[dict(row,subject_id=f'SYN-BOOT-{j:06d}') for j,ix in enumerate(rng.integers(0,len(clusters),len(clusters))) for row in clusters[int(ix)]]
-            fitted=_model(sample,p)
-            curves={g['id']:_simulate(sample,p,fitted,g,p.get('seed',42)+10000+b)[0] for g in p['interventions']}
-            baseline=curves[p['reference_regime_id']][-1]
-            for name,curve in curves.items():draws[name].append((curve[-1],curve[-1]-baseline,curve[-1]/baseline if baseline else float('nan')))
-        for name,item in regimes.items():
-            arr=np.asarray(draws[name]);item['bootstrap_95_ci']={key:[float(np.quantile(arr[:,j],.025)),float(np.quantile(arr[:,j],.975))] for j,key in enumerate(('risk','risk_difference','risk_ratio')) if np.all(np.isfinite(arr[:,j]))}
-    out['estimates']=regimes
-    out['comparison_tiers']={**_clinical_tiers(data,p),'tier_3_parametric_gformula':regimes}
-    out['limitations']='Synthetic teaching simulation only; model specification and g-null paradox limit interpretation. Not clinical prescribing evidence.'
-    return _safe_public(_suppress_counts(out) if suppressed else out)
+            curve,minimum,extrap=_simulate(data,p,models,g,p.get('seed',42));followers=_followers(data,p,g)
+            regimes[g['id']]={'cif_curve':curve,'risk':curve[-1],'followers_per_period':followers,'minimum_adherence_probability':minimum,'extrapolated_trajectory_fraction':extrap}
+            if min(followers)<p.get('min_regime_followers_per_period',10) or _dynamic_zero_support(data,p,g) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
+                out.update(status='blocked',gate_status='blocked',error_code='DYNAMIC_POSITIVITY_OR_EXTRAPOLATION_BLOCKED',support_diagnostics={name:{k:v for k,v in item.items() if k not in ('cif_curve','risk')} for name,item in regimes.items()});return _attach_convergence(_suppress_counts(out) if suppressed else out)
+        ref=regimes[p['reference_regime_id']]['risk']
+        for item in regimes.values():item['risk_difference']=item['risk']-ref;item['risk_ratio']=item['risk']/ref if ref else None
+        if bootstrap:
+            by={}
+            for r in data: by.setdefault(r['subject_id'],[]).append(r)
+            clusters=list(by.values());rng=np.random.default_rng(p.get('seed',42)+501)
+            draws={name:[] for name in regimes}
+            for b in range(p.get('bootstrap_iterations',100)):
+                check_synthetic_execution_guard()
+                sample=[dict(row,subject_id=f'SYN-BOOT-{j:06d}') for j,ix in enumerate(rng.integers(0,len(clusters),len(clusters))) for row in clusters[int(ix)]]
+                fitted=_model(sample,p)
+                curves={g['id']:_simulate(sample,p,fitted,g,p.get('seed',42)+10000+b)[0] for g in p['interventions']}
+                baseline=curves[p['reference_regime_id']][-1]
+                for name,curve in curves.items():draws[name].append((curve[-1],curve[-1]-baseline,curve[-1]/baseline if baseline else float('nan')))
+            for name,item in regimes.items():
+                arr=np.asarray(draws[name]);item['bootstrap_95_ci']={key:[float(np.quantile(arr[:,j],.025)),float(np.quantile(arr[:,j],.975))] for j,key in enumerate(('risk','risk_difference','risk_ratio')) if np.all(np.isfinite(arr[:,j]))}
+        out['estimates']=regimes
+        out['comparison_tiers']={**_clinical_tiers(data,p),'tier_3_parametric_gformula':regimes}
+        out['limitations']='Synthetic teaching simulation only; model specification and g-null paradox limit interpretation. Not clinical prescribing evidence.'
+        return _safe_public(_attach_convergence(_suppress_counts(out) if suppressed else out))
 
 def _render_gformula_report(result,svg=None):
     blocked=result['gate_status']=='blocked'
     css='body{font-family:system-ui,sans-serif;max-width:980px;margin:2rem auto;color:#18334a;line-height:1.5}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #d5e1e8;padding:.55rem;text-align:left}th{background:#eef5f7}.red{background:#fee2e2;color:#991b1b;padding:1rem}.green{background:#dcfce7;color:#166534;padding:1rem}.note{background:#f1f5f9;padding:1rem}section{margin:1.5rem 0}svg{max-width:100%}'
     tag='red' if blocked else 'green'
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>参数化 g-formula 合成纵向推演</title><style>',css,'</style><main><h1>参数化 g-formula 合成纵向推演</h1><p class="note">仅用于完全合成数据方法学教学；参数模型设定与 g-null 悖论限制解释，不构成真实临床疗效证据或处方依据。</p>',f'<p class="{tag}">{"双门禁阻断：不输出反事实策略估计" if blocked else "自然病程校准与动态支撑门禁通过"}</p>']
+    if result.get('optimizer_converged') is False:
+        parts.append('<p class="red">优化器收敛告警（optimizer_converged=false）：底层参数模型未通过严格数值收敛校验，严禁视作有效收敛估计。</p>')
     parts.append('<section><h2>门禁 1 · 自然病程全期校准</h2><table><thead><tr><th>期末 t</th><th>观测 CIF</th><th>推演 CIF</th><th>绝对残差</th><th>标准化残差</th></tr></thead><tbody>')
     for row in result['natural_course']:
         parts.append('<tr>'+''.join(f'<td>{html.escape(str(row[key]))}</td>' for key in ('time','observed_cif','predicted_cif','absolute_residual','standardized_residual'))+'</tr>')
@@ -443,7 +584,21 @@ def _render_gformula_report(result,svg=None):
     return _safe_public(''.join(parts))
 
 def run_gformula(protocol_path,cohort_path,out):
-    _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p);check_destination(Path(out));data=read_gformula_cohort(Path(cohort_path),p);result=analyze_gformula(data,p)
+    _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p);check_destination(Path(out));data=read_gformula_cohort(Path(cohort_path),p)
+    try:
+        result=analyze_gformula(data,p)
+    except GateBlockedError as exc:
+        suppressed=_needs_suppression(data,p)
+        period_diag=_period_diagnostics(data,p)
+        if suppressed:period_diag['n_unique_subjects']=SMALL_CELL;period_diag['n_period_rows']=SMALL_CELL
+        diag_payload={'status':'blocked','gate_status':'blocked','error_code':exc.code,'detail':str(exc),'natural_course':[],'period_diagnostics':period_diag,'primary_time':p['followup_periods'],'estimates':None,'optimizer_converged':False}
+        if isinstance(getattr(exc,'diagnostics',None),dict):diag_payload.update(exc.diagnostics)
+        blocked_report=_render_gformula_report(diag_payload,None)
+        def _populate_blocked(stage: Path) -> None:
+            atomic_write_bytes(stage/'gformula_natural_course.json',json_bytes(_safe_public(diag_payload)))
+            atomic_write_text(stage/'gformula_report.html',blocked_report)
+        atomic_publish(Path(out),_populate_blocked)
+        raise
     svg=None
     if result['estimates'] is not None:
         paths=[]

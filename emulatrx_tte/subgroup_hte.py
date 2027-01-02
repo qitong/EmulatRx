@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import re
 import tempfile
+import warnings
 from xml.sax.saxutils import escape
 
 import numpy as np
@@ -21,6 +22,12 @@ from scipy.stats import chi2, norm
 from ._common import (
     ContractError as _ContractError, GateBlockedError as _GateBlockedError, SOURCE_MODE_SYNTHETIC_ONLY, atomic_publish, check_destination,
     is_strict_int, is_strict_number, json_bytes, parse_strict_bool_env, sha256_file,
+)
+from ._convergence import (
+    OPTIMIZER_CONVERGENCE_ENV_FLAG,
+    OPTIMIZER_CONVERGENCE_ERROR_CODE,
+    convergence_trace_scope,
+    is_strict_optimizer_convergence_enabled,
 )
 from .competing_risks import evaluate_step_curve, weighted_aalen_johansen_cif
 from .protocol import load_and_validate_protocol, validate_protocol_dict
@@ -222,9 +229,93 @@ def _mask_small(n: int) -> int | str:
     return "<5" if n < 5 else n
 
 
+def _format_optimizer_failure_entry(
+    source: _GateBlockedError | dict,
+    *,
+    bootstrap_index: int | None = None,
+) -> dict:
+    if isinstance(source, _GateBlockedError):
+        code = str(getattr(source, "code", "") or OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        diag = getattr(source, "diagnostics", None)
+        if not isinstance(diag, dict):
+            diag = {}
+        nested = diag.get("optimizer_convergence_diagnostics")
+        src = nested if isinstance(nested, dict) else diag
+        fallback_msg = str(source)
+    else:
+        src = source if isinstance(source, dict) else {}
+        code = str(src.get("error_code") or OPTIMIZER_CONVERGENCE_ERROR_CODE)
+        fallback_msg = str(src.get("optimizer_message") or src.get("warning") or code)
+    nit_val = src.get("nit")
+    status_val = src.get("optimizer_status")
+    entry = {
+        "error_code": code,
+        "estimator": str(src.get("estimator", "weighting.binary_logistic_mle")),
+        "method": str(src.get("method", "newton_raphson")),
+        "nit": int(nit_val) if nit_val is not None else None,
+        "grad_norm": src.get("grad_norm"),
+        "grad_norm_finite": bool(src.get("grad_norm_finite", False)),
+        "param_norm": src.get("param_norm"),
+        "param_norm_finite": bool(src.get("param_norm_finite", False)),
+        "optimizer_status": int(status_val) if status_val is not None else None,
+        "optimizer_message": str(src.get("optimizer_message", fallback_msg)),
+        "policy_mode": str(src.get("policy_mode", "")),
+    }
+    if src.get("warning"):
+        entry["warning"] = str(src["warning"])
+    if bootstrap_index is not None:
+        entry["bootstrap_index"] = int(bootstrap_index)
+    return entry
+
+
+def _attach_optimizer_failure_diagnostics(
+    row: dict,
+    source: _GateBlockedError | dict,
+    *,
+    add_block_reason: bool = True,
+) -> dict:
+    entry = _format_optimizer_failure_entry(source)
+    code = entry["error_code"]
+    if add_block_reason and code and code not in row["block_reasons"]:
+        row["block_reasons"].append(code)
+    row["optimizer_converged"] = False
+    row["optimizer_error_code"] = code
+    row["optimizer_convergence_diagnostics"] = entry
+    return entry
+
+
+def _attach_bootstrap_optimizer_failures(
+    row: dict,
+    failures: list[dict],
+    *,
+    add_block_reason: bool,
+) -> None:
+    if not failures:
+        return
+    primary = failures[0]
+    code = primary["error_code"]
+    if add_block_reason and code and code not in row["block_reasons"]:
+        row["block_reasons"].append(code)
+    row["optimizer_converged"] = False
+    row["optimizer_error_code"] = code
+    row["optimizer_convergence_diagnostics"] = {
+        k: v for k, v in primary.items() if k != "bootstrap_index"
+    }
+    row["bootstrap_optimizer_failure_count"] = len(failures)
+    row["bootstrap_optimizer_failures"] = failures[:100]
+    if not add_block_reason:
+        existing_warnings = list(row.get("optimizer_convergence_warnings") or [])
+        existing_warnings.extend(
+            str(item.get("warning") or item.get("optimizer_message") or item["error_code"])
+            for item in failures[:100]
+        )
+        row["optimizer_convergence_warnings"] = existing_warnings
+
+
 def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], horizon: float,
                       origin_day: float, min_ratio: float, positivity_eps: float, smd_limit: float,
                       rng: np.random.Generator, bootstrap_iterations: int) -> dict:
+    strict_convergence = is_strict_optimizer_convergence_enabled()
     arm = df["treatment_idx"].to_numpy(dtype=int)
     time = df["duration_day"].to_numpy(dtype=float)
     event = df["event_code"].to_numpy(dtype=int)
@@ -241,11 +332,29 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         reasons.append("ESS_BELOW_30_PER_ARM")
     if n0 == 0 or n1 == 0:
         return row
-    try:
-        w, ess0, ess1, smd, constant, e = _fit(X, arm, positivity_eps)
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-        reasons.append("PROPENSITY_SEPARATION")
-        return row
+    with convergence_trace_scope() as main_trace:
+        try:
+            w, ess0, ess1, smd, constant, e = _fit(X, arm, positivity_eps)
+        except _GateBlockedError as exc:
+            reasons.append("PROPENSITY_SEPARATION")
+            _attach_optimizer_failure_diagnostics(row, exc, add_block_reason=True)
+            return row
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            reasons.append("PROPENSITY_SEPARATION")
+            if main_trace.has_failures:
+                _attach_optimizer_failure_diagnostics(row, main_trace.failures[0], add_block_reason=True)
+            return row
+    if main_trace.has_failures:
+        _attach_optimizer_failure_diagnostics(
+            row, main_trace.failures[0], add_block_reason=strict_convergence
+        )
+        if not strict_convergence:
+            row["optimizer_convergence_warnings"] = [
+                str(f.get("warning") or f.get("optimizer_message") or OPTIMIZER_CONVERGENCE_ERROR_CODE)
+                for f in main_trace.failures
+            ]
+        else:
+            return row
     row.update(ess_control=round(ess0, 6) if n0 >= 5 else None,
                ess_treated=round(ess1, 6) if n1 >= 5 else None,
                max_abs_smd_ow=round(smd, 10) if math.isfinite(smd) else None,
@@ -267,22 +376,54 @@ def _estimate_stratum(df: pd.DataFrame, X: np.ndarray, cov_names: list[str], hor
         return row
     log_rrs: list[float] = []
     rds: list[float] = []
-    for _ in range(bootstrap_iterations):
+    boot_opt_failures: list[dict] = []
+    for boot_idx in range(bootstrap_iterations):
         idx = rng.integers(0, len(df), len(df))
         ba, bt, be = arm[idx], time[idx], event[idx]
         if not np.any(ba == 0) or not np.any(ba == 1):
             continue
-        try:
-            bw, *_ = _fit(X[idx], ba, positivity_eps)
-            bc0, bc1 = _cif(bt, be, ba, bw, horizon, origin_day)
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-            continue
+        with convergence_trace_scope() as boot_trace:
+            try:
+                bw, *_ = _fit(X[idx], ba, positivity_eps)
+                bc0, bc1 = _cif(bt, be, ba, bw, horizon, origin_day)
+            except _GateBlockedError as exc:
+                entry = _format_optimizer_failure_entry(exc, bootstrap_index=boot_idx)
+                boot_opt_failures.append(entry)
+                if not strict_convergence:
+                    warnings.warn(
+                        f"OPTIMIZER_CONVERGENCE_WARNING ({OPTIMIZER_CONVERGENCE_ENV_FLAG}=0): "
+                        f"subgroup bootstrap[{boot_idx}] failed ({entry['error_code']}: {entry['optimizer_message']})",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                continue
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                if boot_trace.has_failures:
+                    for rec in boot_trace.failures:
+                        boot_opt_failures.append(
+                            _format_optimizer_failure_entry(rec, bootstrap_index=boot_idx)
+                        )
+                continue
+        if boot_trace.has_failures:
+            for rec in boot_trace.failures:
+                boot_opt_failures.append(
+                    _format_optimizer_failure_entry(rec, bootstrap_index=boot_idx)
+                )
         if bc0 > 0 and bc1 > 0:
             log_rrs.append(math.log(bc1 / bc0))
             rds.append(bc1 - bc0)
+    if boot_opt_failures and strict_convergence:
+        if len(log_rrs) < max(20, math.ceil(bootstrap_iterations * 0.8)):
+            reasons.append("PROPENSITY_SEPARATION")
+        _attach_bootstrap_optimizer_failures(row, boot_opt_failures, add_block_reason=True)
+        return row
     if len(log_rrs) < max(20, math.ceil(bootstrap_iterations * 0.8)):
         reasons.append("PROPENSITY_SEPARATION")
+        if boot_opt_failures:
+            _attach_bootstrap_optimizer_failures(row, boot_opt_failures, add_block_reason=True)
         return row
+    if boot_opt_failures:
+        _attach_bootstrap_optimizer_failures(row, boot_opt_failures, add_block_reason=False)
     var = float(np.var(log_rrs, ddof=1))
     if var <= 0 or not math.isfinite(var):
         reasons.append("BOOTSTRAP_UNSTABLE")

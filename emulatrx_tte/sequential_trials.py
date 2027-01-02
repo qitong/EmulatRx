@@ -25,6 +25,11 @@ from ._common import (
     json_bytes,
     read_strict_json,
 )
+from ._convergence import (
+    convergence_trace_scope,
+    handle_optimizer_convergence,
+    has_binary_complete_separation_lp,
+)
 
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
@@ -188,13 +193,100 @@ def stack_trials(data: list[dict], protocol: dict) -> tuple[list[dict],list[dict
     return starts,follow
 
 
-def _logistic_fit(X,y,w=None):
+def _has_weighted_binary_complete_separation(z, y, w):
+    pos = w > 0.0
+    if not np.any(pos) or not np.all(np.isfinite(z[pos])):
+        return False
+    yp = y[pos]
+    if not np.all((yp == 0.0) | (yp == 1.0)):
+        return False
+    if not (np.any(yp == 0.0) and np.any(yp == 1.0)):
+        return False
+    return bool(np.all(((2.0 * yp - 1.0) * z[pos]) > 0.0))
+
+
+def _logistic_fit(X,y,w=None,*,maxiter=300,gtol=1e-7):
     from scipy.optimize import minimize
-    w=np.ones(len(y)) if w is None else np.asarray(w)
+    X_arr=np.asarray(X,float);y_arr=np.asarray(y,float)
+    w_arr=np.ones(len(y_arr),float) if w is None else np.asarray(w,float)
+    width=X_arr.shape[1] if X_arr.ndim==2 else 0
+    if (
+        X_arr.ndim!=2 or y_arr.ndim!=1 or w_arr.ndim!=1
+        or len(X_arr)==0 or len(X_arr)!=len(y_arr) or len(X_arr)!=len(w_arr)
+        or not np.all(np.isfinite(X_arr)) or not np.all(np.isfinite(y_arr)) or not np.all(np.isfinite(w_arr))
+    ):
+        handle_optimizer_convergence(
+            estimator='sequential_trials.logistic_mle',method='BFGS',
+            converged=False,nit=0,grad_norm=float('nan'),param_norm=0.0,
+            optimizer_status=3,optimizer_message='Non-finite or invalid design matrix, response, or weights',
+        )
+        return np.zeros(max(width,1),float)
+    scale=float(np.sum(w_arr))
+    if not math.isfinite(scale) or scale<=0.0 or np.any(w_arr<0.0):
+        handle_optimizer_convergence(
+            estimator='sequential_trials.logistic_mle',method='BFGS',
+            converged=False,nit=0,grad_norm=float('nan'),param_norm=0.0,
+            optimizer_status=3,optimizer_message='Non-positive or invalid total weight sum in logistic MLE',
+        )
+        return np.zeros(width,float)
     def loss(b):
-        z=X@b; p=expit(z); return np.logaddexp(0,z)@w-(y*z)@w, X.T@(w*(p-y))
-    fit=minimize(loss,np.zeros(X.shape[1]),jac=True,method='BFGS',options={'gtol':1e-7,'maxiter':300})
-    return fit.x
+        z=X_arr@b;p=expit(z)
+        if np.all(np.isfinite(z)) and float(np.max(np.abs(z)))<=500.0:
+            nll=float(np.logaddexp(0,z)@w_arr-(y_arr*z)@w_arr)
+        else:
+            terms=np.where(z>=0.0,np.logaddexp(0.0,-z)+(1.0-y_arr)*z,np.logaddexp(0.0,z)-y_arr*z)
+            nll=float(np.dot(terms,w_arr))
+        return nll,X_arr.T@(w_arr*(p-y_arr))
+    fit=minimize(loss,np.zeros(width),jac=True,method='BFGS',options={'gtol':gtol,'maxiter':int(maxiter)})
+    beta=np.asarray(fit.x,float)
+    nit=int(getattr(fit,'nit',0))
+    status=int(getattr(fit,'status',0 if fit.success else 2))
+    message=str(getattr(fit,'message',''))
+    fit_jac=getattr(fit,'jac',None)
+    jac_finite=True if fit_jac is None else bool(np.all(np.isfinite(np.asarray(fit_jac,float))))
+    if np.all(np.isfinite(beta)):
+        nll,grad=loss(beta)
+        z_cur=X_arr@beta
+    else:
+        nll=float('nan');grad=np.full_like(beta,np.nan);z_cur=np.full(len(X_arr),np.nan)
+    finite_all=bool(np.all(np.isfinite(beta)) and jac_finite and math.isfinite(nll) and np.all(np.isfinite(grad)) and np.all(np.isfinite(z_cur)))
+    grad_norm=float(np.max(np.abs(grad))) if np.all(np.isfinite(grad)) else float('nan')
+    mean_grad_norm=(grad_norm/max(scale,1.0)) if math.isfinite(grad_norm) else float('nan')
+    separated=bool(
+        finite_all
+        and (
+            _has_weighted_binary_complete_separation(z_cur,y_arr,w_arr)
+            or has_binary_complete_separation_lp(X_arr,y_arr,w=w_arr,probs=expit(z_cur))
+        )
+    )
+    precision_floor_converged=bool(
+        (not fit.success)
+        and finite_all
+        and (not separated)
+        and status==2
+        and 'precision loss' in message.lower()
+        and 0<nit<int(maxiter)
+        and scale>1.0
+        and math.isfinite(mean_grad_norm)
+        and mean_grad_norm<=max(gtol,1e-7)
+    )
+    converged=bool((fit.success or precision_floor_converged) and finite_all and (not separated) and math.isfinite(mean_grad_norm) and mean_grad_norm<=max(gtol,1e-6))
+    if precision_floor_converged and converged:
+        status=0
+        message='Optimization converged to per-weight KKT tolerance at float64 unscaled-sum line-search floor'
+    param_norm=float(np.max(np.abs(beta))) if np.all(np.isfinite(beta)) else float('nan')
+    if not finite_all:
+        converged=False;status=3;message='Non-finite parameters, objective, or gradient in sequential logistic MLE'
+    elif separated:
+        converged=False;status=4;message='Complete linear separation detected (no finite unpenalized logistic MLE)'
+    handle_optimizer_convergence(
+        estimator='sequential_trials.logistic_mle',method='BFGS',
+        converged=converged,nit=nit,grad_norm=grad_norm,param_norm=param_norm,
+        optimizer_status=status,optimizer_message=message,
+    )
+    if not np.all(np.isfinite(beta)):
+        beta=np.nan_to_num(beta,nan=0.0,posinf=35.0,neginf=-35.0)
+    return beta
 
 
 def _period_diagnostics(starts, A, M, w, protocol):
@@ -270,6 +362,24 @@ def _visit_diagnostics(follow, fidx, A, u, W, protocol):
 
 def _estimate(data, protocol, *, inference=True, tiers=True):
     check_synthetic_execution_guard()
+    with convergence_trace_scope() as conv_trace:
+        try:
+            result=_estimate_impl(data,protocol,inference=inference,tiers=tiers)
+        except GateBlockedError as exc:
+            if conv_trace.has_failures:
+                diag=dict(getattr(exc,'diagnostics',None) or {})
+                diag.setdefault('optimizer_converged',False)
+                diag.setdefault('optimizer_convergence_warnings',conv_trace.failures)
+                exc.diagnostics=diag
+            raise
+        if conv_trace.has_failures:
+            result['optimizer_converged']=False
+            result['optimizer_convergence_warnings']=conv_trace.failures
+        return result
+
+
+def _estimate_impl(data, protocol, *, inference=True, tiers=True):
+    check_synthetic_execution_guard()
     starts,follow=stack_trials(data,protocol)
     check_synthetic_execution_guard()
     cov=sorted(protocol.get('covariates',{})); n=len(starts); N=len({s['subject_id'] for s in starts})
@@ -278,9 +388,12 @@ def _estimate(data, protocol, *, inference=True, tiers=True):
         exc=GateBlockedError(code,detail)
         exc.diagnostics=_safe_public(partial.copy())
         raise exc
-    A=np.array([s['a'] for s in starts]); M=np.array([s['m'] for s in starts]); X0=np.array([[1.,s['m']/max(1,protocol['enrollment_periods']-1)]+[s['x'][c] for c in cov] for s in starts]); alpha=_logistic_fit(X0,A)
+    A=np.array([s['a'] for s in starts]); M=np.array([s['m'] for s in starts]); X0=np.array([[1.,s['m']/max(1,protocol['enrollment_periods']-1)]+[s['x'][c] for c in cov] for s in starts])
+    if any(len(set(A[M==m]))<2 for m in set(M)):
+        raise GateBlockedError('SEQUENTIAL_POSITIVITY_VIOLATION','propensity boundary or single-arm trial period')
+    alpha=_logistic_fit(X0,A)
     e=expit(X0@alpha); eps=protocol.get('positivity_epsilon',1e-4)
-    if np.any((e<=eps)|(e>=1-eps)) or any(len(set(A[M==m]))<2 for m in set(M)):
+    if np.any((e<=eps)|(e>=1-eps)):
         raise GateBlockedError('SEQUENTIAL_POSITIVITY_VIOLATION','propensity boundary or single-arm trial period')
     if protocol.get('weighting','overlap')=='overlap': w=np.where(A==1,1-e,e)
     else:
@@ -568,6 +681,8 @@ def _write_visuals(out:Path, result:dict):
     atomic_write_text(out/'sequential_cif_comparison.svg',svg)
     ci=result.get('risk_difference_ci95',[])
     badge='<strong style="background:#FFCC66;color:#663300">Surveillance intensity asymmetry</strong>' if result['surveillance_diagnostics']['warning'] else ''
+    if result.get('optimizer_converged') is False:
+        badge+='<strong style="background:#B00020;color:#FFFFFF">Optimizer convergence warning (optimizer_converged=false): non-converged model fit.</strong>'
     tiers=result['comparison_tiers'];naive=tiers['tier_1']['naive_ever_vs_never_primary_event_risk'];single=tiers['tier_1']['single_origin_m0']
     single_text=f"{single['risk_difference']:.4f}" if 'risk_difference' in single else 'Blocked by small-sample gate'
     body=(f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Sequential target trials</title><main>'
