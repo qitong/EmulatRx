@@ -5381,7 +5381,6 @@ class TTERunner:
                 "curves/naive_cif_curves.csv",
             ]
             names.append("benchmark_result.json")
-            names.append("nce_era_guard.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
         if kind == "sequential_trials":
             from emulatrx_tte._common import is_sequential_trials_enabled
@@ -5437,13 +5436,14 @@ class TTERunner:
                     if p.is_file() and not p.is_symlink()
                 )
             names.append("benchmark_result.json")
-            names.append("nce_era_guard.json")
+            from emulatrx_tte.nce_era_guard import is_nce_era_enabled
+            if is_nce_era_enabled():
+                names.append("nce_era_guard.json")
             return [name for name in names if self._is_contained_regular_artifact(path, name)]
 
         # Dual-mode bundle artifacts (note: for user_cohort, expose aggregated reports/curves/manifests, omit raw individual rows if desired; standardized/weighted cohorts stay inside isolated session/run and are wiped on session delete)
         candidates = [
             "benchmark_result.json",
-            "nce_era_guard.json",
             *(["clinician_executive_dossier.html"] if dossier_on else []),
             *([TIPPING_CONTOUR_JSON_FILENAME, TIPPING_CONTOUR_SVG_FILENAME] if tipping_on else []),
             "dualmode_report.html",
@@ -6044,6 +6044,12 @@ class TTERunner:
                     raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
         if name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
+        if name == "nce_era_guard.json":
+            from emulatrx_tte.nce_era_guard import assert_nce_era_enabled, NceEraError
+            try:
+                assert_nce_era_enabled()
+            except NceEraError as exc:
+                raise ContractError(exc.code, str(exc)) from exc
         if name in ("subgroup_hte.json", "subgroup_hte.svg"):
             assert_subgroup_hte_enabled()
         if name in ("misclassification_qba.json", "misclassification_qba.svg", "misclassification_diagnostics.json"):

@@ -155,6 +155,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "TIPPING_CONTOUR_FEATURE_DISABLED",
         "SEQUENTIAL_TRIALS_DISABLED",
         "SUBGROUP_HTE_DISABLED",
+        "NCE_ERA_GUARD_DISABLED",
     ):
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":

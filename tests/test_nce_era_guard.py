@@ -169,6 +169,13 @@ class NceEraGuardTests(unittest.TestCase):
             self.assertTrue(stored["negative_control_full_period"]["residual_confounding_alert"])
             self.assertFalse(stored["consistency_conclusion_allowed"])
             self.assertIn("nce_era_guard.json", runner.artifacts(run_id))
+            with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_NCE_ERA_GUARD": "0"}):
+                from emulatrx_tte._common import ContractError
+                self.assertNotIn("nce_era_guard.json", runner.artifacts(run_id))
+                self.assertIn("benchmark_result.json", runner.artifacts(run_id))
+                with self.assertRaises(ContractError) as cm:
+                    runner.artifact_path(run_id, "nce_era_guard.json")
+                self.assertEqual(cm.exception.code, "NCE_ERA_GUARD_DISABLED")
 
     def test_syn_nce_03_run_binding_rejects_unmatched_subjects(self):
         from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard

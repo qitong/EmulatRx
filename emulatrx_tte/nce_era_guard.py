@@ -20,8 +20,12 @@ class NceEraError(Exception):
                 "diagnostic": self.diagnostic}
 
 
+def is_nce_era_enabled() -> bool:
+    return os.environ.get("EMULATRX_ENABLE_NCE_ERA_GUARD", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
 def assert_nce_era_enabled() -> None:
-    if os.environ.get("EMULATRX_ENABLE_NCE_ERA_GUARD", "1").strip().lower() in {"0", "false", "off", "no"}:
+    if not is_nce_era_enabled():
         raise NceEraError("NCE_ERA_GUARD_DISABLED", "NCE/Era guard is disabled")
 
 
