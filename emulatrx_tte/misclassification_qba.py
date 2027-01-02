@@ -18,7 +18,17 @@ from jsonschema import Draft202012Validator
 from scipy.special import expit, logit, ndtr
 from scipy.stats import beta as beta_distribution
 
-from ._common import ContractError, GateBlockedError, is_strict_number, json_bytes, read_strict_json
+from ._common import (
+    ContractError,
+    GateBlockedError,
+    atomic_publish,
+    atomic_write_bytes,
+    atomic_write_text,
+    check_synthetic_execution_guard,
+    is_strict_number,
+    json_bytes,
+    read_strict_json,
+)
 
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "tte-misclassification-v1.schema.json"
@@ -267,9 +277,11 @@ def bind_upstream_aggregates(protocol: dict, estimates: dict, diagnostics: dict)
 
 def analyze_misclassification(protocol: dict) -> dict:
     validate_misclassification_protocol(protocol)
+    check_synthetic_execution_guard()
     m = protocol.get("mc_iterations", 10000)
     rng = np.random.default_rng(protocol["seed"])
     draws = _draw_priors(protocol, rng, m)
+    check_synthetic_execution_guard()
     noninfo = (draws["se_treated"] + draws["sp_treated"] <= 1) | (draws["se_control"] + draws["sp_control"] <= 1)
     valid = ~noninfo
     p1, p0 = (float(protocol["observed_risks"][k]) for k in ("treated", "control"))
@@ -353,7 +365,7 @@ def render_qba_svg(result: dict) -> str:
     lookup = {(c["se_treated"], c["se_control"], c["sp_treated"], c["sp_control"]): c for c in cells}
     cell_size = 28
     width, height = 180 + cell_size*len(x_pairs), 130 + cell_size*len(y_pairs)
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" style="max-width:100%;height:auto;display:block">',
              '<rect width="100%" height="100%" fill="#ffffff"/>',
              '<text x="16" y="24" fill="#172334" font-size="14">Outcome misclassification QBA at t*</text>',
              '<text x="16" y="45" fill="#172334" font-size="11">Columns: Se(treated, control); rows: Sp(treated, control)</text>']
@@ -419,12 +431,6 @@ def run_misclassification_qba(protocol_path: Path, out_dir: Path, *, upstream_st
     if out_dir.exists() or out_dir.is_symlink():
         raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out_dir}")
 
-    def create_output_dir() -> None:
-        try:
-            out_dir.mkdir(parents=False, exist_ok=False)
-        except FileExistsError as exc:
-            raise ContractError("OUTPUT_EXISTS", f"Destination already exists: {out_dir}") from exc
-
     _, protocol = read_strict_json(Path(protocol_path))
     if not isinstance(protocol, dict) or protocol.get("data_mode") != "synthetic_only":
         raise ContractError("MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "data_mode must be synthetic_only")
@@ -441,12 +447,19 @@ def run_misclassification_qba(protocol_path: Path, out_dir: Path, *, upstream_st
         result = analyze_misclassification(protocol)
     except GateBlockedError as exc:
         if getattr(exc, "diagnostics", None) is not None:
-            create_output_dir()
-            (out_dir / "misclassification_diagnostics.json").write_bytes(json_bytes(exc.diagnostics))
-            (out_dir / "clinician_executive_dossier.html").write_text(render_misclassification_report(None, exc.diagnostics), encoding="utf-8")
+            diag_bytes = json_bytes(exc.diagnostics)
+            report_html = render_misclassification_report(None, exc.diagnostics)
+            def _populate_blocked(stage: Path) -> None:
+                atomic_write_bytes(stage / "misclassification_diagnostics.json", diag_bytes)
+                atomic_write_text(stage / "clinician_executive_dossier.html", report_html)
+            atomic_publish(out_dir, _populate_blocked)
         raise
-    create_output_dir()
-    (out_dir / "misclassification_qba.json").write_bytes(json_bytes(result))
-    (out_dir / "misclassification_qba.svg").write_text(render_qba_svg(result), encoding="utf-8")
-    (out_dir / "clinician_executive_dossier.html").write_text(render_misclassification_report(result), encoding="utf-8")
+    qba_bytes = json_bytes(result)
+    svg_text = render_qba_svg(result)
+    report_html = render_misclassification_report(result)
+    def _populate_passed(stage: Path) -> None:
+        atomic_write_bytes(stage / "misclassification_qba.json", qba_bytes)
+        atomic_write_text(stage / "misclassification_qba.svg", svg_text)
+        atomic_write_text(stage / "clinician_executive_dossier.html", report_html)
+    atomic_publish(out_dir, _populate_passed)
     return result

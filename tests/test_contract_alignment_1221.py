@@ -16,7 +16,64 @@ from unittest import mock
 
 from starlette.testclient import TestClient
 
+from emulatrx_preview.mcp_tools import CANONICAL_TOOLS, LEGACY_TOOL_ALIASES, RESOURCE_URIS
+
 ROOT = Path(__file__).resolve().parents[1]
+BASELINE_CANONICAL_TOOLS = frozenset(
+    {
+        "parse_research_idea",
+        "ingest_cohort_session",
+        "delete_cohort_session",
+        "search_target_rcts",
+        "audit_target_rct_alignment",
+        "draft_tte_protocol",
+        "render_tte_protocol_document",
+        "validate_tte_protocol",
+        "validate_ccw_protocol",
+        "diagnose_tte_feasibility",
+        "diagnose_synthetic_design_preflight",
+        "freeze_synthetic_design",
+        "run_frozen_synthetic_design",
+        "run_static_or_landmark_tte",
+        "run_grace_period_ccw",
+        "run_sequential_target_trials",
+        "run_outcome_misclassification_qba",
+        "run_gformula_synthetic",
+        "run_ltmle_synthetic",
+        "cancel_synthetic_run",
+        "get_tte_run_status",
+        "get_tte_artifact_manifest",
+        "acknowledge_tte_handback",
+        "get_tte_result_summary",
+        "analyze_prespecified_subgroup_hte",
+        "export_tte_artifact",
+        "benchmark_rct_and_negative_control",
+    }
+)
+BASELINE_LEGACY_ALIASES = frozenset(
+    {
+        "profile_cohort_session",
+        "start_user_cohort_tte",
+        "start_simulated_rct_tte",
+        "start_synthetic_tte",
+        "get_tte_run",
+        "read_tte_artifact",
+    }
+)
+BASELINE_RESOURCE_URIS = frozenset(
+    {
+        "emulatrx://schemas/tte-protocol-v1",
+        "emulatrx://schemas/tte-ccw-v1",
+        "emulatrx://schemas/tte-benchmark-v1",
+        "emulatrx://schemas/tte-sequential-v1",
+        "emulatrx://schemas/tte-gformula-v1",
+        "emulatrx://schemas/tte-ltmle-v1",
+        "emulatrx://schemas/tte-misclassification-v1",
+        "emulatrx://samples/catalog",
+        "emulatrx://guide/error-and-gate-codes",
+        "emulatrx://guides/multiuser-upload-and-stages",
+    }
+)
 MD = (ROOT / "docs/FEATURE_API_OVERVIEW.md").read_text(encoding="utf-8")
 HTML = (ROOT / "docs/FEATURE_API_OVERVIEW.html").read_text(encoding="utf-8")
 CLI = {
@@ -93,16 +150,43 @@ class ContractAlignment1221(unittest.TestCase):
         actual = {tool["name"]: tool for tool in self._mcp("tools/list", {})["result"]["tools"]}
         md_canonical, md_aliases = _documented_tools(MD, False)
         html_canonical, html_aliases = _documented_tools(HTML, True)
-        self.assertEqual((len(md_canonical), len(md_aliases)), (27, 6))
+        registry_canonical = set(CANONICAL_TOOLS)
+        registry_aliases = set(LEGACY_TOOL_ALIASES)
+        self.assertEqual(len(CANONICAL_TOOLS), len(registry_canonical))
+        self.assertEqual(len(LEGACY_TOOL_ALIASES), len(registry_aliases))
+        self.assertTrue(registry_canonical.isdisjoint(registry_aliases))
+        self.assertEqual(len(registry_canonical), 28)
+        self.assertEqual(len(md_canonical), 28)
+        self.assertEqual(len(md_aliases), 6)
+        self.assertEqual(md_aliases, BASELINE_LEGACY_ALIASES)
+        self.assertTrue(BASELINE_CANONICAL_TOOLS.issubset(md_canonical))
+        self.assertIn("cancel_synthetic_run", md_canonical)
+        self.assertIn("run_exposure_misclassification_qba", md_canonical)
         self.assertEqual((md_canonical, md_aliases), (html_canonical, html_aliases))
-        self.assertEqual(set(actual), md_canonical | md_aliases)
+        self.assertEqual((md_canonical, md_aliases), (registry_canonical, registry_aliases))
+        self.assertEqual(set(actual), registry_canonical | registry_aliases)
         resources = {item["uri"] for item in self._mcp("resources/list", {})["result"]["resources"]}
+        self.assertEqual(len(RESOURCE_URIS), len(set(RESOURCE_URIS)))
         self.assertEqual(len(resources), 11)
+        self.assertEqual(resources, set(RESOURCE_URIS))
+        self.assertTrue(BASELINE_RESOURCE_URIS.issubset(resources))
+        self.assertTrue(BASELINE_RESOURCE_URIS.issubset(set(RESOURCE_URIS)))
         for schema in ("tte-sequential-v1", "tte-gformula-v1", "tte-ltmle-v1", "tte-misclassification-v1", "tte-exposure-misclassification-v1"):
             self.assertIn(f"emulatrx://schemas/{schema}", resources)
         paths = {route.path for route in self.service.inner.routes}
         md_section = MD.split("## EmulatRx-1221-CONTRACT", 1)[1]
         html_section = HTML.split('<section id="contract-1221">', 1)[1].split("</section>", 1)[0]
+        count_pattern = r"(\d+)\s*个规范工具、(\d+)\s*个兼容别名、(\d+)\s*个工具、(\d+)\s*项只读资源"
+        expected_counts = (len(registry_canonical), len(registry_aliases), len(actual), len(resources))
+        md_summary_counts = re.search(count_pattern, md_section)
+        self.assertIsNotNone(md_summary_counts)
+        self.assertEqual(tuple(int(x) for x in md_summary_counts.groups()), expected_counts)
+        md_list_count = re.search(r"(\d+)\s*个规范 MCP 工具：", md_section)
+        self.assertIsNotNone(md_list_count)
+        self.assertEqual(int(md_list_count.group(1)), len(registry_canonical))
+        html_summary_counts = re.search(count_pattern, html_section)
+        self.assertIsNotNone(html_summary_counts)
+        self.assertEqual(tuple(int(x) for x in html_summary_counts.groups()), expected_counts)
         for module, (route, tool, flag) in ROUTES.items():
             with self.subTest(module=module):
                 self.assertIn(route, paths)

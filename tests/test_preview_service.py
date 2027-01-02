@@ -269,7 +269,7 @@ class PreviewServiceTests(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 401)
         self.assertEqual(self.client.get("/", headers=self.mcp_auth).status_code, 401)
         self.assertEqual(self.client.post("/mcp", headers=self.web_auth, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code, 401)
-        self.assertEqual(self.client.post("/runs", headers={**self.web_auth, "Origin": "https://wrong.example"}, data=self.form()).status_code, 400)
+        self.assertEqual(self.client.post("/runs", headers={**self.web_auth, "Origin": "https://wrong.example"}, data=self.form()).status_code, 403)
         self.assertEqual(self.client.post("/runs", headers=self.web_auth, json={"patient_file": "forbidden"}).status_code, 400)
         self.assertEqual(self.client.post("/runs", headers=self.web_auth, data={**self.form(), "patient_id": "x"}).status_code, 400)
         self.assertEqual(self.client.post("/runs", headers=self.web_auth, data=self.form(cases="5001")).status_code, 400)

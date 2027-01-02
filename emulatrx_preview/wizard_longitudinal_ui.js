@@ -1,10 +1,78 @@
 // W3/W4: isolated synthetic longitudinal panels. No user-cohort data enters these requests.
 let longitudinalController = null;
 let longitudinalEpoch = 0;
+let longitudinalRunId = null;
+let longitudinalSubmitting = false;
+let longitudinalPendingCancel = false;
+function setLongitudinalInFlight(inFlight, statusText) {
+  const runBtn = document.getElementById('btn-run-longitudinal');
+  const cancelBtn = document.getElementById('btn-cancel-longitudinal');
+  const statusBox = document.getElementById('longitudinal-status');
+  if (runBtn) runBtn.disabled = !!inFlight;
+  if (cancelBtn) {
+    cancelBtn.classList?.toggle('hidden', !inFlight);
+    cancelBtn.disabled = !inFlight;
+  }
+  if (statusBox && statusText !== undefined) statusBox.textContent = statusText;
+}
+async function notifyCancelLongitudinalServerRun(runId) {
+  if (!runId || typeof fetch !== 'function') return { ok: false, status: 0, data: null, networkError: true };
+  try {
+    const response = await fetch('/api/v1/tte/runs/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    return { ok: response.ok, status: response.status, data, networkError: false };
+  } catch (_) {
+    return { ok: false, status: 0, data: null, networkError: true };
+  }
+}
 function cancelLongitudinalRequest() {
   longitudinalEpoch += 1;
-  if (longitudinalController) longitudinalController.abort();
-  longitudinalController = null;
+  const activeRunId = longitudinalRunId;
+  longitudinalRunId = null;
+  if (longitudinalSubmitting) {
+    longitudinalPendingCancel = true;
+  } else {
+    longitudinalPendingCancel = false;
+    if (longitudinalController) longitudinalController.abort();
+    longitudinalController = null;
+  }
+  setLongitudinalInFlight(false, '');
+  if (activeRunId) notifyCancelLongitudinalServerRun(activeRunId);
+}
+async function cancelActiveLongitudinalRun() {
+  const epoch = longitudinalEpoch;
+  const activeRunId = longitudinalRunId;
+  const cancelBtn = document.getElementById('btn-cancel-longitudinal');
+  const statusBox = document.getElementById('longitudinal-status');
+  const errBox = document.getElementById('longitudinal-error');
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (!activeRunId) {
+    if (longitudinalSubmitting) {
+      longitudinalPendingCancel = true;
+      if (statusBox) statusBox.textContent = '已记录取消请求，正在等待服务端返回运行号并立即终止…';
+      return { ok: true, status: 0, pending: true, data: null };
+    }
+    cancelLongitudinalRequest();
+    if (errBox) errBox.textContent = '已取消在途纵向实验请求。';
+    return null;
+  }
+  if (statusBox) statusBox.textContent = `正在取消在途运行（${activeRunId}）…`;
+  const resp = await notifyCancelLongitudinalServerRun(activeRunId);
+  if (epoch !== longitudinalEpoch || longitudinalRunId !== activeRunId) return resp;
+  if (!resp || resp.networkError || !resp.ok) {
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (statusBox) statusBox.textContent = `取消请求未确认（运行号 ${activeRunId}），可重试点击“取消在途运行”。`;
+    if (errBox) errBox.textContent = (resp && resp.data && (resp.data.error || resp.data.code)) || '取消请求网络异常，请重试。';
+    return resp;
+  }
+  if (resp.data && resp.data.already_terminal) {
+    longitudinalRunId = null;
+    if (longitudinalController) longitudinalController.abort();
+    longitudinalController = null;
+    setLongitudinalInFlight(false, '');
+    if (errBox) errBox.textContent = `运行已处于终态（${resp.data.error_code || resp.data.state || 'terminal'}）。`;
+  }
+  return resp;
 }
 function longitudinalActive() { return STATE.mode === 'simulated_cohort' && ['sequential','gformula','ltmle'].includes(STATE.simDesignMode); }
 const previousInvalidateDownstream = invalidateDownstream;
@@ -103,19 +171,84 @@ async function runWizardLongitudinal() {
   const epoch = longitudinalEpoch;
   let payload;
   try { payload = longitudinalRequest(method); } catch (e) { box.textContent = e.message; return; }
-  longitudinalController = new AbortController();
-  box.textContent = '正在运行纯合成实验…';
+  const pollController = new AbortController();
+  longitudinalController = pollController;
+  longitudinalSubmitting = true;
+  longitudinalPendingCancel = false;
+  box.textContent = '';
+  setLongitudinalInFlight(true, '正在提交纯合成纵向实验…');
   try {
-    const response = await fetch('/api/v1/tte/wizard-longitudinal/'+method+'/run-synthetic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:longitudinalController.signal});
-    const result = await response.json();
-    if (epoch !== longitudinalEpoch || method !== STATE.simDesignMode || !longitudinalActive()) return;
+    const response = await fetch('/api/v1/tte/wizard-longitudinal/'+method+'/run-synthetic?async=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    let result = await response.json();
+    const pendingCancel = longitudinalPendingCancel;
+    if (epoch === longitudinalEpoch) {
+      longitudinalSubmitting = false;
+      longitudinalPendingCancel = false;
+    }
+    const isAsyncAccepted = response.ok && result && result.run_id && (response.status === 202 || result.state === 'queued' || result.state === 'running');
+    if (epoch !== longitudinalEpoch || method !== STATE.simDesignMode || !longitudinalActive()) {
+      if (isAsyncAccepted) notifyCancelLongitudinalServerRun(result.run_id);
+      return;
+    }
     if (!response.ok) throw Error(result.error || result.code || '纵向实验失败');
+    if (isAsyncAccepted) {
+      const runId = result.run_id;
+      longitudinalRunId = runId;
+      const statusUrl = result.status_url || ('/api/v1/tte/wizard-longitudinal/' + method + '/runs/' + encodeURIComponent(runId));
+      setLongitudinalInFlight(true, `正在运行纯合成 ${method} 实验（运行号 ${runId}）…可随时点击“取消在途运行”。`);
+      if (pendingCancel) {
+        const cancelBtn = document.getElementById('btn-cancel-longitudinal');
+        const statusBox = document.getElementById('longitudinal-status');
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (statusBox) statusBox.textContent = `正在取消刚创建的运行（${runId}）…`;
+        const cancelResp = await notifyCancelLongitudinalServerRun(runId);
+        if (epoch !== longitudinalEpoch || longitudinalRunId !== runId || method !== STATE.simDesignMode || !longitudinalActive()) return;
+        if (!cancelResp || cancelResp.networkError || !cancelResp.ok) {
+          if (cancelBtn) cancelBtn.disabled = false;
+          box.textContent = (cancelResp && cancelResp.data && (cancelResp.data.error || cancelResp.data.code)) || '提交后补发取消失败，请重试点击“取消在途运行”。';
+        }
+      }
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        if (epoch !== longitudinalEpoch || longitudinalRunId !== runId || method !== STATE.simDesignMode || !longitudinalActive()) return;
+        const pollResp = await fetch(statusUrl, { signal: pollController.signal });
+        result = await pollResp.json();
+        if (epoch !== longitudinalEpoch || longitudinalRunId !== runId || method !== STATE.simDesignMode || !longitudinalActive()) return;
+        if (!pollResp.ok) throw Error(result.error || result.code || '查询纵向实验状态失败');
+        if (result.state === 'queued' || result.state === 'running' || result.state === 'adopting') continue;
+        break;
+      }
+      if (epoch !== longitudinalEpoch || longitudinalRunId !== runId) return;
+      longitudinalRunId = null;
+      if (result.state === 'failed' || result.state === 'interrupted') {
+        setLongitudinalInFlight(false, '');
+        if (result.error_code === 'RUN_CANCELLED') {
+          box.textContent = '已取消纯合成纵向实验（RUN_CANCELLED），并发槽位已回收。';
+        } else if (result.error_code === 'RUN_TIMEOUT') {
+          box.textContent = '纯合成纵向实验超时（RUN_TIMEOUT），并发槽位已回收。';
+        } else {
+          box.textContent = result.error || result.error_code || '纵向实验失败';
+        }
+        return;
+      }
+    }
+    if (epoch !== longitudinalEpoch) return;
+    longitudinalRunId = null;
+    setLongitudinalInFlight(false, '');
     STATE.longitudinalResult = result;
     box.textContent = '';
     setStep5Enabled(true);
     renderLongitudinalResult(result);
     goStep(5);
-  } catch (e) { if (e.name !== 'AbortError' && epoch === longitudinalEpoch) box.textContent = e.message; }
+  } catch (e) {
+    if (epoch === longitudinalEpoch) {
+      longitudinalSubmitting = false;
+      longitudinalPendingCancel = false;
+      longitudinalRunId = null;
+      setLongitudinalInFlight(false, '');
+      if (e.name !== 'AbortError') box.textContent = e.message;
+    }
+  }
 }
 function renderLongitudinalResult(r) {
   const box = document.getElementById('longitudinal-result');

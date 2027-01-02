@@ -10,7 +10,19 @@ from jsonschema import Draft202012Validator
 import numpy as np
 from scipy.special import expit, softmax
 from scipy.optimize import minimize
-from ._common import ContractError, GateBlockedError, is_strict_number, json_bytes, read_strict_json, check_destination, is_gformula_enabled
+from ._common import (
+    ContractError,
+    GateBlockedError,
+    atomic_publish,
+    atomic_write_bytes,
+    atomic_write_text,
+    check_destination,
+    check_synthetic_execution_guard,
+    is_gformula_enabled,
+    is_strict_number,
+    json_bytes,
+    read_strict_json,
+)
 
 LEAK = re.compile(r'(?i)(?<![A-Za-z0-9])(?:SYN|SIM)-[A-Za-z0-9_*-]+')
 IDS = frozenset(('synthetic_case_id','subject_id','__subject_id','subject_identifier','patient_id','patient_identifier','deid_patient_id','person_id','record_id','case_no','mrn','id'))
@@ -377,6 +389,7 @@ def analyze_gformula(data,p,*,bootstrap=True,_skip_enabled=False):
         out.update(status='blocked',gate_status='blocked',error_code='NATURAL_COURSE_MISCALIBRATION_BLOCKED');return out
     regimes={}
     for g in p['interventions']:
+        check_synthetic_execution_guard()
         curve,minimum,extrap=_simulate(data,p,models,g,p.get('seed',42));followers=_followers(data,p,g)
         regimes[g['id']]={'cif_curve':curve,'risk':curve[-1],'followers_per_period':followers,'minimum_adherence_probability':minimum,'extrapolated_trajectory_fraction':extrap}
         if min(followers)<p.get('min_regime_followers_per_period',10) or _dynamic_zero_support(data,p,g) or minimum<p.get('min_conditional_adherence_prob',.01) or extrap>p.get('max_extrapolated_trajectory_fraction',.05):
@@ -389,6 +402,7 @@ def analyze_gformula(data,p,*,bootstrap=True,_skip_enabled=False):
         clusters=list(by.values());rng=np.random.default_rng(p.get('seed',42)+501)
         draws={name:[] for name in regimes}
         for b in range(p.get('bootstrap_iterations',100)):
+            check_synthetic_execution_guard()
             sample=[dict(row,subject_id=f'SYN-BOOT-{j:06d}') for j,ix in enumerate(rng.integers(0,len(clusters),len(clusters))) for row in clusters[int(ix)]]
             fitted=_model(sample,p)
             curves={g['id']:_simulate(sample,p,fitted,g,p.get('seed',42)+10000+b)[0] for g in p['interventions']}
@@ -430,19 +444,23 @@ def _render_gformula_report(result,svg=None):
 
 def run_gformula(protocol_path,cohort_path,out):
     _,p=read_strict_json(Path(protocol_path));p=validate_gformula_protocol(p);check_destination(Path(out));data=read_gformula_cohort(Path(cohort_path),p);result=analyze_gformula(data,p)
-    out=Path(out);out.mkdir();(out/'gformula_natural_course.json').write_bytes(json_bytes(_safe_public({k:v for k,v in result.items() if k not in ('estimates','comparison_tiers')})))
     svg=None
     if result['estimates'] is not None:
-        (out/'gformula_estimates.json').write_bytes(json_bytes(_safe_public({**result['estimates'],'comparison_tiers':result.get('comparison_tiers')})))
         paths=[]
         palette=['#167d9d','#d66a39','#7265a7','#34835d']
         for i,(name,item) in enumerate(result['estimates'].items()):
-            coords=' '.join(f'{40+80*j},{180-140*v:.3f}' for j,v in enumerate(item['cif_curve']))
-            paths.append(f'<polyline fill="none" stroke="{palette[i]}" stroke-width="2" points="{coords}"/>')
-        svg='<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">'+''.join(paths)+'</svg>'
-        (out/'gformula_cif_curves.svg').write_text(_safe_public(svg),encoding='utf-8')
+            vals=item['cif_curve'];denom=max(1,len(vals)-1)
+            coords=' '.join(f'{40.0+320.0*j/denom:.3f},{180.0-140.0*v:.3f}' for j,v in enumerate(vals))
+            paths.append(f'<polyline fill="none" stroke="{palette[i%len(palette)]}" stroke-width="2" points="{coords}"/>')
+        svg=_safe_public('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" style="max-width:100%;height:auto;display:block">'+''.join(paths)+'</svg>')
     report=_render_gformula_report(result,svg if result['estimates'] is not None else None)
-    (out/'gformula_report.html').write_text(report,encoding='utf-8')
+    def _populate(stage: Path) -> None:
+        atomic_write_bytes(stage/'gformula_natural_course.json',json_bytes(_safe_public({k:v for k,v in result.items() if k not in ('estimates','comparison_tiers')})))
+        if result['estimates'] is not None:
+            atomic_write_bytes(stage/'gformula_estimates.json',json_bytes(_safe_public({**result['estimates'],'comparison_tiers':result.get('comparison_tiers')})))
+            atomic_write_text(stage/'gformula_cif_curves.svg',svg)
+        atomic_write_text(stage/'gformula_report.html',report)
+    atomic_publish(Path(out),_populate)
     if result['gate_status']=='blocked':
         code=result['error_code'];raise GateBlockedError(code,f'{code}: statistical gate blocked')
     return result,0

@@ -1,10 +1,78 @@
 // W4 S3 drawer: aggregate values are fixed, built-in SYN teaching values.
 let w4S3Controller = null;
 let w4S3Epoch = 0;
+let w4S3RunId = null;
+let w4S3Submitting = false;
+let w4S3PendingCancel = false;
+function setW4S3InFlight(inFlight, statusText) {
+  const runBtn = document.getElementById('btn-run-w4-s3');
+  const cancelBtn = document.getElementById('btn-cancel-w4-s3');
+  const statusBox = document.getElementById('w4-s3-status');
+  if (runBtn) runBtn.disabled = !!inFlight;
+  if (cancelBtn) {
+    cancelBtn.classList?.toggle('hidden', !inFlight);
+    cancelBtn.disabled = !inFlight;
+  }
+  if (statusBox && statusText !== undefined) statusBox.textContent = statusText;
+}
+async function notifyCancelW4S3ServerRun(runId) {
+  if (!runId || typeof fetch !== 'function') return { ok: false, status: 0, data: null, networkError: true };
+  try {
+    const response = await fetch('/api/v1/tte/runs/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    return { ok: response.ok, status: response.status, data, networkError: false };
+  } catch (_) {
+    return { ok: false, status: 0, data: null, networkError: true };
+  }
+}
 function cancelW4S3Request() {
   w4S3Epoch += 1;
-  if (w4S3Controller) w4S3Controller.abort();
-  w4S3Controller = null;
+  const activeRunId = w4S3RunId;
+  w4S3RunId = null;
+  if (w4S3Submitting) {
+    w4S3PendingCancel = true;
+  } else {
+    w4S3PendingCancel = false;
+    if (w4S3Controller) w4S3Controller.abort();
+    w4S3Controller = null;
+  }
+  setW4S3InFlight(false, '');
+  if (activeRunId) notifyCancelW4S3ServerRun(activeRunId);
+}
+async function cancelActiveW4S3Run() {
+  const epoch = w4S3Epoch;
+  const activeRunId = w4S3RunId;
+  const cancelBtn = document.getElementById('btn-cancel-w4-s3');
+  const statusBox = document.getElementById('w4-s3-status');
+  const errBox = document.getElementById('w4-s3-error');
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (!activeRunId) {
+    if (w4S3Submitting) {
+      w4S3PendingCancel = true;
+      if (statusBox) statusBox.textContent = '已记录取消请求，正在等待服务端返回运行号并立即终止…';
+      return { ok: true, status: 0, pending: true, data: null };
+    }
+    cancelW4S3Request();
+    if (errBox) errBox.textContent = '已取消在途 S3 体检请求。';
+    return null;
+  }
+  if (statusBox) statusBox.textContent = `正在取消在途 S3 运行（${activeRunId}）…`;
+  const resp = await notifyCancelW4S3ServerRun(activeRunId);
+  if (epoch !== w4S3Epoch || w4S3RunId !== activeRunId) return resp;
+  if (!resp || resp.networkError || !resp.ok) {
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (statusBox) statusBox.textContent = `S3 取消请求未确认（运行号 ${activeRunId}），可重试点击“取消在途 S3 运行”。`;
+    if (errBox) errBox.textContent = (resp && resp.data && (resp.data.error || resp.data.code)) || 'S3 取消请求网络异常，请重试。';
+    return resp;
+  }
+  if (resp.data && resp.data.already_terminal) {
+    w4S3RunId = null;
+    if (w4S3Controller) w4S3Controller.abort();
+    w4S3Controller = null;
+    setW4S3InFlight(false, '');
+    if (errBox) errBox.textContent = `S3 运行已处于终态（${resp.data.error_code || resp.data.state || 'terminal'}）。`;
+  }
+  return resp;
 }
 const previousW4SyncPanels = syncCcwPanelsVisibility;
 syncCcwPanelsVisibility = function() {
@@ -62,19 +130,82 @@ async function runWizardMisclassification() {
   let payload;
   try { payload = w4S3Request(); }
   catch (error) { errorBox.textContent = error.message; return; }
-  w4S3Controller = new AbortController();
-  errorBox.textContent = '正在运行纯合成 S3 体检…';
+  const pollController = new AbortController();
+  w4S3Controller = pollController;
+  w4S3Submitting = true;
+  w4S3PendingCancel = false;
+  errorBox.textContent = '';
+  setW4S3InFlight(true, '正在提交纯合成 S3 体检…');
   try {
-    const response = await fetch('/api/v1/tte/wizard-misclassification/run-synthetic', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), signal:w4S3Controller.signal
+    const response = await fetch('/api/v1/tte/wizard-misclassification/run-synthetic?async=1', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
     });
-    const result = await response.json();
-    if (epoch !== w4S3Epoch || STATE.mode !== 'simulated_cohort') return;
+    let result = await response.json();
+    const pendingCancel = w4S3PendingCancel;
+    if (epoch === w4S3Epoch) {
+      w4S3Submitting = false;
+      w4S3PendingCancel = false;
+    }
+    const isAsyncAccepted = response.ok && result && result.run_id && (response.status === 202 || result.state === 'queued' || result.state === 'running');
+    if (epoch !== w4S3Epoch || STATE.mode !== 'simulated_cohort') {
+      if (isAsyncAccepted) notifyCancelW4S3ServerRun(result.run_id);
+      return;
+    }
     if (!response.ok && response.status !== 409) throw Error(result.error || result.code || result.error_code || 'S3 体检失败');
+    if (isAsyncAccepted) {
+      const runId = result.run_id;
+      w4S3RunId = runId;
+      const statusUrl = result.status_url || ('/api/v1/tte/wizard-misclassification/runs/' + encodeURIComponent(runId));
+      setW4S3InFlight(true, `正在运行纯合成 S3 体检（运行号 ${runId}）…可随时点击“取消在途 S3 运行”。`);
+      if (pendingCancel) {
+        const cancelBtn = document.getElementById('btn-cancel-w4-s3');
+        const statusBox = document.getElementById('w4-s3-status');
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (statusBox) statusBox.textContent = `正在取消刚创建的 S3 运行（${runId}）…`;
+        const cancelResp = await notifyCancelW4S3ServerRun(runId);
+        if (epoch !== w4S3Epoch || w4S3RunId !== runId || STATE.mode !== 'simulated_cohort') return;
+        if (!cancelResp || cancelResp.networkError || !cancelResp.ok) {
+          if (cancelBtn) cancelBtn.disabled = false;
+          errorBox.textContent = (cancelResp && cancelResp.data && (cancelResp.data.error || cancelResp.data.code)) || '提交后补发 S3 取消失败，请重试点击“取消在途 S3 运行”。';
+        }
+      }
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        if (epoch !== w4S3Epoch || w4S3RunId !== runId || STATE.mode !== 'simulated_cohort') return;
+        const pollResp = await fetch(statusUrl, { signal: pollController.signal });
+        result = await pollResp.json();
+        if (epoch !== w4S3Epoch || w4S3RunId !== runId || STATE.mode !== 'simulated_cohort') return;
+        if (!pollResp.ok && pollResp.status !== 409) throw Error(result.error || result.code || result.error_code || '查询 S3 体检状态失败');
+        if (result.state === 'queued' || result.state === 'running' || result.state === 'adopting') continue;
+        break;
+      }
+      if (epoch !== w4S3Epoch || w4S3RunId !== runId) return;
+      w4S3RunId = null;
+      if (result.state === 'failed' || result.state === 'interrupted') {
+        setW4S3InFlight(false, '');
+        if (result.error_code === 'RUN_CANCELLED') {
+          errorBox.textContent = '已取消纯合成 S3 体检（RUN_CANCELLED），并发槽位已回收。';
+        } else if (result.error_code === 'RUN_TIMEOUT') {
+          errorBox.textContent = '纯合成 S3 体检超时（RUN_TIMEOUT），并发槽位已回收。';
+        } else {
+          errorBox.textContent = result.error || result.error_code || 'S3 体检失败';
+        }
+        return;
+      }
+    }
+    if (epoch !== w4S3Epoch) return;
+    w4S3RunId = null;
+    setW4S3InFlight(false, '');
     errorBox.textContent = '';
     renderWizardMisclassification(result);
   } catch (error) {
-    if (error.name !== 'AbortError' && epoch === w4S3Epoch) errorBox.textContent = error.message;
+    if (epoch === w4S3Epoch) {
+      w4S3Submitting = false;
+      w4S3PendingCancel = false;
+      w4S3RunId = null;
+      setW4S3InFlight(false, '');
+      if (error.name !== 'AbortError') errorBox.textContent = error.message;
+    }
   }
 }
 function renderWizardMisclassification(result) {
