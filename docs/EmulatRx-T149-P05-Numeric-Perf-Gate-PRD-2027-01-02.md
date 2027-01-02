@@ -1,12 +1,12 @@
 一眼摘要：修复多项/二元重叠加权准分离截断梯度失配（无截断稳定 log-sum-exp，解析梯度误差降至 < 1e-6），并为核心估计器补齐优化器收敛诊断采集与门禁边界。
 一眼摘要：严格遵守纯合成 SYN-* 与零统计口径改写（不引入 Firth/Ridge 改变 OW 有限样本均衡），健康基线队列逐字节/数值零漂移，配套单线程确定性热路径性能基准脚本。
-一眼摘要：默认阻断策略（exit 3 / OPTIMIZER_CONVERGENCE_FAILED）仅为可逆试验假设（推荐试验假设 A，非本人最终选型，待原周审线程/Item 726 启曈明确定案），可通过单点策略开关 EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0 无痛切换至选项 B 红灯告警降级模式。
+一眼摘要：已按启曈正式确认的选项 A（2027-01-02 19:19 CST，Plannotator msg_01MBB20C83AZH4C76VHM7CCZ2N / q-947d2468）默认启用失败关闭阻断（exit 3 / OPTIMIZER_CONVERGENCE_FAILED，零效应落盘、保留失败诊断），并保留应急回滚开关 EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0（红灯告警 + optimizer_converged=false）。
 
 # EmulatRx-T149-P05 · 核心估计器数值收敛门禁、准分离 log-sum-exp 精确梯度与确定性热路径基准（PRD & Feature List）
 
 - **关联 Issue / 候选 ID**：`qitong/EmulatRx#72`（`EmulatRx-T149-P05-NUMERIC-PERF-GATE`）
-- **基线**：`origin/main@827dd1c4be3e9df49e888f72ab7494c38f17f01d`（含 `#68` 安全/CI 防孤儿与 `#69` 序贯删失 IPCW 修复）
-- **治理口径声明（强制）**：关于 `res.success == False` 时的最终输出处置（**选项 A**：`exit 3` 失败关闭阻断效应落盘 vs **选项 B**：保留输出并强制红灯告警横幅与 `optimizer_converged=false`），**原周审线程 / Item 726 尚未形成本人最终选型**。本交付将选项 A 定位为**可逆试验假设（`推荐试验假设 A，非本人最终选型，待原周审线程/Item 726 启曈明确定案`）**，并将全部输出策略解耦于单一边界模块 `emulatrx_tte/_convergence.py`；若最终定案为选项 B，仅需翻转 `DEFAULT_STRICT_OPTIMIZER_CONVERGENCE = False` 一行常量即可完成切换，无需重写任何估计算法。
+- **基线**：`origin/main@dc43dd1d0c83545cb64482c39c932fa13db7fa37`（含 `#68` 安全/CI 防孤儿、`#69` 序贯删失 IPCW 修复及 `#70` GAP-02 取消/超时/SVG 生命周期统一）
+- **方法拍板确认**：启曈已于 `2027-01-02 19:19 CST`（Plannotator `msg_01MBB20C83AZH4C76VHM7CCZ2N`，回复 `q-947d2468`）正式确认 **选项 A：阻断效应输出，保留失败诊断**（`exit 3` / `OPTIMIZER_CONVERGENCE_FAILED`），同时保留应急回滚开关 `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0`（降级为显式 `RuntimeWarning` + `optimizer_converged=false` 诊断与 HTML 红灯横幅，绝不静默伪装成功）。策略逻辑集中于 `emulatrx_tte/_convergence.py`。
 
 ---
 
@@ -32,8 +32,8 @@
 | 场景 / 策略模式 | 触发条件 | CLI 退出码 | 落盘产物约束 | 结构化诊断字段 |
 | --- | --- | --- | --- | --- |
 | 健康非分离收敛 | `res.success == True`、参数与梯度全有限、无完全分离 | `0` | 与改动前逐字节/数值零漂移 | 保持既有健康产物格式不变 |
-| **选项 A（可逆试验假设默认）**<br>`EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=1` | `res.success == False`、`maxiter` 耗尽、完全线性分离或出现 `NaN/Inf` | **`3`** (`GateBlockedError`) | **零效应落盘**：不写 `weighted_cohort.csv` / `estimates.json` / `gformula_estimates.json` / `gformula_cif_curves.svg` / `sequential_estimates.json` / `sequential_cif_comparison.svg`；仅留聚合诊断与阻断报告 | `error_code="OPTIMIZER_CONVERGENCE_FAILED"`, `optimizer_converged=false`, `nit`, `grad_norm`, `grad_norm_finite`, `param_norm`, `optimizer_status`, `optimizer_message`, `policy_mode` |
-| **选项 B（应急回滚 / 可切换降级模式）**<br>`EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` | 同上非收敛触发 | 不因收敛门禁抛错 | 允许继续输出，但**绝不静默伪装成功**；HTML 报告插入醒目红灯横幅 | 触发显式 `RuntimeWarning`，诊断/结果显式记录 `optimizer_converged=false` 与 `optimizer_convergence_warnings` 完整明细 |
+| **选项 A（启曈已确认默认，`msg_01MBB20C83AZH4C76VHM7CCZ2N`）**<br>`EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=1` | `res.success == False`、`maxiter` 耗尽、完全线性分离或出现 `NaN/Inf` | **`3`** (`GateBlockedError`) | **零效应落盘**：不写 `weighted_cohort.csv` / `estimates.json` / `gformula_estimates.json` / `gformula_cif_curves.svg` / `sequential_estimates.json` / `sequential_cif_comparison.svg`；仅留聚合诊断与阻断报告 | `error_code="OPTIMIZER_CONVERGENCE_FAILED"`, `optimizer_converged=false`, `nit`, `grad_norm`, `grad_norm_finite`, `param_norm`, `optimizer_status`, `optimizer_message`, `policy_mode` |
+| **应急回滚模式（选项 B 降级）**<br>`EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` | 同上非收敛触发 | 不因收敛门禁抛错 | 允许继续输出，但**绝不静默伪装成功**；HTML 报告插入醒目红灯横幅 | 触发显式 `RuntimeWarning`，诊断/结果显式记录 `optimizer_converged=false` 与 `optimizer_convergence_warnings` 完整明细 |
 | 非法环境变量 / 非 `SYN-*` 输入 | `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE` 非法布尔串或非合成标识 | **`2`** (`ContractError`) | 失败关闭，零目录创建 | `INVALID_CONVERGENCE_POLICY_FLAG` / 既有合成硬锁错误码 |
 
 ---
@@ -51,8 +51,8 @@
 
 | ID | 交付模块 | 可审验结果 |
 | --- | --- | --- |
-| P05-01 | `emulatrx_tte/_convergence.py` | 单一可逆策略边界（选项 A 试验假设默认 ↔ 选项 B 红灯告警降级），JSON 安全（无 NaN/Inf）诊断模型。 |
-| P05-02 | `emulatrx_tte/weighting.py` + `diagnostics.py` + `subgroup_hte.py` | 无截断稳定 log-sum-exp 目标与精确解析梯度（准分离误差 `< 1e-6`）、完全分离与非有限收敛门禁、健康队列零漂移。 |
+| P05-01 | `emulatrx_tte/_convergence.py` | 单一策略边界（选项 A 默认阻断 + `EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0` 应急回滚告警），JSON 安全（无 NaN/Inf）诊断模型。 |
+| P05-02 | `emulatrx_tte/weighting.py` + `diagnostics.py` + `subgroup_hte.py` + `tests/test_wizard_benchmark_drawer.py`（重锚 `weighting.py` 冻结哈希） | 无截断稳定 log-sum-exp 目标与精确解析梯度（准分离误差 `< 1e-6`）、完全分离与非有限收敛门禁、健康队列零漂移；其余 6 个冻结文件零改动。 |
 | P05-03 | `emulatrx_tte/gformula.py` + `sequential_trials.py` | `_fit`/`_multinomial_fit`（`L-BFGS-B`）与 `_logistic_fit`（`BFGS` 均值缩放+牛顿精化）全覆盖收敛门禁；不改 `gformula.py` `<svg>` 行，原样保留 `#69` 删失 IPCW 修复。 |
 | P05-04 | `scripts/tte_numeric_perf_bench.py` | 单线程确定性耗时/峰值 RSS JSON 基准与可配置预算超限可解释失败诊断。 |
 | P05-05 | `tests/test_tte_numeric_convergence.py` + `scripts/tte_ci_shards.py` | `SYN-NUM-01..04` 全矩阵验收通过，`tte_ci_shards.py inventory` 0 孤儿测试。 |

@@ -1,15 +1,13 @@
 """Shared, reversible optimizer convergence diagnostics and policy boundary for emulatrx_tte.
 
-Governance note (EmulatRx-T149-P05 / Issue #72 / Item 726):
+Governance note (EmulatRx-T149-P05 / Issue #72 / Plannotator msg_01MBB20C83AZH4C76VHM7CCZ2N):
   - Default strict fail-closed handling (Option A: raise GateBlockedError -> CLI exit 3,
-    error code ``OPTIMIZER_CONVERGENCE_FAILED``, zero effect output written) is a
-    provisional, reversible experimental hypothesis (推荐试验假设 A，非本人最终选型，
-    待原周审线程/Item 726 启曈明确定案).
-  - Setting ``EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0`` switches cleanly at this single
-    policy boundary to Option B (explicit ``RuntimeWarning`` + ``optimizer_converged=false``
+    error code ``OPTIMIZER_CONVERGENCE_FAILED``, zero effect output written, retaining
+    structured failure diagnostics) was formally confirmed by the owner on 2027-01-02 19:19 CST
+    (Plannotator ``msg_01MBB20C83AZH4C76VHM7CCZ2N``, answering ``q-947d2468``).
+  - Setting ``EMULATRX_STRICT_OPTIMIZER_CONVERGENCE=0`` serves as the emergency rollback
+    switch to Option B (explicit ``RuntimeWarning`` + ``optimizer_converged=false``
     diagnostics + red-banner HTML warning, never silently pretending convergence).
-  - Switching the project default between Option A and Option B requires only changing
-    ``DEFAULT_STRICT_OPTIMIZER_CONVERGENCE`` here without touching estimator algorithms.
 """
 
 from __future__ import annotations
@@ -27,10 +25,10 @@ from ._common import ContractError, GateBlockedError, parse_strict_bool_env
 OPTIMIZER_CONVERGENCE_ENV_FLAG = "EMULATRX_STRICT_OPTIMIZER_CONVERGENCE"
 OPTIMIZER_CONVERGENCE_ERROR_CODE = "OPTIMIZER_CONVERGENCE_FAILED"
 
-# Provisional reversible experimental default (Option A); flip to False if Option B is chosen.
+# Owner-confirmed Option A default (msg_01MBB20C83AZH4C76VHM7CCZ2N); rollback via env=0.
 DEFAULT_STRICT_OPTIMIZER_CONVERGENCE = True
 
-POLICY_MODE_STRICT_OPTION_A = "strict_fail_closed_option_a_provisional"
+POLICY_MODE_STRICT_OPTION_A = "strict_fail_closed_option_a"
 POLICY_MODE_WARNING_OPTION_B = "degraded_warning_option_b"
 
 _TRACE_STATE = threading.local()

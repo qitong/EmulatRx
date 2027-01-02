@@ -499,7 +499,7 @@ def workbench_home_view(
       <label>累积权重上限 max_cumulative_ipw（研究者必填） <input id="l4-max-ipw" type="number" min="0" step="any" value=""></label>
       <label>随机种子 <input id="l4-seed" type="number" value="42"></label><label>合成例数 <input id="l4-cases" type="number" min="100" max="20000" value="2000"></label>
       </div>''' if wizard_longitudinal_enabled else ""
-    longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><button type="button" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
+    longitudinal_step4_html = '''<div id="step4-longitudinal" class="hidden"><h3>纵向门禁预检与参数确认</h3><p>门禁阈值须由研究者显式预设；运行将验证全期诊断。</p><div class="actions"><button type="button" id="btn-run-longitudinal" onclick="runWizardLongitudinal()">运行纯合成纵向实验并查看门禁 →</button><button type="button" id="btn-cancel-longitudinal" class="secondary hidden" onclick="cancelActiveLongitudinalRun()">取消在途运行</button></div><p id="longitudinal-status" role="status"></p><p id="longitudinal-error" role="alert"></p></div>''' if wizard_longitudinal_enabled else ""
     longitudinal_step5_html = '''<div id="step5-longitudinal" class="hidden"><div id="longitudinal-result"></div></div>''' if wizard_longitudinal_enabled else ""
     w4_s3_drawer_html = '''<section id="w4-s3-drawer" class="hidden" data-synthetic-only="true"><h3>S3 · 主结局错分 QBA/PBA 体检</h3>
       <p>默认使用内置静态 SYN-* 聚合教学样表（t*=365；观察风险治疗/对照 0.15/0.10；有效样本量各 2000）。独立于纵向 L4 估计，不构成临床疗效证据。先验与兼容率门槛必须显式填写。</p>
@@ -511,7 +511,7 @@ def workbench_home_view(
       <label>rho_sp（相关差异性必填）<input id="w4-rho-sp" type="number" step="any" value=""></label>
       <label>min_compatible_draw_fraction（研究者必填）<input id="w4-min-compatible" type="number" min="0" max="1" step="any" value=""></label>
       <label>MC 次数 <input id="w4-mc" type="number" min="1000" value="10000"></label><label>随机种子 <input id="w4-seed" type="number" value="20261217"></label>
-      <button type="button" onclick="runWizardMisclassification()">运行纯合成 S3 体检</button><p id="w4-s3-error" role="alert"></p><div id="w4-s3-result"></div></section>''' if wizard_longitudinal_enabled else ""
+      <div class="actions"><button type="button" id="btn-run-w4-s3" onclick="runWizardMisclassification()">运行纯合成 S3 体检</button><button type="button" id="btn-cancel-w4-s3" class="secondary hidden" onclick="cancelActiveW4S3Run()">取消在途 S3 运行</button></div><p id="w4-s3-status" role="status"></p><p id="w4-s3-error" role="alert"></p><div id="w4-s3-result"></div></section>''' if wizard_longitudinal_enabled else ""
     benchmark_script = (
         (Path(__file__).with_name("wizard_benchmark_ui.js")).read_text(encoding="utf-8")
         if benchmarking_enabled
