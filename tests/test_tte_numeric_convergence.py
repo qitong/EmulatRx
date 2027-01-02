@@ -1242,6 +1242,25 @@ class NumericConvergenceAndPerfGateTests(unittest.TestCase):
             gf._fit(X2d, y_bin, "binary")
         self._assert_convergence_blocked(ctx_2d.exception)
         self.assertEqual(ctx_2d.exception.diagnostics["optimizer_status"], 4)
+        with self.assertRaises(GateBlockedError) as ctx_2d_seq:
+            st._logistic_fit(X2d, y_bin)
+        self._assert_convergence_blocked(ctx_2d_seq.exception)
+        self.assertEqual(ctx_2d_seq.exception.diagnostics["optimizer_status"], 4)
+
+        # Ultra-tiny 2D diagonal gap (1e-12) and near-collinear correlated 2D (u +- 1e-9*s)
+        x_12 = np.concatenate([np.full(30, -1.0), np.zeros(30), np.full(30, 1e-12), np.ones(30)])
+        X2d_12 = np.column_stack([np.ones(120), 0.5 * (x_12 + u), 0.5 * (x_12 - u)])
+        self.assertTrue(has_binary_complete_separation_lp(X2d_12, y_bin))
+        with self.assertRaises(GateBlockedError) as ctx_2d_12:
+            gf._fit(X2d_12, y_bin, "binary")
+        self._assert_convergence_blocked(ctx_2d_12.exception)
+
+        s_corr = np.where(np.arange(120) < 60, -1.0, 1.0)
+        X2d_corr = np.column_stack([np.ones(120), u + 1e-9 * s_corr, u - 1e-9 * s_corr])
+        self.assertTrue(has_binary_complete_separation_lp(X2d_corr, y_bin))
+        with self.assertRaises(GateBlockedError) as ctx_2d_corr:
+            gf._fit(X2d_corr, y_bin, "binary")
+        self._assert_convergence_blocked(ctx_2d_corr.exception)
 
         u3 = rng.uniform(-1.0, 1.0, 120)
         X2d3 = np.column_stack([np.ones(120), 0.5 * (x_tri + u3), 0.5 * (x_tri - u3)])

@@ -460,6 +460,325 @@ def _has_multinomial_1d_exact_separation(X_arr, y_idx, num_classes: int, has_int
     return False
 
 
+def _verify_binary_z_candidate_decimal(
+    X_arr,
+    y_arr,
+    specs: list[tuple[int, float, float]],
+    has_intercept: bool,
+    w_opt,
+    b_opt: float,
+) -> bool:
+    """Map candidate (w_opt, b_opt) in Z-space back to raw X and verify strict margin in 60-digit Decimal."""
+    import numpy as np
+
+    if w_opt is None or not np.all(np.isfinite(w_opt)) or not math.isfinite(b_opt):
+        return False
+    d = X_arr.shape[1]
+    with localcontext() as ctx:
+        ctx.prec = 60
+        beta_dec = [Decimal(0)] * d
+        intercept_dec = Decimal.from_float(float(b_opt)) if has_intercept else Decimal(0)
+        for k, (col_idx, mid, scale) in enumerate(specs):
+            wk = Decimal.from_float(float(w_opt[k]))
+            inv_s = Decimal(1) / Decimal.from_float(scale)
+            beta_dec[col_idx] += wk * inv_s
+            if has_intercept and mid != 0.0:
+                intercept_dec -= wk * Decimal.from_float(mid) * inv_s
+    if _verify_binary_hyperplane_decimal(X_arr, y_arr, beta_dec, intercept_dec):
+        return True
+    if not has_intercept:
+        return False
+    # Exact optimal intercept midpoint along direction beta_dec in 60-digit Decimal
+    active = [(j, beta_dec[j]) for j in range(d) if beta_dec[j] != 0]
+    if not active:
+        return False
+    with localcontext() as ctx:
+        ctx.prec = 60
+        max0 = None
+        min1 = None
+        for i in range(len(y_arr)):
+            row = X_arr[i]
+            val = Decimal(0)
+            for j, coef in active:
+                val += coef * Decimal.from_float(float(row[j]))
+            if y_arr[i] == 1.0:
+                if min1 is None or val < min1:
+                    min1 = val
+            else:
+                if max0 is None or val > max0:
+                    max0 = val
+        if max0 is None or min1 is None or max0 >= min1:
+            return False
+        mid_dec = -(max0 + min1) / Decimal(2)
+    return _verify_binary_hyperplane_decimal(X_arr, y_arr, beta_dec, mid_dec)
+
+
+def _verify_multinomial_z_candidate_decimal(
+    X_arr,
+    y_idx,
+    K: int,
+    specs: list[tuple[int, float, float]],
+    has_intercept: bool,
+    W_z,
+    b_z,
+) -> bool:
+    """Map candidate class weights (W_z[1..K-1], b_z[1..K-1]) in Z-space back to raw X in 60-digit Decimal."""
+    import numpy as np
+
+    if not (np.all(np.isfinite(W_z)) and np.all(np.isfinite(b_z))):
+        return False
+    d = X_arr.shape[1]
+    with localcontext() as ctx:
+        ctx.prec = 60
+        W_dec = [[Decimal(0)] * d for _ in range(K)]
+        b_dec = [Decimal(0)] * K
+        for cls_k in range(1, K):
+            bk = Decimal.from_float(float(b_z[cls_k - 1])) if has_intercept else Decimal(0)
+            for idx_z, (col_idx, mid, scale) in enumerate(specs):
+                wk = Decimal.from_float(float(W_z[cls_k - 1, idx_z]))
+                inv_s = Decimal(1) / Decimal.from_float(scale)
+                W_dec[cls_k][col_idx] += wk * inv_s
+                if has_intercept and mid != 0.0:
+                    bk -= wk * Decimal.from_float(mid) * inv_s
+            b_dec[cls_k] = bk
+    return _verify_multinomial_hyperplane_decimal(X_arr, y_idx, K, W_dec, b_dec)
+
+
+def _run_binary_l1_lp_attempts(M, signs, has_intercept: bool):
+    """Yield candidate (w_M, b_M) from multi-scale RHS ladder and HiGHS solver fallbacks."""
+    import numpy as np
+    from scipy.optimize import linprog
+
+    n, q = M.shape
+    n_vars = 2 * q + (2 if has_intercept else 0)
+    c = np.ones(n_vars, dtype=np.float64)
+    sm = signs[:, None] * M
+    ub_cols = [-sm, sm]
+    if has_intercept:
+        ub_cols.extend([(-signs)[:, None], signs[:, None]])
+    A_ub = np.hstack(ub_cols)
+
+    # First attempt: standard rhs=1.0 with default HiGHS
+    attempts = [
+        (1.0, "highs", {}),
+        (1e-3, "highs", {}),
+        (1e-6, "highs", {}),
+        (
+            1e-6,
+            "highs-ds",
+            {
+                "presolve": False,
+                "primal_feasibility_tolerance": 1e-10,
+                "dual_feasibility_tolerance": 1e-10,
+            },
+        ),
+        (1e-6, "highs-ipm", {"presolve": False}),
+    ]
+    for idx, (rhs, method, opts) in enumerate(attempts):
+        res = linprog(
+            c,
+            A_ub=A_ub,
+            b_ub=-np.full(n, rhs, dtype=np.float64),
+            bounds=(0.0, None),
+            method=method,
+            options=opts or None,
+        )
+        if res.success and res.x is not None and np.all(np.isfinite(res.x)):
+            w_m = res.x[:q] - res.x[q : 2 * q]
+            b_m = float(res.x[2 * q] - res.x[2 * q + 1]) if has_intercept else 0.0
+            yield w_m, b_m
+        elif idx == 0 and res.status == 2:
+            # Clean infeasibility at rhs=1.0: still do one tighter presolve-off rhs=1e-6 check
+            # in case large-primal bounds hid a tiny-gap feasible solution.
+            res_tight = linprog(
+                c,
+                A_ub=A_ub,
+                b_ub=-np.full(n, 1e-6, dtype=np.float64),
+                bounds=(0.0, None),
+                method="highs-ds",
+                options={
+                    "presolve": False,
+                    "primal_feasibility_tolerance": 1e-10,
+                    "dual_feasibility_tolerance": 1e-10,
+                },
+            )
+            if res_tight.success and res_tight.x is not None and np.all(np.isfinite(res_tight.x)):
+                w_m = res_tight.x[:q] - res_tight.x[q : 2 * q]
+                b_m = float(res_tight.x[2 * q] - res_tight.x[2 * q + 1]) if has_intercept else 0.0
+                yield w_m, b_m
+            break
+
+
+def _run_multinomial_l1_lp_attempts(M, y_idx, K: int, has_intercept: bool):
+    """Yield candidate (W_M, b_M) from multi-scale RHS ladder and HiGHS solver fallbacks."""
+    import numpy as np
+    from scipy.optimize import linprog
+
+    n, q = M.shape
+    raw_stride = q + (1 if has_intercept else 0)
+    block_stride = 2 * raw_stride
+    n_vars = (K - 1) * block_stride
+    c = np.ones(n_vars, dtype=np.float64)
+    M_aug = np.column_stack([M, np.ones(n, dtype=np.float64)]) if has_intercept else M
+    rows = n * (K - 1)
+    A_ub = np.zeros((rows, n_vars), dtype=np.float64)
+    r = 0
+    for ci in range(K):
+        mask = y_idx == ci
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            continue
+        Mi = M_aug[mask]
+        for other in range(K):
+            if other == ci:
+                continue
+            if ci > 0:
+                base_ci = (ci - 1) * block_stride
+                A_ub[r : r + cnt, base_ci : base_ci + raw_stride] = -Mi
+                A_ub[r : r + cnt, base_ci + raw_stride : base_ci + block_stride] = Mi
+            if other > 0:
+                base_ot = (other - 1) * block_stride
+                A_ub[r : r + cnt, base_ot : base_ot + raw_stride] = Mi
+                A_ub[r : r + cnt, base_ot + raw_stride : base_ot + block_stride] = -Mi
+            r += cnt
+
+    def _unpack(x_vec):
+        W_m = np.zeros((K - 1, q), dtype=np.float64)
+        b_m = np.zeros(K - 1, dtype=np.float64)
+        for cls_k in range(1, K):
+            base = (cls_k - 1) * block_stride
+            vec = x_vec[base : base + raw_stride] - x_vec[base + raw_stride : base + block_stride]
+            W_m[cls_k - 1] = vec[:q]
+            if has_intercept:
+                b_m[cls_k - 1] = float(vec[q])
+        return W_m, b_m
+
+    attempts = [
+        (1.0, "highs", {}),
+        (1e-3, "highs", {}),
+        (1e-6, "highs", {}),
+        (
+            1e-6,
+            "highs-ds",
+            {
+                "presolve": False,
+                "primal_feasibility_tolerance": 1e-10,
+                "dual_feasibility_tolerance": 1e-10,
+            },
+        ),
+        (1e-6, "highs-ipm", {"presolve": False}),
+    ]
+    for idx, (rhs, method, opts) in enumerate(attempts):
+        res = linprog(
+            c,
+            A_ub=A_ub,
+            b_ub=-np.full(rows, rhs, dtype=np.float64),
+            bounds=(0.0, None),
+            method=method,
+            options=opts or None,
+        )
+        if res.success and res.x is not None and np.all(np.isfinite(res.x)):
+            yield _unpack(res.x)
+        elif idx == 0 and res.status == 2:
+            res_tight = linprog(
+                c,
+                A_ub=A_ub,
+                b_ub=-np.full(rows, 1e-6, dtype=np.float64),
+                bounds=(0.0, None),
+                method="highs-ds",
+                options={
+                    "presolve": False,
+                    "primal_feasibility_tolerance": 1e-10,
+                    "dual_feasibility_tolerance": 1e-10,
+                },
+            )
+            if res_tight.success and res_tight.x is not None and np.all(np.isfinite(res_tight.x)):
+                yield _unpack(res_tight.x)
+            break
+
+
+def _has_binary_boundary_svd_fallback(Z, y_arr, has_intercept: bool, X_arr, specs) -> bool:
+    """Fallback for ultra-tiny multivariate relative gaps (1e-11..1e-14) below LP feasibility floors.
+
+    Runs a few read-only SVD-IRLS steps in Z-space to locate the active boundary face {|z| < 1},
+    extracts singular directions of the centered boundary face, and verifies any candidate
+    separating direction strictly in 60-digit Decimal directly on raw X.
+    """
+    import numpy as np
+    from scipy.special import expit
+
+    n, p = Z.shape
+    if p < 2:
+        return False
+    Z_aug = np.column_stack([Z, np.ones(n, dtype=np.float64)]) if has_intercept else Z
+    theta = np.zeros(Z_aug.shape[1], dtype=np.float64)
+    for _ in range(15):
+        z = Z_aug @ theta
+        if not np.all(np.isfinite(z)):
+            break
+        pv = expit(z)
+        wt = pv * (1.0 - pv)
+        active = wt > 1e-15
+        if not np.any(active):
+            break
+        sw = np.sqrt(wt[active])
+        try:
+            step, *_ = np.linalg.lstsq(
+                Z_aug[active] * sw[:, None],
+                (pv[active] - y_arr[active]) / sw,
+                rcond=None,
+            )
+        except np.linalg.LinAlgError:
+            break
+        if not np.all(np.isfinite(step)):
+            break
+        theta = theta - step
+
+    z = Z_aug @ theta
+    if not np.all(np.isfinite(z)):
+        return False
+    cand_dirs = [theta[:p]]
+    bmask = np.abs(z) < 1.0
+    if int(np.sum(bmask)) >= 2:
+        Zb = Z[bmask] - np.mean(Z[bmask], axis=0)
+        try:
+            _, _, vt = np.linalg.svd(Zb, full_matrices=False)
+            for row in vt:
+                cand_dirs.append(row)
+        except np.linalg.LinAlgError:
+            pass
+
+    mask0 = y_arr == 0.0
+    mask1 = y_arr == 1.0
+    for w_dir in cand_dirs:
+        if not np.all(np.isfinite(w_dir)) or float(np.max(np.abs(w_dir))) == 0.0:
+            continue
+        proj = Z @ w_dir
+        if not np.all(np.isfinite(proj)):
+            continue
+        max0, min1 = float(np.max(proj[mask0])), float(np.min(proj[mask1]))
+        max1, min0 = float(np.max(proj[mask1])), float(np.min(proj[mask0]))
+        if has_intercept:
+            if max0 < min1 and _verify_binary_z_candidate_decimal(
+                X_arr, y_arr, specs, True, w_dir, -0.5 * (max0 + min1)
+            ):
+                return True
+            if max1 < min0 and _verify_binary_z_candidate_decimal(
+                X_arr, y_arr, specs, True, -w_dir, 0.5 * (max1 + min0)
+            ):
+                return True
+        else:
+            if max0 < 0.0 and min1 > 0.0 and _verify_binary_z_candidate_decimal(
+                X_arr, y_arr, specs, False, w_dir, 0.0
+            ):
+                return True
+            if max1 < 0.0 and min0 > 0.0 and _verify_binary_z_candidate_decimal(
+                X_arr, y_arr, specs, False, -w_dir, 0.0
+            ):
+                return True
+    return False
+
+
 def has_binary_complete_separation_lp(X, y, *, w=None, probs=None, dual_tol: float = 1e-13) -> bool:
     """Optimizer-independent, scale-invariant dual-layer certificate for binary complete separation.
 
@@ -470,12 +789,13 @@ def has_binary_complete_separation_lp(X, y, *, w=None, probs=None, dual_tol: flo
       - Fast dual non-separation proof: when interior ``probs`` are supplied and read-only Newton
         tightening drives the weak-duality upper bound below ``dual_tol`` (``1e-13``), proves
         non-separation in O(n*p^2) with zero HiGHS LP calls on healthy cohorts.
-      - Layer 1 (multivariate): unbounded-coefficient fixed-margin (``>= 1.0``) min-L1-norm HiGHS
-        LP on standardized ``Z``, followed by 60-digit ``Decimal`` verification directly on raw ``X``
-        so overlapping data can never trigger a false positive.
+      - Layer 1 (multivariate): unbounded-coefficient fixed-margin min-L1 HiGHS LP with multi-scale
+        RHS ladder (``1.0, 1e-3, 1e-6``) and ``highs-ds (presolve=False)`` / ``highs-ipm`` / SVD
+        pre-whitening / boundary-face SVD fallbacks (robust across SciPy 1.15–1.17+), followed by
+        60-digit ``Decimal`` hard verification directly on raw ``X`` so overlapping data can never
+        trigger a false positive.
     """
     import numpy as np
-    from scipy.optimize import linprog
 
     X_arr = np.asarray(X, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
@@ -558,36 +878,42 @@ def has_binary_complete_separation_lp(X, y, *, w=None, probs=None, dual_tol: flo
                     if _binary_dual_upper_bound(pv) < dual_tol:
                         return False
 
-    # Layer 1: multivariate unbounded-coefficient fixed-margin (>= 1.0) min-L1-norm HiGHS LP
-    # Variables: [w_pos(p), w_neg(p), (b_pos, b_neg if has_intercept)] >= 0
+    # Layer 1a: multivariate multi-scale RHS ladder (1.0, 1e-3, 1e-6) + HiGHS solver fallbacks on Z
     signs = 2.0 * y_arr - 1.0
-    n_vars = 2 * p + (2 if has_intercept else 0)
-    c = np.ones(n_vars, dtype=np.float64)
-    sz = signs[:, None] * Z
-    ub_cols = [-sz, sz]
-    if has_intercept:
-        ub_cols.extend([(-signs)[:, None], signs[:, None]])
-    A_ub = np.hstack(ub_cols)
-    b_ub = -np.ones(n, dtype=np.float64)
-    res = linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=(0.0, None), method="highs")
-    if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
-        return False
-    w_opt = res.x[:p] - res.x[p : 2 * p]
-    b_opt = float(res.x[2 * p] - res.x[2 * p + 1]) if has_intercept else 0.0
+    for w_opt, b_opt in _run_binary_l1_lp_attempts(Z, signs, has_intercept):
+        if _verify_binary_z_candidate_decimal(X_arr, y_arr, specs, has_intercept, w_opt, b_opt):
+            return True
 
-    # Zero-false-positive hard certificate: map (w_opt, b_opt) to raw X and verify in 60-digit Decimal
-    d = X_arr.shape[1]
-    with localcontext() as ctx:
-        ctx.prec = 60
-        beta_dec = [Decimal(0)] * d
-        intercept_dec = Decimal.from_float(b_opt) if has_intercept else Decimal(0)
-        for k, (col_idx, mid, scale) in enumerate(specs):
-            wk = Decimal.from_float(float(w_opt[k]))
-            inv_s = Decimal(1) / Decimal.from_float(scale)
-            beta_dec[col_idx] += wk * inv_s
-            if has_intercept and mid != 0.0:
-                intercept_dec -= wk * Decimal.from_float(mid) * inv_s
-    return _verify_binary_hyperplane_decimal(X_arr, y_arr, beta_dec, intercept_dec)
+    # Layer 1b: SVD pre-whitened LP fallback for ill-conditioned / near-collinear multivariate designs
+    if p >= 2:
+        try:
+            U, S, Vt = np.linalg.svd(Z, full_matrices=False)
+        except np.linalg.LinAlgError:
+            U, S, Vt = None, None, None
+        if U is not None and S is not None and Vt is not None:
+            keep = S > 0.0
+            if np.any(keep):
+                Uk = U[:, keep]
+                Sk = S[keep]
+                Vtk = Vt[keep, :]
+                col_max = np.max(np.abs(Uk), axis=0)
+                valid_cols = col_max > 0.0
+                if np.any(valid_cols):
+                    Uk = Uk[:, valid_cols]
+                    Sk = Sk[valid_cols]
+                    Vtk = Vtk[valid_cols, :]
+                    col_max = col_max[valid_cols]
+                    W_svd = Uk / col_max
+                    for v_opt, b_opt in _run_binary_l1_lp_attempts(W_svd, signs, has_intercept):
+                        w_back = Vtk.T @ ((v_opt / col_max) / Sk)
+                        if _verify_binary_z_candidate_decimal(X_arr, y_arr, specs, has_intercept, w_back, b_opt):
+                            return True
+
+        # Layer 1c: boundary-face SVD fallback for ultra-tiny relative gaps (1e-11..1e-14)
+        if _has_binary_boundary_svd_fallback(Z, y_arr, has_intercept, X_arr, specs):
+            return True
+
+    return False
 
 
 def has_multinomial_complete_separation_lp(
@@ -600,12 +926,11 @@ def has_multinomial_complete_separation_lp(
 ) -> bool:
     """Optimizer-independent, scale-invariant dual-layer certificate for multinomial complete separation.
 
-    Read-only: combines exact 1D disjoint-interval separation checking (Layer 2) with an
-    unbounded-coefficient fixed-margin (``>= 1.0``) min-L1-norm HiGHS LP (Layer 1, fixing reference
+    Read-only: combines exact 1D disjoint-interval separation checking (Layer 2) with a multi-scale
+    unbounded-coefficient min-L1 HiGHS LP + SVD pre-whitening fallback (Layer 1, fixing reference
     observed class at ``0``), verified directly on raw ``X`` in 60-digit ``Decimal``.
     """
     import numpy as np
-    from scipy.optimize import linprog
 
     X_arr = np.asarray(X, dtype=np.float64)
     y_arr = np.asarray(y, dtype=int)
@@ -652,54 +977,36 @@ def has_multinomial_complete_separation_lp(
                         if math.isfinite(m_upper) and m_upper < dual_tol:
                             return False
 
-    # Layer 1: multivariate unbounded-coefficient fixed-margin (>= 1.0) min-L1-norm HiGHS LP
-    # Per non-reference class k in 1..K-1: [W_k_pos(p), W_k_neg(p), (b_k_pos, b_k_neg if has_intercept)] >= 0
-    raw_stride = p + (1 if has_intercept else 0)
-    block_stride = 2 * raw_stride
-    n_vars = (K - 1) * block_stride
-    c = np.ones(n_vars, dtype=np.float64)
-    Z_aug = np.column_stack([Z, np.ones(n, dtype=np.float64)]) if has_intercept else Z
-    rows = n * (K - 1)
-    A_ub = np.zeros((rows, n_vars), dtype=np.float64)
-    r = 0
-    for ci in range(K):
-        mask = y_idx == ci
-        cnt = int(np.sum(mask))
-        if cnt == 0:
-            continue
-        Zi = Z_aug[mask]
-        for other in range(K):
-            if other == ci:
-                continue
-            if ci > 0:
-                base_ci = (ci - 1) * block_stride
-                A_ub[r : r + cnt, base_ci : base_ci + raw_stride] = -Zi
-                A_ub[r : r + cnt, base_ci + raw_stride : base_ci + block_stride] = Zi
-            if other > 0:
-                base_ot = (other - 1) * block_stride
-                A_ub[r : r + cnt, base_ot : base_ot + raw_stride] = Zi
-                A_ub[r : r + cnt, base_ot + raw_stride : base_ot + block_stride] = -Zi
-            r += cnt
-    b_ub = -np.ones(rows, dtype=np.float64)
-    res = linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=(0.0, None), method="highs")
-    if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
-        return False
+    # Layer 1a: multivariate multi-scale RHS ladder (1.0, 1e-3, 1e-6) + HiGHS solver fallbacks on Z
+    for W_z, b_z in _run_multinomial_l1_lp_attempts(Z, y_idx, K, has_intercept):
+        if _verify_multinomial_z_candidate_decimal(X_arr, y_idx, K, specs, has_intercept, W_z, b_z):
+            return True
 
-    # Zero-false-positive hard certificate: map W_k, b_k back to raw X and verify in 60-digit Decimal
-    d = X_arr.shape[1]
-    with localcontext() as ctx:
-        ctx.prec = 60
-        W_dec = [[Decimal(0)] * d for _ in range(K)]
-        b_dec = [Decimal(0)] * K
-        for cls_k in range(1, K):
-            base = (cls_k - 1) * block_stride
-            vec = res.x[base : base + raw_stride] - res.x[base + raw_stride : base + block_stride]
-            bk = Decimal.from_float(float(vec[p])) if has_intercept else Decimal(0)
-            for idx_z, (col_idx, mid, scale) in enumerate(specs):
-                wk = Decimal.from_float(float(vec[idx_z]))
-                inv_s = Decimal(1) / Decimal.from_float(scale)
-                W_dec[cls_k][col_idx] += wk * inv_s
-                if has_intercept and mid != 0.0:
-                    bk -= wk * Decimal.from_float(mid) * inv_s
-            b_dec[cls_k] = bk
-    return _verify_multinomial_hyperplane_decimal(X_arr, y_idx, K, W_dec, b_dec)
+    # Layer 1b: SVD pre-whitened LP fallback for ill-conditioned / near-collinear multivariate designs
+    if p >= 2:
+        try:
+            U, S, Vt = np.linalg.svd(Z, full_matrices=False)
+        except np.linalg.LinAlgError:
+            U, S, Vt = None, None, None
+        if U is not None and S is not None and Vt is not None:
+            keep = S > 0.0
+            if np.any(keep):
+                Uk = U[:, keep]
+                Sk = S[keep]
+                Vtk = Vt[keep, :]
+                col_max = np.max(np.abs(Uk), axis=0)
+                valid_cols = col_max > 0.0
+                if np.any(valid_cols):
+                    Uk = Uk[:, valid_cols]
+                    Sk = Sk[valid_cols]
+                    Vtk = Vtk[valid_cols, :]
+                    col_max = col_max[valid_cols]
+                    W_svd = Uk / col_max
+                    for V_m, b_m in _run_multinomial_l1_lp_attempts(W_svd, y_idx, K, has_intercept):
+                        W_back = ((V_m / col_max[None, :]) / Sk[None, :]) @ Vtk
+                        if _verify_multinomial_z_candidate_decimal(
+                            X_arr, y_idx, K, specs, has_intercept, W_back, b_m
+                        ):
+                            return True
+
+    return False
