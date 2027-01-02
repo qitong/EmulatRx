@@ -126,7 +126,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "ARM_MISMATCH_CONFIRMATION_REQUIRED",
         "PROTOCOL_MISMATCH_CONFIRMATION_REQUIRED",
         "INVALID_TIPPING_INPUT",
-        "INVALID_ATTRITION_AUDIT", "INVALID_ATTRITION_COHORT",
+        "INVALID_ATTRITION_AUDIT", "INVALID_ATTRITION_COHORT", "DESIGN_STORE_INVALID",
         "UNSUPPORTED_TIPPING_MEASURE",
         "MISSING_RATIO_ESTIMATE",
         "ROW_LEVEL_DATA_PROHIBITED",
@@ -169,7 +169,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
         status_http = 404
-    elif exc.code in ("RUN_NOT_FOUND", "INVALID_RUN_ID"):
+    elif exc.code in ("RUN_NOT_FOUND", "INVALID_RUN_ID", "ARTIFACT_NOT_FOUND"):
         status_http = 404
     elif exc.code in ("HANDBACK_RUN_NOT_READY", "HANDBACK_RUN_FAILED", "HANDBACK_MANIFEST_MISMATCH"):
         status_http = 409
@@ -520,6 +520,7 @@ async def api_workbench_bootstrap(request):
             "ideas": list(CLINICAL_IDEA_PRESETS),
             "wizard_ccw_enabled": is_wizard_ccw_enabled(),
             "benchmarking_enabled": is_benchmarking_enabled(),
+            "attrition_audit_enabled": os.environ.get("EMULATRX_ENABLE_ATTRITION_AUDIT", "1") != "0",
             "synthetic_instance_only": is_synthetic_instance_only(),
             "startup_purge_disabled": is_startup_purge_disabled(),
             "retention_dry_run": is_retention_dry_run_enabled(),
@@ -1122,6 +1123,8 @@ async def api_design_preflight(request):
 
 async def api_attrition_audit(request):
     try:
+        from emulatrx_tte.attrition_audit import assert_enabled
+        assert_enabled()
         payload = await _read_json_body(request, max_bytes=4096)
         if payload:
             raise ContractError("INVALID_ATTRITION_AUDIT", "audit request body must be empty; frozen run protocol controls all choices")
@@ -1136,7 +1139,13 @@ async def show_attrition_audit(request):
     try:
         from emulatrx_tte.attrition_audit import assert_enabled, render_markdown
         assert_enabled()
-        report = json.loads(runner.artifact_path(request.path_params["run_id"], "synthetic_attrition_audit_v1.json").read_text(encoding="utf-8"))
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            raw, _, _ = runner.read_artifact_bytes(request.path_params["run_id"], "synthetic_attrition_audit_v1.json")
+        try:
+            report = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ContractError("INVALID_ATTRITION_COHORT", "stored attrition audit is unreadable") from exc
         body = render_markdown(report)
         return HTMLResponse("<!doctype html><meta charset='utf-8'><title>Synthetic attrition audit</title>"
                             "<main><h1>Synthetic attrition audit</h1><pre>" + html.escape(body) + "</pre></main>",
@@ -1316,6 +1325,7 @@ async def home(request):
             wizard_ccw_enabled=is_wizard_ccw_enabled(),
             wizard_longitudinal_enabled=is_wizard_longitudinal_enabled(),
             benchmarking_enabled=is_benchmarking_enabled(),
+            attrition_audit_enabled=os.environ.get("EMULATRX_ENABLE_ATTRITION_AUDIT", "1") != "0",
             synthetic_instance_only=is_synthetic_instance_only(),
             startup_purge_disabled=is_startup_purge_disabled(),
         )
@@ -1822,6 +1832,7 @@ async def download_artifact(request):
             "OUTCOME_MISCLASSIFICATION_QBA_DISABLED",
             "EXPOSURE_MISCLASSIFICATION_QBA_DISABLED",
             "SUBGROUP_HTE_DISABLED",
+            "ATTRITION_AUDIT_DISABLED",
         ):
             return _contract_error_json(exc)
         return page("产物不存在或不可访问。", status=404)

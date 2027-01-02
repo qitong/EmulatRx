@@ -60,12 +60,17 @@ class AttritionAuditTests(unittest.TestCase):
         self.assertEqual({key: item["retained_n"] for key, item in report["policy_comparison"].items()},
                          {"exclude_missing": 83, "treat_as_eligible_bound": 127, "explicit_missing_indicator": 137})
         self.assertEqual(report["ess_by_arm"], {"A": 41.0, "B": 42.0})
+        self.assertEqual(report["steps"][-1]["ess_by_arm"], report["ess_by_arm"])
+        self.assertEqual(report["steps"][-1]["max_abs_smd"], report["max_abs_smd"])
+        self.assertIn("egfr", report["policy_comparison"]["treat_as_eligible_bound"]["excluded_smd_covariates"])
+        self.assertIn("egfr", report["policy_comparison"]["explicit_missing_indicator"]["excluded_smd_covariates"])
         self.assertIn("diagnostic control", report["policy_comparison"]["explicit_missing_indicator"]["qualification_label"])
         body = render_markdown(report)
         self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), hashlib.sha256(render_markdown(audit_rows(protocol, rows)).encode()).hexdigest())
         self.assertNotIn("合规通过", body)
         self.assertIn("Draft — Not for Implementation", body)
         self.assertIn("non-interventional drug-safety studies using RWD", body)
+        self.assertIn("| max|SMD| | Excluded SMD covariates |", body)
 
     def test_syn_attr_02_reordering_and_downstream_propagation(self):
         protocol, rows = fixture()
@@ -115,6 +120,29 @@ class AttritionAuditTests(unittest.TestCase):
         rows[1]["t0_timestamp"] = "2027-01-02T10:00:00+00:00"
         self.assertEqual(sum(item["invalid_temporality"] for item in audit_rows(protocol, rows)["steps"][-1]["partition_by_arm"].values()), 3)
 
+    def test_review_b1_temporality_bypasses_fail_closed(self):
+        protocol, rows = fixture()
+        base = dict(rows[63], synthetic_case_id="SYN-TIME-REVIEW")
+        for criterion_offset in (0, 5):
+            candidate = copy.deepcopy(protocol)
+            candidate["eligibility"]["inclusion_criteria"][2]["assessed_day_offset"] = criterion_offset
+            step = audit_rows(candidate, [base])["steps"][-1]
+            self.assertEqual(step["partition_by_arm"]["B"]["invalid_temporality"], 1)
+        for observed, anchor in ((" ", "2027-01-02"), ("0000-00-00", "2027-01-02"),
+                                 ("", "2027-01-02T10:00:00Z"),
+                                 ("2027-01-01T23:00:00-05:00", "2027-01-02")):
+            row = dict(base, egfr_assessed_at=observed, t0_timestamp=anchor)
+            step = audit_rows(protocol, [row])["steps"][-1]
+            self.assertEqual(step["partition_by_arm"]["B"]["invalid_temporality"], 1)
+        row = dict(base, egfr__assessed_day_offset="5")
+        self.assertEqual(audit_rows(protocol, [row])["steps"][-1]["partition_by_arm"]["B"]["invalid_temporality"], 1)
+        valid = dict(base, egfr_assessed_at="2027-01-01T09:00:00Z", t0_timestamp="2027-01-02T10:00:00Z",
+                     egfr__assessed_day_offset="-1")
+        self.assertEqual(audit_rows(protocol, [valid])["steps"][-1]["partition_by_arm"]["B"]["met"], 1)
+        crossing = dict(base, egfr_assessed_at="2027-01-01T23:00:00-05:00",
+                        t0_timestamp="2027-01-02T03:00:00Z")
+        self.assertEqual(audit_rows(protocol, [crossing])["steps"][-1]["partition_by_arm"]["B"]["invalid_temporality"], 1)
+
     def test_syn_attr_05_run_bound_receipts_and_nco(self):
         protocol, rows = fixture()
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,16 +160,33 @@ class AttritionAuditTests(unittest.TestCase):
                     writer.writerows(rows)
                 paths.append(root)
             (paths[0] / "exposure_misclassification_qba.json").write_text("{}")
+            (paths[0] / "misclassification_qba.json").write_text("{}")
+            (paths[0] / "subgroup_hte.json").write_text("{}")
             (paths[0] / "benchmark_result.json").write_text(json.dumps({"prior_negative_control_alert_preserved": True}))
             a = audit_run_dir(paths[0])
             b = audit_run_dir(paths[1])
             self.assertEqual(a["frozen_protocol_sha256"], b["frozen_protocol_sha256"])
             self.assertNotEqual(a["upstream"]["S4"], "not_present")
+            self.assertEqual(a["upstream"]["S3"]["artifact"], "misclassification_qba.json")
+            self.assertEqual(a["upstream"]["S2"]["artifact"], "subgroup_hte.json")
             self.assertEqual(b["upstream"]["S4"], "not_present")
+            self.assertEqual(b["upstream"]["S3"], "not_present")
             (paths[1] / "exposure_misclassification_qba.json").symlink_to(paths[0] / "exposure_misclassification_qba.json")
             with self.assertRaises(ContractError):
                 audit_run_dir(paths[1])
             (paths[1] / "exposure_misclassification_qba.json").unlink()
+            (paths[1] / "benchmark_result.json").symlink_to(paths[0] / "benchmark_result.json")
+            with self.assertRaises(ContractError) as caught:
+                audit_run_dir(paths[1])
+            self.assertEqual(caught.exception.code, "PATH_TRAVERSAL_BLOCKED")
+            (paths[1] / "benchmark_result.json").unlink()
+            (paths[1] / "cohort" / "cohort.csv").rename(paths[1] / "cohort" / "cohort.backup")
+            (paths[1] / "cohort" / "cohort.csv").symlink_to(paths[0] / "cohort" / "cohort.csv")
+            with self.assertRaises(ContractError) as caught:
+                audit_run_dir(paths[1])
+            self.assertEqual(caught.exception.code, "PATH_TRAVERSAL_BLOCKED")
+            (paths[1] / "cohort" / "cohort.csv").unlink()
+            (paths[1] / "cohort" / "cohort.backup").rename(paths[1] / "cohort" / "cohort.csv")
             self.assertTrue(a["nco_red_alert"])
             self.assertFalse(b["nco_red_alert"])
             before = [(paths[0] / name).read_bytes() for name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md")]
@@ -152,9 +197,11 @@ class AttritionAuditTests(unittest.TestCase):
             (legacy / "status.json").write_text(json.dumps({"run_id": "run-C", "project_mode": "synthetic_only"}))
             old_csv = "step_order,step_id,description,remaining_n,excluded_n,excluded_primary_events,excluded_competing_events,excluded_censored,arm_counts_json\n"
             (legacy / "screen" / "eligibility_attrition.csv").write_text(old_csv)
+            (legacy / "benchmark_result.json").write_text(json.dumps({"prior_negative_control_alert_preserved": True}))
             legacy_report = audit_run_dir(legacy)
             self.assertEqual(legacy_report["screening_status"], "not_present")
             self.assertEqual(legacy_report["upstream"]["S4"], "not_present")
+            self.assertTrue(legacy_report["nco_red_alert"])
             self.assertEqual((legacy / "screen" / "eligibility_attrition.csv").read_text(), old_csv)
             self.assertNotIn("excluded_primary_events", (legacy / "regulatory_audit_bundle.md").read_text())
 
@@ -207,7 +254,43 @@ class AttritionAuditTests(unittest.TestCase):
                                      capture_output=True, text=True, timeout=20)
             self.assertEqual(command.returncode, 3, command.stderr)
             self.assertEqual(json.loads(command.stdout)["gate_status"], "blocked")
+            self.assertIn("MIN_ARM_ESS", command.stderr)
             self.assertFalse((root / "estimates.json").exists())
+
+    def test_review_b5_identifier_aliases_and_bad_run_files(self):
+        protocol, rows = fixture()
+        aliases = ("synthetic_case_id", "subject_id", "__subject_id", "deid_patient_id", "case_no", "patient_id",
+                   "id", "mrn", "person_id", "record_id", "subject_identifier", "patient_identifier")
+        for alias in aliases:
+            with self.subTest(alias=alias):
+                bad = [dict(rows[63], **{alias: "HOSP-99999"})]
+                with self.assertRaises(ContractError) as caught:
+                    audit_rows(protocol, bad)
+                self.assertEqual(caught.exception.code, "ATTRITION_SYNTHETIC_ONLY")
+        trailing = dict(rows[63])
+        trailing[None] = ["extra"]
+        with self.assertRaises(ContractError) as caught:
+            audit_rows(protocol, [trailing])
+        self.assertEqual(caught.exception.code, "INVALID_ATTRITION_COHORT")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "status.json").write_text(json.dumps({"run_id": "run-A", "project_mode": "synthetic_only"}))
+            (root / "status.json").write_text("{not json")
+            with self.assertRaises(ContractError) as caught:
+                audit_run_dir(root)
+            self.assertEqual(caught.exception.code, "INVALID_ATTRITION_COHORT")
+            (root / "status.json").write_text(json.dumps({"run_id": "run-A", "project_mode": "synthetic_only"}))
+            with self.assertRaises(ContractError):
+                audit_run_dir(root)
+            self.assertFalse((root / "synthetic_attrition_audit_v1.json").exists())
+            (root / "protocol.json").write_text("{not json")
+            with self.assertRaises(ContractError) as caught:
+                audit_run_dir(root)
+            self.assertEqual(caught.exception.code, "INVALID_ATTRITION_COHORT")
+            (root / "frozen_design.json").write_text("{not json")
+            with self.assertRaises(ContractError) as caught:
+                audit_run_dir(root)
+            self.assertEqual(caught.exception.code, "DESIGN_STORE_INVALID")
 
     def test_syn_attr_07_rollback(self):
         protocol, rows = fixture()
@@ -219,6 +302,44 @@ class AttritionAuditTests(unittest.TestCase):
             self.assertEqual(command.returncode, 2)
             self.assertIn("ATTRITION_AUDIT_DISABLED", command.stderr)
         self.assertEqual(caught.exception.code, "ATTRITION_AUDIT_DISABLED")
+
+    def test_review_n5_design_preflight_applies_declared_audit_gate(self):
+        from emulatrx_preview.design_freeze import freeze, preflight
+        from emulatrx_preview.tte_runner import TTERunner
+        from tests.test_design_freeze import DECLARATIONS
+
+        protocol = json.loads((Path(__file__).resolve().parents[1] / "examples" / "tte_preview_v1.json").read_text())
+        protocol["project_mode"] = "synthetic_only"
+        for cov in protocol["covariates"]:
+            cov["assessed_day_offset"] = -1
+        for kind in ("inclusion_criteria", "exclusion_criteria"):
+            for rule in protocol["eligibility"][kind]:
+                rule["assessed_day_offset"] = -1
+        protocol["attrition_audit"] = {"missing_policy": "exclude_missing",
+            "eligibility_order": [rule["id"] for kind in ("inclusion_criteria", "exclusion_criteria") for rule in protocol["eligibility"][kind]],
+            "min_arm_n": 10000, "min_arm_ess": 1.0, "max_abs_smd": 10.0, "positivity_epsilon": 0.01}
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = TTERunner(Path(tmp) / "runs")
+            payload = {"design_id": "SYN-ATTR-GATE", "protocol": protocol, "design_declarations": DECLARATIONS,
+                       "seed": 20261227, "cases": 200}
+            result = preflight(runner, payload)
+            self.assertEqual(result["gate_status"], "blocked")
+            self.assertIn("MIN_ARM_N", {item["code"] for item in result["gate_failures"]})
+            with self.assertRaises(ContractError) as caught:
+                freeze(runner, {"preflight_id": result["preflight_id"], "human_confirmed": True})
+            self.assertEqual(caught.exception.code, "DESIGN_PREFLIGHT_BLOCKED")
+
+    def test_review_n2_three_arm_pairwise_smd(self):
+        protocol, rows = fixture()
+        protocol["treatment_strategies"] = [{"id": arm} for arm in ("A", "B", "C")]
+        sample = [dict(row) for row in rows[63:69]]
+        for index, row in enumerate(sample):
+            row["treatment_arm"] = ("A", "B", "C")[index % 3]
+            row["age"] = str(45 + index)
+            row["bmi"] = str(25 + index)
+        report = audit_rows(protocol, sample)
+        self.assertIsNotNone(report["max_abs_smd"])
+        self.assertEqual(set(report["ess_by_arm"]), {"A", "B", "C"})
 
     def test_rest_web_mcp_manifest_parity_and_csrf(self):
         from starlette.testclient import TestClient
@@ -250,6 +371,12 @@ class AttritionAuditTests(unittest.TestCase):
                 (root / "run_manifest.json").write_text(json.dumps({"output_sha256": {}, "output_paths": [], "output_bytes": {}}))
                 auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
                 with TestClient(service.app) as client:
+                    bootstrap = client.get("/api/workbench/bootstrap", headers=auth)
+                    self.assertEqual(bootstrap.status_code, 200)
+                    self.assertTrue(bootstrap.json()["attrition_audit_enabled"])
+                    home = client.get("/", headers=auth)
+                    self.assertIn('id="synthetic-attrition-panel" class="hidden"', home.text)
+                    self.assertIn("STATE.simDesignMode === 'static' && !!BOOT.attrition_audit_enabled", home.text)
                     url = f"/api/v1/tte/runs/{run_id}/attrition-audit"
                     rejected = client.post(url, headers={**auth, "Origin": "https://evil.example"}, json={})
                     self.assertEqual(rejected.status_code, 403)
@@ -284,7 +411,7 @@ class AttritionAuditTests(unittest.TestCase):
                                                json={"jsonrpc": "2.0", "id": 72, "method": "tools/call",
                                                      "params": {"name": "export_tte_artifact", "arguments": {
                                                          "run_id": run_id, "artifact_name": "regulatory_audit_bundle.md",
-                                                         "mode": "base64_chunk", "offset": offset, "limit": 128}}})
+                                                         "mode": "base64_chunk", "offset": offset, "limit": 1024}}})
                         self.assertEqual(exported.status_code, 200, exported.text)
                         part = json.loads(exported.json()["result"]["content"][0]["text"])
                         chunks.append(base64.b64decode(part["data"]))
@@ -292,12 +419,48 @@ class AttritionAuditTests(unittest.TestCase):
                         if part["eof"]:
                             break
                     self.assertEqual(b"".join(chunks), (root / "regulatory_audit_bundle.md").read_bytes())
+                    self.assertGreater(len(chunks), 1)
+                    audit_json = root / "synthetic_attrition_audit_v1.json"
+                    audit_json.rename(root / "synthetic_attrition_audit_v1.backup")
+                    missing_web = client.get(f"/runs/{run_id}/attrition-audit", headers=auth)
+                    self.assertEqual(missing_web.status_code, 404)
+                    audit_json.with_suffix(".backup").rename(audit_json)
                     with patch.dict(os.environ, {"EMULATRX_ENABLE_ATTRITION_AUDIT": "0"}):
+                        disabled_home = client.get("/", headers=auth)
+                        self.assertNotIn('id="synthetic-attrition-panel"', disabled_home.text)
+                        disabled_bootstrap = client.get("/api/workbench/bootstrap", headers=auth)
+                        self.assertFalse(disabled_bootstrap.json()["attrition_audit_enabled"])
                         disabled = client.post(url, headers={**auth, "Origin": "http://testserver"}, json={})
                         self.assertEqual(disabled.status_code, 503)
                         self.assertEqual(disabled.json()["code"], "ATTRITION_AUDIT_DISABLED")
+                        nonempty = client.post(url, headers={**auth, "Origin": "http://testserver"}, json={"foo": 1})
+                        self.assertEqual((nonempty.status_code, nonempty.json()["code"]), (503, "ATTRITION_AUDIT_DISABLED"))
+                        malformed = client.post(url, headers={**auth, "Origin": "http://testserver", "Content-Type": "application/json"},
+                                                content=b"{bad json")
+                        self.assertEqual((malformed.status_code, malformed.json()["code"]), (503, "ATTRITION_AUDIT_DISABLED"))
                         disabled_web = client.get(f"/runs/{run_id}/attrition-audit", headers=auth)
                         self.assertEqual(disabled_web.status_code, 503)
+                        for name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+                            download = client.get(f"/runs/{run_id}/artifacts/{name}", headers=auth)
+                            self.assertEqual((download.status_code, download.json()["code"]), (503, "ATTRITION_AUDIT_DISABLED"))
+                            for target_id in (run_id, "0" * 32):
+                                mcp_export = client.post("/mcp", headers={"Authorization": "Bearer " + "m" * 40,
+                                                                         "Accept": "application/json, text/event-stream"},
+                                                         json={"jsonrpc": "2.0", "id": 73, "method": "tools/call",
+                                                               "params": {"name": "export_tte_artifact", "arguments": {
+                                                                   "run_id": target_id, "artifact_name": name, "mode": "text"}}})
+                                self.assertIn("ATTRITION_AUDIT_DISABLED", json.dumps(mcp_export.json()))
+                                self.assertNotIn("RUN_NOT_FOUND", json.dumps(mcp_export.json()))
+                        example = json.loads((Path(__file__).resolve().parents[1] / "examples" / "tte_preview_v1.json").read_text())
+                        example["project_mode"] = "synthetic_only"
+                        example["attrition_audit"] = {"missing_policy": "exclude_missing",
+                            "eligibility_order": [rule["id"] for rule in example["eligibility"]["inclusion_criteria"] + example["eligibility"]["exclusion_criteria"]],
+                            "min_arm_n": 1, "min_arm_ess": 1.0, "max_abs_smd": 10.0, "positivity_epsilon": 0.01}
+                        before_runs = {path.name for path in (base / "runs").iterdir()}
+                        with self.assertRaises(ContractError) as caught:
+                            service.runner.start(example, cases=200, seed=1, bootstrap_iterations=20, design_freeze={})
+                        self.assertEqual(caught.exception.code, "ATTRITION_AUDIT_DISABLED")
+                        self.assertEqual({path.name for path in (base / "runs").iterdir()}, before_runs)
 
 
 if __name__ == "__main__":

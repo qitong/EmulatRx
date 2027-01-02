@@ -1683,6 +1683,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
         }
 
     def _artifact_file(run_id: str, artifact_name: str) -> Path:
+        if artifact_name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         aliases = {
             "report.html": "ccw_preview_report.html",
             "estimates.json": "ccw_estimates.json",
@@ -1761,6 +1764,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Export a run artifact as text, parsed JSON, or a base64 chunk with its SHA-256.")
     def export_tte_artifact(run_id: str, artifact_name: str, mode: str = "text", offset: int = 0, limit: int = 16384) -> dict:
+        if artifact_name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         _sequential_read_guard(run_id)
         path = _artifact_file(run_id, artifact_name)
         name = str(path.relative_to(runner._path(run_id)))
@@ -1768,6 +1774,9 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
 
     @mcp.tool(description="Legacy alias: read an artifact as a base64 chunk of at most 16 KiB.")
     def read_tte_artifact(run_id: str, name: str, offset: int = 0, limit: int = 16384) -> dict:
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         _sequential_read_guard(run_id)
         return runner.read_artifact(run_id, name, offset=offset, limit=limit)
 

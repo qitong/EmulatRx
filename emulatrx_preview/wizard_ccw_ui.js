@@ -51,6 +51,7 @@ function syncCcwPanelsVisibility() {
   toggle('step3-sim-config', !active && sim);
   for (const id of ['selected-rct-summary', 'study-timeline']) toggle(id, !active);
   toggle('step4-standard-panel', !active);
+  toggle('synthetic-attrition-panel', sim && STATE.simDesignMode === 'static' && !!BOOT.attrition_audit_enabled);
   toggle('step4-ccw-panel', active);
   toggle('step5-standard-panel', !active);
   toggle('step5-ccw-panel', active);

@@ -338,7 +338,7 @@ CI：`tte-foundation` 与 `service` 均显式执行 `tests/test_outcome_misclass
 
 ## EmulatRx-L4 · 合成纵向 LTMLE 与 g-formula 并排对照
 
-规范工具 27 个、兼容别名 6 个、总工具 33 个；只读资源 11 项。CLI：`validate-ltmle-protocol`、`synth-ltmle`、`run-ltmle`。REST：`POST /api/v1/tte/ltmle/run-synthetic`。MCP：`run_ltmle_synthetic`，只读 Schema：`emulatrx://schemas/tte-ltmle-v1`。输入必须为 `synthetic_only`，`positivity_gate.max_cumulative_ipw` 必填且无默认。动态支撑或截尾前权重越界时 `exit 3`，只写支撑诊断和报告。`EMULATRX_ENABLE_LTMLE=0` 返回 `LTMLE_DISABLED`。比较卡同时给出逐策略 LTMLE 与 g-formula 风险及自然病程校准状态；估计分歧不能唯一归因。CI 包含 `tests/test_tte_ltmle.py`。
+规范工具 29 个、兼容别名 6 个、总工具 35 个；只读资源 12 项。CLI：`validate-ltmle-protocol`、`synth-ltmle`、`run-ltmle`。REST：`POST /api/v1/tte/ltmle/run-synthetic`。MCP：`run_ltmle_synthetic`，只读 Schema：`emulatrx://schemas/tte-ltmle-v1`。输入必须为 `synthetic_only`，`positivity_gate.max_cumulative_ipw` 必填且无默认。动态支撑或截尾前权重越界时 `exit 3`，只写支撑诊断和报告。`EMULATRX_ENABLE_LTMLE=0` 返回 `LTMLE_DISABLED`。比较卡同时给出逐策略 LTMLE 与 g-formula 风险及自然病程校准状态；估计分歧不能唯一归因。CI 包含 `tests/test_tte_ltmle.py`。
 
 ## EmulatRx-W3 · 五步向导双纵向纯合成实验台
 

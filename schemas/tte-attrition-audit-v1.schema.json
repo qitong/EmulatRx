@@ -2,9 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/qitong/EmulatRx/blob/main/schemas/tte-attrition-audit-v1.schema.json",
   "title": "Outcome-blind synthetic attrition audit v1",
+  "description": "Synthetic-only exact-count exception: all subject identifiers must be SYN-*, and partition counts remain exact for arithmetic verification; this schema must never be used for real or de-identified patient data.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "run_id", "source_mode", "screening_status", "frozen_protocol_sha256", "initial_n", "initial_by_arm", "missing_policy", "steps", "retained_by_arm", "ess_by_arm", "max_abs_smd", "policy_comparison", "gate_status", "gate_reasons", "upstream", "nco_red_alert", "regulatory_crosswalk", "effect_output"],
+  "required": ["schema_version", "run_id", "source_mode", "screening_status", "frozen_protocol_sha256", "initial_n", "initial_by_arm", "missing_policy", "steps", "retained_by_arm", "ess_by_arm", "max_abs_smd", "excluded_smd_covariates", "policy_comparison", "gate_status", "gate_reasons", "upstream", "nco_red_alert", "regulatory_crosswalk", "effect_output"],
   "properties": {
     "schema_version": {"const": "tte-attrition-audit-v1"},
     "run_id": {"type": "string"},
@@ -18,6 +19,7 @@
     "retained_by_arm": {"$ref": "#/$defs/armCount"},
     "ess_by_arm": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
     "max_abs_smd": {"type": ["number", "null"], "minimum": 0},
+    "excluded_smd_covariates": {"type": "array", "items": {"type": "string"}},
     "policy_comparison": {"type": "object"},
     "gate_status": {"enum": ["passed", "blocked"]},
     "gate_reasons": {"type": "array", "items": {"type": "object", "required": ["code"]}},
@@ -30,7 +32,7 @@
     "armCount": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
     "step": {
       "type": "object",
-      "required": ["step_order", "step_id", "variable", "step_input_by_arm", "partition_by_arm", "retained_by_arm", "conditional_attrition_rate_by_arm"],
+      "required": ["step_order", "step_id", "variable", "step_input_by_arm", "partition_by_arm", "retained_by_arm", "ess_by_arm", "max_abs_smd", "excluded_smd_covariates", "conditional_attrition_rate_by_arm"],
       "properties": {
         "step_order": {"type": "integer", "minimum": 1},
         "step_id": {"type": "string"},
@@ -38,6 +40,9 @@
         "step_input_by_arm": {"$ref": "#/$defs/armCount"},
         "partition_by_arm": {"type": "object", "additionalProperties": {"type": "object", "required": ["met", "not_met", "missing", "invalid_temporality"], "properties": {"met": {"type": "integer"}, "not_met": {"type": "integer"}, "missing": {"type": "integer"}, "invalid_temporality": {"type": "integer"}}}},
         "retained_by_arm": {"$ref": "#/$defs/armCount"},
+        "ess_by_arm": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+        "max_abs_smd": {"type": ["number", "null"], "minimum": 0},
+        "excluded_smd_covariates": {"type": "array", "items": {"type": "string"}},
         "conditional_attrition_rate_by_arm": {"type": "object", "additionalProperties": {"type": ["number", "null"]}}
       }
     },

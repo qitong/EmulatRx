@@ -791,7 +791,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     if exit_code == 3:
-        codes = ", ".join(f["code"] for f in result.get("gate_failures", []))
+        codes = ", ".join(f["code"] for f in result.get("gate_reasons", result.get("gate_failures", [])))
         print(f"DIAGNOSTIC_GATE_BLOCKED: {codes}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return exit_code

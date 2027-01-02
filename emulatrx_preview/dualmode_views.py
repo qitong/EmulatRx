@@ -451,6 +451,7 @@ def workbench_home_view(
     wizard_ccw_enabled: bool = True,
     wizard_longitudinal_enabled: bool = True,
     benchmarking_enabled: bool = True,
+    attrition_audit_enabled: bool = True,
     synthetic_instance_only: bool = False,
     startup_purge_disabled: bool = True,
 ) -> str:
@@ -469,6 +470,7 @@ def workbench_home_view(
             "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
             "wizard_misclassification_enabled": bool(wizard_longitudinal_enabled and is_outcome_misclassification_qba_enabled()),
             "benchmarking_enabled": bool(benchmarking_enabled),
+            "attrition_audit_enabled": bool(attrition_audit_enabled),
             "synthetic_instance_only": bool(synthetic_instance_only),
             "startup_purge_disabled": bool(startup_purge_disabled),
         },
@@ -753,6 +755,12 @@ def workbench_home_view(
         else ""
     )
     upload_disabled_attr = " disabled aria-disabled=\"true\"" if synthetic_instance_only else ""
+    attrition_panel_html = '''<details id="synthetic-attrition-panel" class="hidden" data-synthetic-only="true"><summary>合成方案入组流失审计（已冻结运行）</summary>
+      <p>输入同租户 SYN-* 冻结运行编号，查看逐步条件漏斗、双臂 ESS、缺失策略对照与真实来源证据缺口。</p>
+      <label>运行编号 <input id="attrition-audit-run-id" autocomplete="off" maxlength="64"></label>
+      <button type="button" class="secondary" onclick="loadSyntheticAttritionAudit()">读取合成入组审计</button>
+      <div id="synthetic-attrition-result" aria-live="polite"></div>
+    </details>''' if attrition_audit_enabled else ""
     return f"""
 <style>
 .wb-topbar{{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;background:#f1f6f4;border:1px solid var(--line);border-radius:6px;margin:12px 0 20px}}
@@ -1144,12 +1152,7 @@ def workbench_home_view(
     <div id="preflight-funnel" class="funnel" data-attrition-funnel="1"></div>
     <div id="preflight-loveplot" data-loveplot="smd" data-smd-preview="1"></div>
     <div id="preflight-gate"></div>
-    <details id="synthetic-attrition-panel"><summary>合成方案入组流失审计（已冻结运行）</summary>
-      <p>输入同租户 SYN-* 冻结运行编号，查看逐步条件漏斗、双臂 ESS、缺失策略对照与真实来源证据缺口。</p>
-      <label>运行编号 <input id="attrition-audit-run-id" autocomplete="off" maxlength="64"></label>
-      <button type="button" class="secondary" onclick="loadSyntheticAttritionAudit()">读取合成入组审计</button>
-      <div id="synthetic-attrition-result" aria-live="polite"></div>
-    </details>
+    {attrition_panel_html}
     <div class="actions">
       <button type="button" id="btn-open-tier-dashboard" onclick="launchFromPreflight()" disabled>生成临床三阶去偏对比报告 →</button>
       <button type="button" class="secondary" onclick="goStep(3)">← 返回调整协变量或地标窗</button>

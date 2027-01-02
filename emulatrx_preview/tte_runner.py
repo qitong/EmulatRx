@@ -4367,6 +4367,9 @@ class TTERunner:
 
     def start(self, protocol, *, cases=2000, seed=42, bootstrap_iterations=100, weight_method="overlap", design_freeze=None):
         normalized = self.validate(protocol)
+        if normalized.get("attrition_audit"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         if normalized.get("attrition_audit") and design_freeze is None:
             raise ContractError("DESIGN_NOT_FROZEN", "attrition audit requires a run-bound frozen design receipt")
         if type(cases) is not int or not 100 <= cases <= MAX_CASES:
@@ -6421,6 +6424,9 @@ class TTERunner:
             }
 
     def artifact_path(self, run_id, name):
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         run_dir = self._path(run_id)
         run_status = self._status(run_dir)
         if is_synthetic_instance_only():
@@ -6444,9 +6450,6 @@ class TTERunner:
                     raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
         if name in TIPPING_CONTOUR_ARTIFACTS:
             assert_tipping_contour_enabled()
-        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
-            from emulatrx_tte.attrition_audit import assert_enabled
-            assert_enabled()
         if name in ("subgroup_hte.json", "subgroup_hte.svg"):
             assert_subgroup_hte_enabled()
         if name in ("misclassification_qba.json", "misclassification_qba.svg", "misclassification_diagnostics.json"):
@@ -6524,6 +6527,9 @@ class TTERunner:
 
     def read_artifact_bytes(self, run_id: str, name: str) -> tuple[bytes, str, str]:
         """Atomically read full artifact bytes under the per-tenant dual lock for safe Web downloads."""
+        if name in ("synthetic_attrition_audit_v1.json", "regulatory_audit_bundle.md"):
+            from emulatrx_tte.attrition_audit import assert_enabled
+            assert_enabled()
         ns = self._namespace()
         self._ensure_legacy_benchmark_artifacts_sanitized(run_id, target_name=name)
         with self._tenant_lock(ns, shared=True):

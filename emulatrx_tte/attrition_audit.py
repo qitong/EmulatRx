@@ -7,7 +7,7 @@ its serialized reports contain no outcome-derived screening information.
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import math
@@ -21,6 +21,7 @@ import numpy as np
 from ._common import ContractError, json_bytes
 from .design_freeze import frozen_digest
 from .diagnostics import _compute_pair_smd_rows
+from .nco_red import has_red_nco_alert
 from .weighting import kish_ess
 
 POLICIES = ("exclude_missing", "treat_as_eligible_bound", "explicit_missing_indicator")
@@ -55,30 +56,58 @@ def _rules(protocol: dict) -> list[tuple[str, dict]]:
     return [indexed[item] for item in order]
 
 
-def _strictly_before_t0(row: dict, variable: str, protocol_offset: int) -> bool:
-    offset = row.get(f"{variable}_assessed_day_offset")
-    if offset is not None and str(offset).strip():
-        try:
-            value = float(offset)
-            if not math.isfinite(value) or value >= 0:
+def _iso_temporal(value: object) -> date | datetime:
+    text = str(value).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return date.fromisoformat(text)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?", text):
+        raise ValueError("timestamp is not a full ISO date or datetime")
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _strictly_before_t0(row: dict, variable: str, cov_offset: int | float, rule_offset: int | float) -> bool:
+    if any(type(offset) not in (int, float) or not math.isfinite(offset) or offset >= 0
+           for offset in (cov_offset, rule_offset)):
+        return False
+    for key in (f"{variable}__assessed_day_offset", f"{variable}_assessed_day_offset"):
+        if key in row:
+            try:
+                offset = float(row[key])
+            except (TypeError, ValueError):
                 return False
-        except ValueError:
-            return False
-    observed = row.get(f"{variable}_assessed_at") or row.get(f"{variable}_assessed_timestamp")
-    anchor = row.get("t0_timestamp") or row.get("time_zero_timestamp")
-    if observed is not None:
-        if anchor is None:
-            return False
-        try:
-            # Dates alone cannot establish ordering within the same day.
-            if len(str(observed)) <= 10 or len(str(anchor)) <= 10:
-                return str(observed)[:10] < str(anchor)[:10]
-            return datetime.fromisoformat(str(observed).replace("Z", "+00:00")) < datetime.fromisoformat(str(anchor).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return False
-    if offset is not None and str(offset).strip():
+            if not math.isfinite(offset) or offset >= 0:
+                return False
+    observed_keys = (f"{variable}_assessed_at", f"{variable}_assessed_timestamp")
+    present = [key for key in observed_keys if key in row]
+    if not present:
         return True
-    return type(protocol_offset) in (int, float) and protocol_offset < 0
+    anchor_keys = [key for key in ("t0_timestamp", "time_zero_timestamp") if key in row]
+    if not anchor_keys:
+        return False
+    try:
+        for anchor_key in anchor_keys:
+            anchor = _iso_temporal(row[anchor_key])
+            for key in present:
+                observed = _iso_temporal(row[key])
+                if isinstance(observed, datetime) and isinstance(anchor, datetime):
+                    if (observed.tzinfo is None) != (anchor.tzinfo is None):
+                        return False
+                    if observed.tzinfo is not None:
+                        if observed.astimezone(timezone.utc) >= anchor.astimezone(timezone.utc):
+                            return False
+                    elif observed >= anchor:
+                        return False
+                elif isinstance(observed, datetime) != isinstance(anchor, datetime):
+                    dated = observed if isinstance(observed, datetime) else anchor
+                    observed_date = observed.date() if isinstance(observed, datetime) else observed
+                    anchor_date = anchor.date() if isinstance(anchor, datetime) else anchor
+                    if dated.tzinfo is not None or observed_date >= anchor_date:
+                        return False
+                elif observed >= anchor:
+                    return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def _matches(row: dict, rule: dict) -> bool:
@@ -95,7 +124,7 @@ def _matches(row: dict, rule: dict) -> bool:
 
 def _classify(row: dict, kind: str, rule: dict, offsets: dict) -> str:
     variable = rule["variable"]
-    if not _strictly_before_t0(row, variable, offsets.get(variable, rule["assessed_day_offset"])):
+    if not _strictly_before_t0(row, variable, offsets.get(variable, rule["assessed_day_offset"]), rule["assessed_day_offset"]):
         return "invalid_temporality"
     raw = row.get(variable)
     if raw is None or not str(raw).strip():
@@ -114,13 +143,20 @@ def _arm_counts(rows: list[dict], arms: list[str]) -> dict[str, int]:
     return {arm: sum(row["treatment_arm"] == arm for row in rows) for arm in arms}
 
 
-def _numeric_baseline(protocol: dict, rows: list[dict]) -> tuple[list[str], list[list[float]]]:
-    names = [cov["name"] for cov in protocol.get("covariates", []) if cov.get("assessed_day_offset", 0) < 0]
+def _numeric_baseline(protocol: dict, rows: list[dict]) -> tuple[list[str], list[list[float]], list[str]]:
+    covariates = protocol.get("covariates", [])
     usable = []
     matrix = []
-    for name in names:
+    excluded = []
+    for cov in covariates:
+        name = cov["name"]
+        if cov.get("assessed_day_offset", 0) >= 0 or not rows:
+            excluded.append(name)
+            continue
         values = []
         for row in rows:
+            if not _strictly_before_t0(row, name, cov["assessed_day_offset"], cov["assessed_day_offset"]):
+                break
             try:
                 value = float(row[name])
             except (KeyError, TypeError, ValueError):
@@ -131,10 +167,12 @@ def _numeric_baseline(protocol: dict, rows: list[dict]) -> tuple[list[str], list
         else:
             usable.append(name)
             matrix.append(values)
-    return usable, matrix
+            continue
+        excluded.append(name)
+    return usable, matrix, excluded
 
 
-def _diagnostics(protocol: dict, rows: list[dict], arms: list[str]) -> tuple[dict, float | None]:
+def _diagnostics(protocol: dict, rows: list[dict], arms: list[str]) -> tuple[dict, float | None, list[str]]:
     ess = {}
     for arm in arms:
         weights = []
@@ -147,19 +185,22 @@ def _diagnostics(protocol: dict, rows: list[dict], arms: list[str]) -> tuple[dic
                 weight = 0.0
             weights.append(weight if math.isfinite(weight) and weight >= 0 else 0.0)
         ess[arm] = round(kish_ess(np.asarray(weights, dtype=np.float64)), 12)
-    names, matrix = _numeric_baseline(protocol, rows)
+    names, matrix, excluded = _numeric_baseline(protocol, rows)
     max_smd = None
-    if len(arms) == 2 and names and all(ess[arm] > 0 for arm in arms):
-        indices = [[i for i, row in enumerate(rows) if row["treatment_arm"] == arm] for arm in arms]
+    if len(arms) >= 2 and names and all(ess[arm] > 0 for arm in arms):
+        indices = {arm: [i for i, row in enumerate(rows) if row["treatment_arm"] == arm] for arm in arms}
         x = np.asarray(matrix, dtype=np.float64).T
-        smd = _compute_pair_smd_rows(pair_id="audit", arm_j_id=arms[0], arm_k_id=arms[1],
-                                     X_j=x[indices[0]], X_k=x[indices[1]],
-                                     w_j=np.ones(len(indices[0])), w_k=np.ones(len(indices[1])), cov_names=names)
-        finite = [item["abs_smd_unweighted"] for item in smd if item["abs_smd_unweighted"] is not None]
+        finite = []
+        for j, arm_j in enumerate(arms):
+            for arm_k in arms[j + 1:]:
+                smd = _compute_pair_smd_rows(pair_id="audit", arm_j_id=arm_j, arm_k_id=arm_k,
+                                             X_j=x[indices[arm_j]], X_k=x[indices[arm_k]],
+                                             w_j=np.ones(len(indices[arm_j])), w_k=np.ones(len(indices[arm_k])), cov_names=names)
+                finite.extend(item["abs_smd_unweighted"] for item in smd if item["abs_smd_unweighted"] is not None)
         if finite:
             candidate = max(finite)
             max_smd = round(candidate, 12) if math.isfinite(candidate) else None
-    return ess, max_smd
+    return ess, max_smd, excluded
 
 
 def _policy_funnel(protocol: dict, rows: list[dict], policy: str) -> tuple[list[dict], list[dict]]:
@@ -181,9 +222,11 @@ def _policy_funnel(protocol: dict, rows: list[dict], policy: str) -> tuple[list[
         step_input = _arm_counts(input_rows, arms)
         assert all(sum(counts[arm].values()) == step_input[arm] for arm in arms)
         step_retained = _arm_counts(retained, arms)
+        step_ess, step_smd, step_excluded = _diagnostics(protocol, retained, arms)
         steps.append({"step_order": index, "step_id": rule["id"], "variable": rule["variable"],
                       "step_input_by_arm": step_input, "partition_by_arm": counts,
-                      "retained_by_arm": step_retained,
+                      "retained_by_arm": step_retained, "ess_by_arm": step_ess,
+                      "max_abs_smd": step_smd, "excluded_smd_covariates": step_excluded,
                       "conditional_attrition_rate_by_arm": {arm: round(1 - step_retained[arm] / step_input[arm], 12) if step_input[arm] else None for arm in arms}})
     return steps, retained
 
@@ -216,7 +259,10 @@ def audit_rows(protocol: dict, rows: list[dict], *, run_id: str = "SYN-AUDIT", f
     if protocol.get("project_mode") != "synthetic_only" or protocol.get("source_mode", "synthetic_only") != "synthetic_only":
         raise ContractError("ATTRITION_SYNTHETIC_ONLY", "only synthetic_only protocols are accepted")
     arms = [arm["id"] for arm in protocol["treatment_strategies"]]
-    id_names = {"synthetic_case_id", "subject_id", "__subject_id", "deid_patient_id", "case_no", "patient_id", "id"}
+    id_names = {"synthetic_case_id", "subject_id", "__subject_id", "deid_patient_id", "case_no", "patient_id", "id",
+                "mrn", "person_id", "record_id", "subject_identifier", "patient_identifier"}
+    if any(not isinstance(key, str) for row in rows for key in row):
+        raise ContractError("INVALID_ATTRITION_COHORT", "cohort contains an unnamed CSV field")
     present_ids = {key for row in rows for key in row if key.lower() in id_names}
     if not rows or not present_ids or any(not re.fullmatch(r"SYN-[A-Za-z0-9_-]+", str(row.get(key) or ""))
                                            for row in rows for key in present_ids):
@@ -226,9 +272,10 @@ def audit_rows(protocol: dict, rows: list[dict], *, run_id: str = "SYN-AUDIT", f
     policies = {}
     for policy in POLICIES:
         steps, retained = _policy_funnel(protocol, rows, policy)
-        ess, smd = _diagnostics(protocol, retained, arms)
+        ess, smd, excluded = _diagnostics(protocol, retained, arms)
         policies[policy] = {"steps": steps, "retained_by_arm": _arm_counts(retained, arms),
                             "retained_n": len(retained), "ess_by_arm": ess, "max_abs_smd": smd,
+                            "excluded_smd_covariates": excluded,
                             "qualification_label": "diagnostic control; missing eligibility is unverified" if policy == "explicit_missing_indicator" else ("eligibility upper bound" if policy == "treat_as_eligible_bound" else "verified baseline eligible")}
     chosen = protocol["attrition_audit"]["missing_policy"]
     primary = policies[chosen]
@@ -252,8 +299,9 @@ def audit_rows(protocol: dict, rows: list[dict], *, run_id: str = "SYN-AUDIT", f
             "frozen_protocol_sha256": frozen_protocol_sha256, "initial_n": total, "initial_by_arm": _arm_counts(rows, arms),
             "missing_policy": chosen, "steps": primary["steps"], "retained_by_arm": primary["retained_by_arm"],
             "ess_by_arm": primary["ess_by_arm"], "max_abs_smd": primary["max_abs_smd"],
+            "excluded_smd_covariates": primary["excluded_smd_covariates"],
             "policy_comparison": policies, "gate_status": "blocked" if reasons else "passed", "gate_reasons": reasons,
-            "upstream": upstream or {key: "not_present" for key in ("time_zero", "S1", "S3", "S4")},
+            "upstream": upstream or {key: "not_present" for key in ("time_zero", "S1", "S2", "S3", "S4")},
             "nco_red_alert": bool(nco_red_alert), "regulatory_crosswalk": _crosswalk(),
             "effect_output": None}
 
@@ -271,13 +319,18 @@ def render_markdown(report: dict) -> str:
                      f"not_met {sum(c['not_met'] for c in step['partition_by_arm'].values())}; "
                      f"missing {sum(c['missing'] for c in step['partition_by_arm'].values())}; "
                      f"invalid_temporality {sum(c['invalid_temporality'] for c in step['partition_by_arm'].values())}; "
-                     f"retained {sum(step['retained_by_arm'].values())}")
+                     f"retained {sum(step['retained_by_arm'].values())}; "
+                     f"ESS {json.dumps(step['ess_by_arm'], sort_keys=True)}; "
+                     f"max|SMD| {step['max_abs_smd']}; "
+                     f"excluded SMD covariates {json.dumps(step['excluded_smd_covariates'])}")
     lines += ["", "## Arm diagnostics", "", f"Retained: {json.dumps(report['retained_by_arm'], sort_keys=True)}",
-              f"ESS: {json.dumps(report['ess_by_arm'], sort_keys=True)}", f"max|SMD|: {report['max_abs_smd']}", "",
-              "## Missing-policy comparison", "", "| Policy | Retained N | Arm ESS | Qualification |",
-              "| --- | ---: | --- | --- |"]
+              f"ESS: {json.dumps(report['ess_by_arm'], sort_keys=True)}", f"max|SMD|: {report['max_abs_smd']}",
+              f"Excluded SMD covariates: {json.dumps(report['excluded_smd_covariates'])}", "",
+              "## Missing-policy comparison", "", "| Policy | Retained N | Arm ESS | max|SMD| | Excluded SMD covariates | Qualification |",
+              "| --- | ---: | --- | ---: | --- | --- |"]
     for key, item in report["policy_comparison"].items():
-        lines.append(f"| {key} | {item['retained_n']} | {json.dumps(item['ess_by_arm'], sort_keys=True)} | {item['qualification_label']} |")
+        lines.append(f"| {key} | {item['retained_n']} | {json.dumps(item['ess_by_arm'], sort_keys=True)} | "
+                     f"{item['max_abs_smd']} | {json.dumps(item['excluded_smd_covariates'])} | {item['qualification_label']} |")
     lines += ["", "## Run-bound receipts", ""]
     for key, value in report["upstream"].items():
         lines.append(f"- {key}: {value}")
@@ -313,7 +366,7 @@ def _refresh_manifests(root: Path) -> None:
             raise ContractError("PATH_TRAVERSAL_BLOCKED", "manifest is symlinked")
         if not target.is_file():
             continue
-        manifest = json.loads(target.read_text(encoding="utf-8"))
+        manifest = _read_run_json(target, missing_code="INVALID_ATTRITION_COHORT", invalid_code="INVALID_ATTRITION_COHORT")
         sha_map = dict(manifest.get("output_sha256") or {})
         for item in (JSON_NAME, MD_NAME):
             sha_map[item] = hashlib.sha256((root / item).read_bytes()).hexdigest()
@@ -337,19 +390,64 @@ def _write_report(root: Path, report: dict) -> None:
     _refresh_manifests(root)
 
 
+def _read_run_json(path: Path, *, missing_code: str, invalid_code: str) -> dict:
+    if path.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", f"symlinked run file: {path.name}")
+    if not path.is_file():
+        raise ContractError(missing_code, f"run file is unavailable: {path.name}")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ContractError(invalid_code, f"run file is unreadable: {path.name}") from exc
+    if not isinstance(value, dict):
+        raise ContractError(invalid_code, f"run file must contain an object: {path.name}")
+    return value
+
+
+def _run_bound_receipts(root: Path) -> tuple[dict, bool]:
+    names = {"time_zero": "time_zero.svg", "S1": "tipping_point_contour.json",
+             "S2": "subgroup_hte.json", "S3": "misclassification_qba.json",
+             "S4": "exposure_misclassification_qba.json"}
+    upstream = {}
+    for key, name in names.items():
+        path = root / name
+        if path.is_symlink():
+            raise ContractError("PATH_TRAVERSAL_BLOCKED", f"symlinked upstream artifact: {name}")
+        if path.is_file():
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise ContractError("INVALID_ATTRITION_COHORT", f"unreadable upstream artifact: {name}") from exc
+            upstream[key] = {"artifact": name, "sha256": digest,
+                             "summary": "time-zero receipt present" if key == "time_zero"
+                             else "run-bound artifact present; outcome-bearing content withheld"}
+        else:
+            upstream[key] = "not_present"
+    benchmark = root / "benchmark_result.json"
+    if benchmark.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", "symlinked benchmark_result.json")
+    red = False
+    if benchmark.is_file():
+        value = _read_run_json(benchmark, missing_code="INVALID_ATTRITION_COHORT", invalid_code="INVALID_ATTRITION_COHORT")
+        red = has_red_nco_alert(value) or bool(value.get("prior_negative_control_alert_preserved"))
+    return upstream, red
+
+
 def _legacy_report(root: Path, run_id: str, digest: str | None, protocol: dict | None, *, write: bool) -> dict:
     legacy = root / "screen" / "eligibility_attrition.csv"
-    if (root / "screen").is_symlink() or legacy.is_symlink() or not legacy.is_file():
+    if (root / "screen").is_symlink() or legacy.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", "legacy screening receipt is symlinked")
+    if not legacy.is_file():
         raise ContractError("INVALID_ATTRITION_COHORT", "synthetic cohort is unavailable")
+    upstream, nco_red = _run_bound_receipts(root)
     arms = [arm["id"] for arm in (protocol or {}).get("treatment_strategies", [])]
     report = {"schema_version": "tte-attrition-audit-v1", "run_id": run_id, "source_mode": "synthetic_only",
               "frozen_protocol_sha256": digest, "screening_status": "not_present", "initial_n": 0,
               "initial_by_arm": {arm: 0 for arm in arms}, "missing_policy": "not_present", "steps": [],
               "retained_by_arm": {arm: 0 for arm in arms}, "ess_by_arm": {arm: 0.0 for arm in arms},
-              "max_abs_smd": None, "policy_comparison": {}, "gate_status": "blocked",
+              "max_abs_smd": None, "excluded_smd_covariates": [], "policy_comparison": {}, "gate_status": "blocked",
               "gate_reasons": [{"code": "UPSTREAM_COHORT_NOT_PRESENT"}],
-              "upstream": {key: "not_present" for key in ("time_zero", "S1", "S3", "S4")},
-              "nco_red_alert": False, "regulatory_crosswalk": _crosswalk(), "effect_output": None}
+              "upstream": upstream, "nco_red_alert": nco_red, "regulatory_crosswalk": _crosswalk(), "effect_output": None}
     if write:
         _write_report(root, report)
     return report
@@ -361,9 +459,7 @@ def audit_run_dir(run_dir: Path, *, expected_run_id: str | None = None, write: b
     if root.is_symlink() or not root.is_dir():
         raise ContractError("RUN_NOT_FOUND", "run directory is unavailable")
     status_file = root / "status.json"
-    if status_file.is_symlink():
-        raise ContractError("PATH_TRAVERSAL_BLOCKED", "status is symlinked")
-    status = json.loads(status_file.read_text()) if status_file.is_file() else {}
+    status = _read_run_json(status_file, missing_code="RUN_NOT_FOUND", invalid_code="INVALID_ATTRITION_COHORT")
     run_id = expected_run_id or status.get("run_id") or root.name
     if expected_run_id and status.get("run_id") != expected_run_id:
         raise ContractError("RUN_NOT_FOUND", "run identity mismatch")
@@ -371,55 +467,64 @@ def audit_run_dir(run_dir: Path, *, expected_run_id: str | None = None, write: b
         raise ContractError("ATTRITION_SYNTHETIC_ONLY", "run must be synthetic_only")
     freeze_path = root / "frozen_design.json"
     digest = None
+    if freeze_path.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", "symlinked freeze receipt")
     if freeze_path.is_file():
-        if freeze_path.is_symlink():
-            raise ContractError("DESIGN_STORE_INVALID", "symlinked freeze receipt")
-        receipt = json.loads(freeze_path.read_text(encoding="utf-8"))
-        digest = frozen_digest(receipt.get("normalized_protocol"), receipt.get("design_declarations"))
+        receipt = _read_run_json(freeze_path, missing_code="DESIGN_STORE_INVALID", invalid_code="DESIGN_STORE_INVALID")
+        try:
+            digest = frozen_digest(receipt.get("normalized_protocol"), receipt.get("design_declarations"))
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ContractError("DESIGN_STORE_INVALID", "frozen receipt is invalid") from exc
         if digest != receipt.get("frozen_protocol_sha256") or (status.get("frozen_protocol_sha256") and status["frozen_protocol_sha256"] != digest):
             raise ContractError("DESIGN_STORE_INVALID", "frozen protocol digest mismatch")
-        protocol = receipt["normalized_protocol"]
+        protocol = receipt.get("normalized_protocol")
     else:
         if status.get("frozen_protocol_sha256"):
             raise ContractError("DESIGN_STORE_INVALID", "frozen receipt missing")
         protocol_path = root / "normalized_protocol.json"
+        if protocol_path.is_symlink():
+            raise ContractError("PATH_TRAVERSAL_BLOCKED", "protocol is symlinked")
         if not protocol_path.is_file():
             protocol_path = root / "protocol.json"
         if protocol_path.is_symlink():
             raise ContractError("PATH_TRAVERSAL_BLOCKED", "protocol is symlinked")
-        if not protocol_path.is_file() and (root / "screen" / "eligibility_attrition.csv").is_file():
+        legacy_path = root / "screen" / "eligibility_attrition.csv"
+        if (root / "screen").is_symlink() or legacy_path.is_symlink():
+            raise ContractError("PATH_TRAVERSAL_BLOCKED", "legacy screening receipt is symlinked")
+        if not protocol_path.is_file() and legacy_path.is_file():
             return _legacy_report(root, run_id, digest, None, write=write)
-        protocol = json.loads(protocol_path.read_text(encoding="utf-8"))
+        protocol = _read_run_json(protocol_path, missing_code="INVALID_ATTRITION_COHORT", invalid_code="INVALID_ATTRITION_COHORT")
+    if not isinstance(protocol, dict):
+        raise ContractError("DESIGN_STORE_INVALID", "frozen protocol must be an object")
     if protocol.get("project_mode") != "synthetic_only" or protocol.get("source_mode", "synthetic_only") != "synthetic_only":
         raise ContractError("ATTRITION_SYNTHETIC_ONLY", "protocol must be synthetic_only")
     cohort = root / "cohort" / "cohort.csv"
     if (root / "cohort").is_symlink():
         raise ContractError("PATH_TRAVERSAL_BLOCKED", "cohort directory is symlinked")
+    if cohort.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", "cohort.csv is symlinked")
     if not cohort.is_file():
         cohort = root / "cohort.csv"
-    if cohort.is_symlink() or not cohort.is_file():
+    if cohort.is_symlink():
+        raise ContractError("PATH_TRAVERSAL_BLOCKED", "cohort.csv is symlinked")
+    if not cohort.is_file():
         return _legacy_report(root, run_id, digest, protocol, write=write)
     if digest is None:
         raise ContractError("DESIGN_NOT_FROZEN", "attrition audit requires a run-bound frozen design receipt")
-    _rules(protocol)
-    with cohort.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    names = {"time_zero": "time_zero.svg", "S1": "tipping_point_contour.json", "S3": "subgroup_hte.json", "S4": "exposure_misclassification_qba.json"}
-    upstream = {}
-    for key, name in names.items():
-        path = root / name
-        if path.is_symlink():
-            raise ContractError("PATH_TRAVERSAL_BLOCKED", "upstream artifact is symlinked")
-        upstream[key] = ({"artifact": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                          "summary": "time-zero receipt present" if key == "time_zero" else "run-bound artifact present; outcome-bearing content withheld"}
-                         if path.is_file() else "not_present")
-    benchmark = root / "benchmark_result.json"
-    nco_red = False
-    if benchmark.is_file() and not benchmark.is_symlink():
-        from emulatrx_preview.wizard_benchmark import _has_red_nco_alert
-        value = json.loads(benchmark.read_text(encoding="utf-8"))
-        nco_red = _has_red_nco_alert(value) or bool(value.get("prior_negative_control_alert_preserved"))
-    report = audit_rows(protocol, rows, run_id=run_id, frozen_protocol_sha256=digest, upstream=upstream, nco_red_alert=nco_red)
+    try:
+        _rules(protocol)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ContractError("INVALID_ATTRITION_AUDIT", "frozen protocol eligibility rules are invalid") from exc
+    try:
+        with cohort.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise ContractError("INVALID_ATTRITION_COHORT", "cohort.csv is unreadable") from exc
+    upstream, nco_red = _run_bound_receipts(root)
+    try:
+        report = audit_rows(protocol, rows, run_id=run_id, frozen_protocol_sha256=digest, upstream=upstream, nco_red_alert=nco_red)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ContractError("INVALID_ATTRITION_COHORT", "frozen protocol or cohort fields are invalid") from exc
     if write:
         _write_report(root, report)
     return report

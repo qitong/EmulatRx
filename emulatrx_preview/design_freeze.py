@@ -7,6 +7,7 @@ server-owned immutable version before any effect runner can be launched here.
 from __future__ import annotations
 
 import hashlib
+import csv
 import json
 import math
 import os
@@ -84,6 +85,14 @@ def _preflight_static(normalized: dict, *, seed: int, cases: int) -> dict:
         proto = work / "protocol.json"
         proto.write_bytes(json_bytes(normalized))
         generate_synthetic_cohort(proto, seed=seed, cases=cases, out_dir=work / "cohort")
+        if normalized.get("attrition_audit"):
+            from emulatrx_tte.attrition_audit import audit_rows
+            with (work / "cohort" / "cohort.csv").open(encoding="utf-8", newline="") as stream:
+                audit = audit_rows(normalized, list(csv.DictReader(stream)))
+            if audit["gate_status"] == "blocked":
+                return {"gate_status": "blocked", "gate_failures": audit["gate_reasons"],
+                        "eligible_rows": sum(audit["retained_by_arm"].values()),
+                        "arm_counts": audit["retained_by_arm"], "attrition_audit_gate_reasons": audit["gate_reasons"]}
         screening = screen_cohort(normalized, work / "cohort" / "cohort.csv", work / "screen")
         if screening["eligible_rows"] == 0 or any(n == 0 for n in screening["arm_counts"].values()):
             return {"gate_status": "blocked", "gate_failures": [{"code": "ZERO_RISK_SET"}],
@@ -115,6 +124,9 @@ def preflight(runner, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise ContractError("INVALID_DESIGN_REQUEST", "request must be an object")
     normalized, declarations, kind = validate_design(payload.get("protocol"), payload.get("design_declarations"))
+    if normalized.get("attrition_audit"):
+        from emulatrx_tte.attrition_audit import assert_enabled
+        assert_enabled()
     design_id = payload.get("design_id", normalized.get("protocol_id"))
     if not isinstance(design_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", design_id):
         raise ContractError("INVALID_DESIGN_ID", "design_id must contain 1..128 ASCII letters, digits, underscore or hyphen")

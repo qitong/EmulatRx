@@ -82,6 +82,7 @@ CLI = {
     "L4": {"validate-ltmle-protocol": {"--protocol"}, "synth-ltmle": {"--protocol", "--out"}, "run-ltmle": {"--protocol", "--cohort", "--out"}},
     "S3": {"validate-misclassification-protocol": {"--protocol"}, "run-misclassification-qba": {"--protocol", "--out"}},
     "S4": {"validate-exposure-misclassification-protocol": {"--protocol"}, "run-exposure-misclassification-qba": {"--protocol", "--out"}},
+    "F01": {"attrition-audit": {"--run-dir"}},
 }
 ROUTES = {
     "L2": ("/api/v1/tte/sequential/run-synthetic", "run_sequential_target_trials", "EMULATRX_ENABLE_SEQUENTIAL_TRIALS"),
@@ -89,6 +90,7 @@ ROUTES = {
     "L4": ("/api/v1/tte/ltmle/run-synthetic", "run_ltmle_synthetic", "EMULATRX_ENABLE_LTMLE"),
     "S3": ("/api/v1/tte/misclassification-qba", "run_outcome_misclassification_qba", "EMULATRX_ENABLE_OUTCOME_MISCLASSIFICATION_QBA"),
     "S4": ("/api/v1/tte/exposure-misclassification-qba", "run_exposure_misclassification_qba", "EMULATRX_ENABLE_EXPOSURE_MISCLASSIFICATION_QBA"),
+    "F01": ("/api/v1/tte/runs/{run_id}/attrition-audit", "run_synthetic_attrition_audit", "EMULATRX_ENABLE_ATTRITION_AUDIT"),
     "W3": ("/api/v1/tte/wizard-longitudinal/{method}/run-synthetic", None, "EMULATRX_ENABLE_WIZARD_LONGITUDINAL"),
 }
 
@@ -196,7 +198,7 @@ class ContractAlignment1221(unittest.TestCase):
                     if tool:
                         self.assertIn(tool, document)
                 if tool:
-                    self.assertEqual(actual[tool]["inputSchema"]["required"], ["protocol"])
+                    self.assertEqual(actual[tool]["inputSchema"]["required"], ["run_id"] if module == "F01" else ["protocol"])
         for module, commands in CLI.items():
             md_row = re.search(rf"\| {module} \| (.*?) \|", md_section).group(1)
             html_row = re.search(rf"<tr><td>{module}</td><td>(.*?)</td>", html_section).group(1)
@@ -287,6 +289,7 @@ class ContractAlignment1221(unittest.TestCase):
         service = (ROOT / ".github/workflows/preview-service.yml").read_text(encoding="utf-8")
         foundation_job = foundation.split("  tte-foundation:", 1)[1]
         service_job = service.split("  service:", 1)[1].split("  arm64-image:", 1)[0]
+        arm64_job = service.split("  arm64-image:", 1)[1]
         inventory_script = (ROOT / "scripts/tte_ci_shards.py").read_text(encoding="utf-8")
         for filename in ("test_outcome_misclassification_qba.py", "test_contract_alignment_1221.py"):
             self.assertIn(filename, inventory_script)
@@ -295,6 +298,10 @@ class ContractAlignment1221(unittest.TestCase):
         self.assertIn("test_exposure_misclassification_qba.py", inventory_script)
         self.assertRegex(service_job, r"run: .*unittest discover -s tests -p 'test_exposure_misclassification_qba.py' -v")
         self.assertIn("test_wizard_w4.py", inventory_script)
+        self.assertIn("test_attrition_audit.py", inventory_script)
+        self.assertRegex(service_job, r"run: .*unittest discover -s tests -p 'test_attrition_audit.py' -v")
+        self.assertIn("run_synthetic_attrition_audit", arm64_job)
+        self.assertIn("emulatrx://schemas/tte-attrition-audit-v1", arm64_job)
         self.assertIn("tte_ci_shards.py verify", foundation_job)
         self.assertIn("needs: [tte-inventory, tte-shard]", foundation_job)
         self.assertIn("test_wizard_longitudinal.py", service_job)
