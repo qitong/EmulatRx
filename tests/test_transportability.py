@@ -854,14 +854,14 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
         proto["max_transport_weight"] = 10.0
         proto["bootstrap_iterations"] = 20
 
-        # Source: N1=100 (X=0: 50 [A=1:25, A=0:25], X=1: 50 [A=1:25, A=0:25])
+        # Source: N1=100 (X=0: 50 [A=1:25, A=0:25], X=1: 50 [A=1:25, A=0:25]); all outcome cells >= 5
         source_rows: list[dict] = []
         idx = 0
         for x_val in (0, 1):
             for arm in (0, 1):
                 for j in range(25):
                     idx += 1
-                    outcome = 1 if j < (8 if arm == 0 else (6 if x_val == 0 else 4)) else 0
+                    outcome = 1 if j < (8 if arm == 0 else (6 if x_val == 0 else 5)) else 0
                     source_rows.append(
                         {
                             "synthetic_case_id": f"SYN-S1-{idx:04d}",
@@ -880,7 +880,7 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
         diag = res["diagnostics"]
         self.assertEqual(
             diag["small_cell_masking"],
-            {"applied": True, "threshold": 5, "source_masked": False, "target_masked": True},
+            {"applied": True, "threshold": 5, "source_masked": False, "target_masked": True, "outcome_masked": False},
         )
         # Redundant target total suppressed so N0 - X0_n subtraction is impossible
         self.assertEqual(diag["sample_sizes"]["target_n"], "suppressed")
@@ -936,6 +936,246 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
         self.assertIn("X=2", zs_html)
         self.assertIn("&lt;5", zs_html)
         self.assertIn("0 (A=1:0, A=0:0)", zs_html)
+
+    def test_r2_blocking_b3_stratum_parent_source_n_and_multi_level_masking(self) -> None:
+        """Exact Round-2 B3 reproducer #1: 100/100 cohort with X=1 (source_n=6, treated=1, control=5) cannot invert 6-5=1."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["min_ess_transport"] = 10.0
+        proto["max_transport_weight"] = 10.0
+        proto["bootstrap_iterations"] = 20
+
+        # Source N1=100: X=0 has 94 (A=1: 49, A=0: 45); X=1 has 6 (A=1: 1, A=0: 5)
+        source_rows: list[dict] = []
+        idx = 0
+        for x_val, a1_n, a0_n in ((0, 49, 45), (1, 1, 5)):
+            for arm, count in ((1, a1_n), (0, a0_n)):
+                for j in range(count):
+                    idx += 1
+                    outcome = 1 if (j % 3 == 0) else 0
+                    source_rows.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": outcome,
+                            "X": x_val,
+                        }
+                    )
+        # Target N0=100: X=0 has 70, X=1 has 30 (all >= 5)
+        target_rows = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": 1 if i <= 30 else 0}
+            for i in range(1, 101)
+        ]
+
+        res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+        diag = res["diagnostics"]
+        self.assertTrue(diag["small_cell_masking"]["applied"])
+        self.assertTrue(diag["small_cell_masking"]["source_masked"])
+        self.assertFalse(diag["small_cell_masking"]["target_masked"])
+        # Source totals suppressed so N1 - X0 cannot recover X1
+        self.assertEqual(diag["sample_sizes"]["source_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_treated_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_control_n"], "suppressed")
+        # Both X=1 parent source_n (6) and companion X=0 parent source_n (94) & arms suppressed
+        x_strata = {row["level"]: row for row in diag["overlap_diagnostics"]["strata_by_covariate"]["X"]}
+        self.assertEqual(x_strata["1"]["source_n"], "suppressed")
+        self.assertIsNone(x_strata["1"]["source_proportion"])
+        self.assertEqual(x_strata["1"]["source_treated_n"], "<5")
+        self.assertEqual(x_strata["1"]["source_control_n"], "suppressed")
+        self.assertEqual(x_strata["0"]["source_n"], "suppressed")
+        self.assertIsNone(x_strata["0"]["source_proportion"])
+        self.assertEqual(x_strata["0"]["source_treated_n"], "suppressed")
+        self.assertEqual(x_strata["0"]["source_control_n"], "suppressed")
+
+        full_json = json_bytes(res).decode("utf-8")
+        html_doc = render_transportability_report(res)
+        svg_doc = render_transportability_svg(res)
+        self.assertIn("&lt;5", html_doc)
+        self.assertIn("已互补遮蔽", html_doc)
+        for forbidden_json in (
+            '"source_n": 6',
+            '"source_n": 94',
+            '"source_treated_n": 1',
+            '"source_treated_n": 49',
+            '"source_control_n": 5',
+            '"source_control_n": 45',
+            '"source_proportion": 0.06',
+            '"source_proportion": 0.94',
+        ):
+            self.assertNotIn(forbidden_json, full_json, forbidden_json)
+        for forbidden_html in (">6 (", ">94 (", "A=1:1", "A=0:5", "A=1:49", "A=0:45", "N=100，A=1:50"):
+            self.assertNotIn(forbidden_html, html_doc, forbidden_html)
+        self.assertIn("<svg", svg_doc)
+
+        # 3-level categorical: X=2 has (6, treated=1, control=5); both X=2 parent (6) and companion X=1 (34) suppressed
+        cat3_proto = copy.deepcopy(proto)
+        cat3_proto["effect_modifier_covariates"] = [{"name": "X", "type": "categorical", "assessed_day_offset": 0}]
+        src3: list[dict] = []
+        idx = 0
+        for lvl, a1_n, a0_n in (("0", 30, 30), ("1", 19, 15), ("2", 1, 5)):
+            for arm, count in ((1, a1_n), (0, a0_n)):
+                for j in range(count):
+                    idx += 1
+                    src3.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": 1 if (j % 2 == 0) else 0,
+                            "X": lvl,
+                        }
+                    )
+        tgt3 = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": "0" if i <= 40 else ("1" if i <= 80 else "2")}
+            for i in range(1, 101)
+        ]
+        res3 = analyze_transportability(cat3_proto, source_rows=src3, target_rows=tgt3)
+        s3 = {row["level"]: row for row in res3["diagnostics"]["overlap_diagnostics"]["strata_by_covariate"]["X"]}
+        self.assertEqual(s3["2"]["source_n"], "suppressed")
+        self.assertEqual(s3["2"]["source_treated_n"], "<5")
+        self.assertEqual(s3["2"]["source_control_n"], "suppressed")
+        self.assertEqual(s3["1"]["source_n"], "suppressed")
+        self.assertEqual(s3["1"]["source_treated_n"], "suppressed")
+        self.assertEqual(s3["1"]["source_control_n"], "suppressed")
+        self.assertEqual(res3["diagnostics"]["sample_sizes"]["source_n"], "suppressed")
+
+        # Zero-overlap preservation: X=3 has source_n=0 while X=2 still has (6, 1, 5)
+        tgt3_zero = tgt3 + [{"synthetic_case_id": f"SYN-S0-{i:04d}", "X": "3"} for i in range(101, 121)]
+        with self.assertRaises(GateBlockedError) as cm_z:
+            analyze_transportability(cat3_proto, source_rows=src3, target_rows=tgt3_zero)
+        self.assertEqual(cm_z.exception.code, "TRANSPORT_POSITIVITY_VIOLATION")
+        z_diag = cm_z.exception.diagnostics
+        self.assertEqual(z_diag["missing_reference_subgroups"][0]["label"], "X=3")
+        self.assertEqual(z_diag["missing_reference_subgroups"][0]["source_n"], 0)
+        self.assertEqual(z_diag["missing_reference_subgroups"][0]["source_treated_n"], 0)
+        self.assertEqual(z_diag["missing_reference_subgroups"][0]["source_control_n"], 0)
+        z_strata = {row["level"]: row for row in z_diag["overlap_diagnostics"]["strata_by_covariate"]["X"]}
+        self.assertEqual(z_strata["3"]["source_n"], 0)
+        self.assertEqual(z_strata["2"]["source_n"], "suppressed")
+        self.assertEqual(z_strata["2"]["source_treated_n"], "<5")
+        z_html = render_transportability_report(None, z_diag)
+        self.assertIn("0 (A=1:0, A=0:0)", z_html)
+        self.assertNotIn(">6 (", z_html)
+
+    def test_r2_blocking_b3_outcome_small_cell_risk_and_denominator_masking(self) -> None:
+        """Exact Round-2 B3 reproducer #2: 40/40 cohort with 20 treated & 19 events (1 non-event) suppresses 0.95 & denom."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["min_ess_transport"] = 10.0
+        proto["max_transport_weight"] = 10.0
+        proto["bootstrap_iterations"] = 20
+
+        # Source N1=40: X=0 (A=1: 10 [10 events], A=0: 10 [5 events]); X=1 (A=1: 10 [9 events, 1 non-event], A=0: 10 [5 events])
+        # Overall A=1: 20 subjects, 19 events (1 non-event -> crude risk 0.95); A=0: 20 subjects, 10 events (crude risk 0.50)
+        source_rows: list[dict] = []
+        idx = 0
+        for x_val, a1_ev, a0_ev in ((0, 10, 5), (1, 9, 5)):
+            for arm, ev_n in ((1, a1_ev), (0, a0_ev)):
+                for j in range(10):
+                    idx += 1
+                    source_rows.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": 1 if j < ev_n else 0,
+                            "X": x_val,
+                        }
+                    )
+        # Target N0=40: X=0: 20, X=1: 20
+        target_rows = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": 1 if i <= 20 else 0}
+            for i in range(1, 41)
+        ]
+
+        res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+        diag = res["diagnostics"]
+        self.assertEqual(
+            diag["small_cell_masking"],
+            {"applied": True, "threshold": 5, "source_masked": True, "target_masked": False, "outcome_masked": True},
+        )
+        # Source denominators suppressed globally and per stratum so n=20 cannot be recovered
+        self.assertEqual(diag["sample_sizes"]["source_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_treated_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_control_n"], "suppressed")
+        for st in diag["overlap_diagnostics"]["strata_by_covariate"]["X"]:
+            self.assertEqual(st["source_n"], "suppressed")
+            self.assertIsNone(st["source_proportion"])
+            self.assertEqual(st["source_treated_n"], "suppressed")
+            self.assertEqual(st["source_control_n"], "suppressed")
+
+        # Source arm crude/adjusted risks, RD, RR and transported arm risks/RR suppressed
+        src_s = res["source_sample"]
+        self.assertTrue(src_s["outcome_small_cell_masked"])
+        for key in (
+            "crude_risk_treated",
+            "crude_risk_control",
+            "crude_rd",
+            "crude_rr",
+            "ci_95_crude_rd",
+            "se_crude_rd",
+            "adjusted_or_risk_treated",
+            "adjusted_or_risk_control",
+            "adjusted_or_rd",
+            "adjusted_or_rr",
+        ):
+            self.assertIsNone(src_s[key], key)
+        for est_key in ("iosw", "or", "dr"):
+            est = res["estimators"][est_key]
+            self.assertTrue(est["outcome_small_cell_masked"])
+            self.assertIsNone(est["risk_treated"])
+            self.assertIsNone(est["risk_control"])
+            self.assertIsNone(est["rr"])
+
+        # Neither JSON, SVG, nor HTML leaks 0.95 / 0.9500 / denominator 20
+        full_json = json_bytes(res).decode("utf-8")
+        svg_doc = render_transportability_svg(res)
+        html_doc = render_transportability_report(res)
+        for forbidden in ("0.95", '"source_treated_n": 20', '"source_control_n": 20', '"source_n": 40'):
+            self.assertNotIn(forbidden, full_json, forbidden)
+        for forbidden_html in ("0.9500", "0.95", "A=1:20", "A=0:20", "N=40，"):
+            self.assertNotIn(forbidden_html, html_doc, forbidden_html)
+        self.assertNotIn("0.95", svg_doc)
+        self.assertIn("已遮蔽 (&lt;5 结局单元)", html_doc)
+        self.assertIn("<svg", svg_doc)
+
+        # Degenerate control arm (0/20 events) + 19/20 treated events: even transported RD=0.95 is suppressed
+        deg_source = [
+            {**r, "outcome": 0 if r["treatment"] == 0 else r["outcome"]}
+            for r in source_rows
+        ]
+        deg_res = analyze_transportability(proto, source_rows=deg_source, target_rows=target_rows)
+        for est_key in ("iosw", "or", "dr"):
+            self.assertIsNone(deg_res["estimators"][est_key]["rd"])
+        deg_blob = (
+            json_bytes(deg_res).decode("utf-8")
+            + render_transportability_svg(deg_res)
+            + render_transportability_report(deg_res)
+        )
+        self.assertNotIn("0.95", deg_blob)
+
+        # 2x2 stratum-outcome inversion guard: overall A=1 has 14/20 (>=5), but X=1, A=1 has 9/10 (1 non-event)
+        strat_source: list[dict] = []
+        idx = 0
+        for x_val, a1_ev, a0_ev in ((0, 5, 5), (1, 9, 5)):
+            for arm, ev_n in ((1, a1_ev), (0, a0_ev)):
+                for j in range(10):
+                    idx += 1
+                    strat_source.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": 1 if j < ev_n else 0,
+                            "X": x_val,
+                        }
+                    )
+        tgt_skew = [
+            {"synthetic_case_id": f"SYN-S0-{i:04d}", "X": 1 if i <= 30 else 0}
+            for i in range(1, 41)
+        ]
+        strat_res = analyze_transportability(proto, source_rows=strat_source, target_rows=tgt_skew)
+        self.assertTrue(strat_res["diagnostics"]["small_cell_masking"]["outcome_masked"])
+        self.assertIsNone(strat_res["source_sample"]["crude_risk_treated"])
+        self.assertIsNone(strat_res["estimators"]["iosw"]["risk_treated"])
+        self.assertEqual(strat_res["diagnostics"]["sample_sizes"]["source_treated_n"], "suppressed")
 
 
 if __name__ == "__main__":
