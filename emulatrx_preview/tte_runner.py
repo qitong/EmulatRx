@@ -5580,6 +5580,12 @@ class TTERunner:
                 status = self._status(path)
             return self._materialize(path, status)
 
+    def compare_frozen_designs(self, run_id_a: str, run_id_b: str, *, data_mode: str = "synthetic_only") -> dict:
+        """Read-only diagnostic comparison; never materialize effects or create run directories."""
+        from emulatrx_tte.scenario_compare import compare_frozen_runs
+
+        return compare_frozen_runs(self, run_id_a, run_id_b, source_mode=data_mode)
+
     def _materialize(self, path: Path, status: dict):
         run_id = status["run_id"]
         if status["state"] not in ("completed", "blocked"):
