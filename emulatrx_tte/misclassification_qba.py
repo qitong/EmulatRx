@@ -365,7 +365,7 @@ def render_qba_svg(result: dict) -> str:
     lookup = {(c["se_treated"], c["se_control"], c["sp_treated"], c["sp_control"]): c for c in cells}
     cell_size = 28
     width, height = 180 + cell_size*len(x_pairs), 130 + cell_size*len(y_pairs)
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="auto" style="max-width:100%;height:auto;display:block">',
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" style="max-width:100%;height:auto;display:block">',
              '<rect width="100%" height="100%" fill="#ffffff"/>',
              '<text x="16" y="24" fill="#172334" font-size="14">Outcome misclassification QBA at t*</text>',
              '<text x="16" y="45" fill="#172334" font-size="11">Columns: Se(treated, control); rows: Sp(treated, control)</text>']

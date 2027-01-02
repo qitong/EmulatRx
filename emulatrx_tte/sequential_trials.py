@@ -563,7 +563,7 @@ def _write_visuals(out:Path, result:dict):
     for a,color in (('0','#1F77B4'),('1','#D62728')):
         coords=' '.join(f'{60+j*500/max(1,k-1):.2f},{245-v/ymax*190:.2f}' for j,v in enumerate(curves[a]))
         points.append(f'<polyline fill="none" stroke="{color}" stroke-width="3" points="{coords}"/>')
-    svg=f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="auto" style="max-width:100%;height:auto;display:block"><rect width="600" height="300" fill="#FFFFFF"/><path d="M60 40V245H560" stroke="#333333" fill="none"/>{"".join(points)}<text x="60" y="280" fill="#333333">Sequential trial relative follow-up period</text></svg>\n'
+    svg=f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" style="max-width:100%;height:auto;display:block"><rect width="600" height="300" fill="#FFFFFF"/><path d="M60 40V245H560" stroke="#333333" fill="none"/>{"".join(points)}<text x="60" y="280" fill="#333333">Sequential trial relative follow-up period</text></svg>\n'
     _safe_public(svg)
     atomic_write_text(out/'sequential_cif_comparison.svg',svg)
     ci=result.get('risk_difference_ci95',[])

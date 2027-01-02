@@ -7,7 +7,7 @@ import base64
 from collections.abc import Callable, Mapping
 import contextvars
 import csv
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import errno
 import fcntl
@@ -71,6 +71,7 @@ from emulatrx_tte._common import (
     SOURCE_MODE_SIMULATED_COHORT,
     SOURCE_MODE_SYNTHETIC_ONLY,
     SOURCE_MODE_USER_COHORT,
+    SyntheticRunCancelEvent,
     SyntheticRunCancelledError,
     check_synthetic_execution_guard,
     synthetic_execution_guard,
@@ -3333,7 +3334,7 @@ class TTERunner:
                 }
 
             run_id, dest, status = self._allocate_published_run(ns, _initial)
-            cancel_event = threading.Event()
+            cancel_event = SyntheticRunCancelEvent()
             with self._synthetic_cancel_lock:
                 self._synthetic_cancel_events[run_id] = cancel_event
                 self._synthetic_cancel_namespaces[run_id] = ns
@@ -3365,9 +3366,10 @@ class TTERunner:
             *,
             exc_to_raise: BaseException | None = None,
             clear_cancel_registry: bool = True,
+            tenant_lock_held: bool = False,
         ) -> None:
             nonlocal finalized, terminal_result, terminal_error
-            with self._tenant_lock(ns, shared=False):
+            with nullcontext() if tenant_lock_held else self._tenant_lock(ns, shared=False):
                 with self._synthetic_cancel_lock:
                     with state_lock:
                         if finalized:
@@ -3403,6 +3405,23 @@ class TTERunner:
                                 extra={"run_id": run_id, "state": "failed", "stage": "timed_out"},
                             )
 
+        def _record_failure(exc: Exception, *, tenant_lock_held: bool = False) -> None:
+            if isinstance(exc, (SyntheticRunCancelledError, _SyntheticRunCancelled)):
+                _mark_failed("cancelled", "RUN_CANCELLED", "运行已取消。", tenant_lock_held=tenant_lock_held)
+            elif isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+                _mark_failed(
+                    "timed_out", "RUN_TIMEOUT",
+                    f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
+                    tenant_lock_held=tenant_lock_held,
+                )
+            elif isinstance(exc, ContractError):
+                _mark_failed("failed", exc.code, str(exc), exc_to_raise=exc, tenant_lock_held=tenant_lock_held)
+            else:
+                _mark_failed(
+                    "failed", "RUN_FAILED", "运行在当前阶段失败；请检查方案、门禁或资源配额。",
+                    exc_to_raise=exc, tenant_lock_held=tenant_lock_held,
+                )
+
         def worker() -> None:
             nonlocal finalized, terminal_result, terminal_error
             try:
@@ -3419,37 +3438,25 @@ class TTERunner:
                     computed = compute_fn()
                     check_synthetic_execution_guard()
                     with self._tenant_lock(ns, shared=False):
-                        with self._synthetic_cancel_lock:
-                            with state_lock:
-                                if finalized:
-                                    return
-                                check_synthetic_execution_guard()
-                                published = publish_fn(dest, status, computed)
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError(f"TTE run exceeded {timeout_seconds:g} seconds")
-                                if cancel_event.is_set():
-                                    raise SyntheticRunCancelledError("RUN_CANCELLED")
-                                finalized = True
-                                terminal_result = published
-                                self._synthetic_cancel_events.pop(run_id, None)
-                                self._synthetic_cancel_namespaces.pop(run_id, None)
-            except (SyntheticRunCancelledError, _SyntheticRunCancelled):
-                _mark_failed("cancelled", "RUN_CANCELLED", "运行已取消。")
-            except (subprocess.TimeoutExpired, TimeoutError):
-                _mark_failed(
-                    "timed_out",
-                    "RUN_TIMEOUT",
-                    f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
-                )
-            except ContractError as exc:
-                _mark_failed("failed", exc.code, str(exc), exc_to_raise=exc)
+                        try:
+                            with self._synthetic_cancel_lock:
+                                with state_lock:
+                                    if finalized:
+                                        return
+                                    check_synthetic_execution_guard()
+                                    published = publish_fn(dest, status, computed)
+                                    check_synthetic_execution_guard()
+                                    finalized = True
+                                    terminal_result = published
+                                    self._synthetic_cancel_events.pop(run_id, None)
+                                    self._synthetic_cancel_namespaces.pop(run_id, None)
+                        except Exception as exc:
+                            # A completed status written by publish_fn must be rolled back
+                            # before any concurrent reader can acquire the tenant lock.
+                            _record_failure(exc, tenant_lock_held=True)
+                            raise
             except Exception as exc:
-                _mark_failed(
-                    "failed",
-                    "RUN_FAILED",
-                    "运行在当前阶段失败；请检查方案、门禁或资源配额。",
-                    exc_to_raise=exc,
-                )
+                _record_failure(exc)
             finally:
                 with self._synthetic_cancel_lock:
                     self._synthetic_cancel_events.pop(run_id, None)
@@ -3458,8 +3465,15 @@ class TTERunner:
                 done_event.set()
 
         def monitor_until_terminal() -> None:
+            def cancelled_before_deadline() -> bool:
+                return (
+                    cancel_event.is_set()
+                    and cancel_event.requested_at is not None
+                    and cancel_event.requested_at < deadline
+                )
+
             while not done_event.wait(timeout=0.05):
-                if cancel_event.is_set():
+                if cancelled_before_deadline():
                     done_event.wait(timeout=0.15)
                     if not done_event.is_set():
                         # Mark terminal cancelled status promptly while keeping the slot
@@ -3472,17 +3486,21 @@ class TTERunner:
                         )
                     return
                 if time.monotonic() >= deadline:
-                    cancel_event.set()
                     done_event.wait(timeout=0.15)
                     if not done_event.is_set():
-                        # Mark terminal timeout status promptly while keeping the slot
-                        # and cancel registry occupied until worker() truly exits in finally.
-                        _mark_failed(
-                            "timed_out",
-                            "RUN_TIMEOUT",
-                            f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
-                            clear_cancel_registry=False,
-                        )
+                        # A cancellation can arrive between the first check and the deadline.
+                        # Keep its original attribution even if the worker is still unwinding.
+                        if cancelled_before_deadline():
+                            _mark_failed(
+                                "cancelled", "RUN_CANCELLED", "运行已取消。",
+                                clear_cancel_registry=False,
+                            )
+                        else:
+                            _mark_failed(
+                                "timed_out", "RUN_TIMEOUT",
+                                f"运行超过 {int(timeout_seconds)} 秒，请减少队列行数或重抽样次数。",
+                                clear_cancel_registry=False,
+                            )
                     return
 
         ctx_worker = contextvars.copy_context()

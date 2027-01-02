@@ -296,7 +296,7 @@ def run_ltmle(protocol_path,cohort_path,out):
                 denom=max(1,len(values)-1)
                 points=' '.join(f'{40.0+320.0*j/denom:.3f},{180.0-140.0*v:.3f}' for j,v in enumerate(values))
                 curves.append(f'<polyline fill="none" stroke="{colors[idx%len(colors)]}" stroke-width="2"{dash} points="{points}"/>')
-        svg_text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" height="auto" style="max-width:100%;height:auto;display:block">'+''.join(curves)+'</svg>'
+        svg_text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" style="max-width:100%;height:auto;display:block">'+''.join(curves)+'</svg>'
     css='body{font-family:system-ui,sans-serif;max-width:1000px;margin:2rem auto;color:#17354b;line-height:1.5}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #d5e1e8;padding:.5rem;text-align:left}th{background:#e9f2f5}.warn{background:#fff0e8;padding:1rem}'
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>纵向 LTMLE 与 g-formula 对照</title><style>',css,'</style><main><h1>纵向 LTMLE 与 g-formula 对照</h1><p class="warn">',html.escape(NOTICE),'</p>']
     parts.append('<section><h2>动态支撑与截尾前权重门禁</h2><table><tr><th>策略</th><th>逐期遵循人数</th><th>最小 ESS</th><th>最小条件概率</th><th>最大累积逆概率权重</th></tr>')

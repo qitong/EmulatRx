@@ -26,7 +26,11 @@ from starlette.testclient import TestClient
 from emulatrx_preview.dualmode_views import workbench_home_view
 from emulatrx_preview.tte_runner import TTERunner
 from emulatrx_preview.tte_views import result_view
-from emulatrx_tte._common import ContractError, GateBlockedError, json_bytes
+from emulatrx_tte._common import (
+    ContractError, GateBlockedError, SyntheticRunCancelEvent,
+    SyntheticRunCancelledError, check_synthetic_execution_guard, json_bytes,
+    synthetic_execution_guard,
+)
 from emulatrx_tte.gformula import generate_synthetic_gformula_cohort, run_gformula
 from emulatrx_tte.ltmle import (
     _fit_binary,
@@ -111,6 +115,144 @@ class SyntheticGap02ServiceTests(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail("concurrency slot remained leaked after terminal transition")
+
+    def test_real_ltmle_checkpoint_timeout_sync_and_async_without_cancel(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env, _tokens = self._boot_service(Path(tmpdir))
+            env["EMULATRX_LONGITUDINAL_RUN_TIMEOUT_SECONDS"] = "0.15"
+            web_auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
+            with mock.patch.dict(os.environ, env):
+                from emulatrx_preview import app
+
+                service = importlib.reload(app)
+                runner = service.runner
+                with TestClient(service.app) as client:
+                    for async_run in (False, True):
+                        with self.subTest(async_run=async_run):
+                            url = "/api/v1/tte/ltmle/run-synthetic" + ("?async=1" if async_run else "")
+                            response = client.post(
+                                url, headers=web_auth,
+                                json={"protocol": _fast_ltmle(), "seed": 42, "cases": 500},
+                            )
+                            if async_run:
+                                self.assertEqual(response.status_code, 202, response.text)
+                                run_id = response.json()["run_id"]
+                                terminal = self._wait_terminal(runner, run_id)
+                            else:
+                                self.assertEqual(response.status_code, 504, response.text)
+                                self.assertEqual(response.json()["code"], "RUN_TIMEOUT")
+                                self.assertEqual(response.json()["error_code"], "RUN_TIMEOUT")
+                                run_id = response.json()["run_id"]
+                                terminal = runner.get(run_id)
+                            self.assertEqual(
+                                (terminal["state"], terminal["stage"], terminal.get("error_code")),
+                                ("failed", "timed_out", "RUN_TIMEOUT"),
+                            )
+                            self._assert_slot_available(runner)
+                            self.assertEqual([p.name for p in runner._path(run_id).iterdir()], ["status.json"])
+                            # A new request may use the slot as soon as the timed-out worker exits.
+                            with mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 10):
+                                retry = client.post(
+                                    "/api/v1/tte/misclassification-qba", headers=web_auth,
+                                    json={"protocol": _fast_s3()},
+                                )
+                            self.assertEqual(retry.status_code, 200, retry.text)
+                            self.assertEqual(retry.json()["state"], "completed")
+
+    def test_cooperative_user_cancel_before_deadline_keeps_cancel_attribution(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env, _tokens = self._boot_service(Path(tmpdir))
+            web_auth = {"Authorization": "Basic " + base64.b64encode(("preview:" + "w" * 40).encode()).decode()}
+            entered = threading.Event()
+
+            def cooperative_engine(*_args, **_kwargs):
+                entered.set()
+                while True:
+                    check_synthetic_execution_guard()
+                    time.sleep(0.005)
+
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 2), \
+                 mock.patch("emulatrx_tte.ltmle.run_ltmle", side_effect=cooperative_engine):
+                from emulatrx_preview import app
+
+                service = importlib.reload(app)
+                runner = service.runner
+                with TestClient(service.app) as client:
+                    started = client.post(
+                        "/api/v1/tte/ltmle/run-synthetic?async=1", headers=web_auth,
+                        json={"protocol": _fast_ltmle(), "seed": 42, "cases": 500},
+                    )
+                    self.assertEqual(started.status_code, 202, started.text)
+                    run_id = started.json()["run_id"]
+                    self.assertTrue(entered.wait(5))
+                    cancelled = client.post(f"/api/v1/tte/runs/{run_id}/cancel", headers=web_auth)
+                    self.assertEqual(cancelled.status_code, 202, cancelled.text)
+                    terminal = self._wait_terminal(runner, run_id)
+                    self.assertEqual(
+                        (terminal["state"], terminal["stage"], terminal.get("error_code")),
+                        ("failed", "cancelled", "RUN_CANCELLED"),
+                    )
+                    self._assert_slot_available(runner)
+                    self.assertEqual([p.name for p in runner._path(run_id).iterdir()], ["status.json"])
+
+        # The request time, rather than the next checkpoint time, decides a deadline race.
+        cancel_event = SyntheticRunCancelEvent()
+        deadline = time.monotonic() + 0.01
+        cancel_event.set()
+        time.sleep(0.02)
+        with synthetic_execution_guard(cancel_event=cancel_event, deadline=deadline):
+            with self.assertRaises(SyntheticRunCancelledError):
+                check_synthetic_execution_guard()
+
+        late_cancel = SyntheticRunCancelEvent()
+        expired_deadline = time.monotonic() - 0.01
+        late_cancel.set()
+        with synthetic_execution_guard(cancel_event=late_cancel, deadline=expired_deadline):
+            with self.assertRaises(TimeoutError):
+                check_synthetic_execution_guard()
+
+    def test_post_publish_timeout_rollback_is_invisible_to_concurrent_reader(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner = TTERunner(Path(tmpdir) / "runs")
+            published = threading.Event()
+            release_publish = threading.Event()
+            read_started = threading.Event()
+            read_done = threading.Event()
+            observed = []
+
+            def publish(dest, status, _computed):
+                status.update(state="completed", stage="completed")
+                runner._write_status(dest, status)
+                (dest / "partial.txt").write_text("partial", encoding="utf-8")
+                published.set()
+                self.assertTrue(release_publish.wait(5))
+                return dict(status)
+
+            with mock.patch("emulatrx_preview.tte_runner.RUN_TIMEOUT_SECONDS", 0.5):
+                started = runner._run_managed_synthetic_task(
+                    kind="outcome_misclassification_qba", initial_fields={},
+                    compute_fn=lambda: {}, publish_fn=publish, wait=False,
+                )
+            run_id = started["run_id"]
+            self.assertTrue(published.wait(5))
+
+            def read_status():
+                read_started.set()
+                observed.append(runner.get(run_id))
+                read_done.set()
+
+            reader = threading.Thread(target=read_status)
+            reader.start()
+            self.assertTrue(read_started.wait(5))
+            time.sleep(0.6)
+            self.assertFalse(read_done.is_set(), "reader observed completed before rollback")
+            release_publish.set()
+            reader.join(5)
+            self.assertFalse(reader.is_alive())
+            self.assertEqual((observed[0]["state"], observed[0]["stage"]), ("failed", "timed_out"))
+            self._assert_slot_available(runner)
+            self.assertEqual([p.name for p in runner._path(run_id).iterdir()], ["status.json"])
 
     def test_syn_gap02_01_02_slots_cancel_timeout_and_exception_recovery_for_all_four_engines(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1093,7 +1235,8 @@ class EmxP18EngineResilienceTests(unittest.TestCase):
                     self.assertRegex(svg, r'viewBox="0 0 \d+ \d+"')
                     self.assertIn('width="100%"', svg)
                     self.assertIn("max-width:100%", svg)
-                    self.assertIn("height:auto", svg)
+                    self.assertIn('style="max-width:100%;height:auto;display:block"', svg)
+                    self.assertNotIn(' height="auto"', svg.split(">", 1)[0])
                     self.assertNotRegex(svg, r'<svg[^>]*\bwidth="\d+"')
 
     def test_syn_gap02_svg_max_followup_k24_vertices_strictly_within_viewbox(self):

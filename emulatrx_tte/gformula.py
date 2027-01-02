@@ -452,7 +452,7 @@ def run_gformula(protocol_path,cohort_path,out):
             vals=item['cif_curve'];denom=max(1,len(vals)-1)
             coords=' '.join(f'{40.0+320.0*j/denom:.3f},{180.0-140.0*v:.3f}' for j,v in enumerate(vals))
             paths.append(f'<polyline fill="none" stroke="{palette[i%len(palette)]}" stroke-width="2" points="{coords}"/>')
-        svg=_safe_public('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" height="auto" style="max-width:100%;height:auto;display:block">'+''.join(paths)+'</svg>')
+        svg=_safe_public('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="100%" style="max-width:100%;height:auto;display:block">'+''.join(paths)+'</svg>')
     report=_render_gformula_report(result,svg if result['estimates'] is not None else None)
     def _populate(stage: Path) -> None:
         atomic_write_bytes(stage/'gformula_natural_course.json',json_bytes(_safe_public({k:v for k,v in result.items() if k not in ('estimates','comparison_tiers')})))

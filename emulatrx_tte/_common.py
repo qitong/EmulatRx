@@ -232,6 +232,21 @@ class SyntheticRunCancelledError(Exception):
     """Raised cooperatively when an in-flight synthetic run is cancelled."""
 
 
+class SyntheticRunCancelEvent(threading.Event):
+    """Record when a user requested cancellation so it can win a later deadline race."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requested_at: float | None = None
+        self._request_lock = threading.Lock()
+
+    def set(self) -> None:
+        with self._request_lock:
+            if self.requested_at is None:
+                self.requested_at = time.monotonic()
+            super().set()
+
+
 _EXECUTION_GUARD = threading.local()
 
 
@@ -252,10 +267,14 @@ def check_synthetic_execution_guard() -> None:
     if state is None:
         return
     cancel_event, deadline = state
-    if cancel_event is not None and cancel_event.is_set():
+    cancel_requested = cancel_event is not None and cancel_event.is_set()
+    cancelled_at = getattr(cancel_event, "requested_at", None)
+    if cancel_requested and (deadline is None or cancelled_at is not None and cancelled_at < deadline):
         raise SyntheticRunCancelledError("RUN_CANCELLED: synthetic run was cancelled")
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("RUN_TIMEOUT: synthetic run exceeded timeout")
+    if cancel_requested:
+        raise SyntheticRunCancelledError("RUN_CANCELLED: synthetic run was cancelled")
 
 
 def atomic_write_bytes(target: Path, data: bytes) -> None:
