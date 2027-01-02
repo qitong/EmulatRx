@@ -922,43 +922,101 @@ def _mask_source_strata_and_arms(
 def _detect_outcome_small_cells(
     source_rows: list[dict],
     cov_specs: list[dict],
-) -> dict[str, bool]:
-    """Detect whether binary source outcome events or non-events are 1..4 (overall arms or invertible 2-level strata)."""
+) -> dict[str, object]:
+    """Detect whether binary source outcome events or non-events are 1..4 across ALL overall, marginal, and joint discrete cells.
+
+    Covers overall pooled/arm counts plus every observed discrete marginal stratum (2, 3+, up to 20 levels)
+    and multivariable discrete joint partition cell (per-arm and pooled) matching the overlap table schema,
+    preventing multi-estimator linear-system inversion (Source/IOSW/OR/DR + denominators).
+    """
     a1_rows = [r for r in source_rows if int(r["treatment"]) == 1]
     a0_rows = [r for r in source_rows if int(r["treatment"]) == 0]
     e1 = sum(int(r["outcome"]) for r in a1_rows)
     ne1 = len(a1_rows) - e1
     e0 = sum(int(r["outcome"]) for r in a0_rows)
     ne0 = len(a0_rows) - e0
+    e_all = e1 + e0
+    ne_all = len(source_rows) - e_all
 
-    small_a1 = (1 <= e1 < SMALL_CELL_THRESHOLD) or (1 <= ne1 < SMALL_CELL_THRESHOLD)
-    small_a0 = (1 <= e0 < SMALL_CELL_THRESHOLD) or (1 <= ne0 < SMALL_CELL_THRESHOLD)
-    degenerate_arm = (e1 == 0 or ne1 == 0 or e0 == 0 or ne0 == 0)
+    def _is_small_outcome(n_total: int, n_events: int) -> bool:
+        if n_total <= 0:
+            return False
+        n_non_events = n_total - n_events
+        return (1 <= n_events < SMALL_CELL_THRESHOLD) or (1 <= n_non_events < SMALL_CELL_THRESHOLD)
 
-    # Also protect saturated 2-level single discrete covariate designs where (crude_risk, iosw_risk)
-    # forms a 2x2 invertible linear system solving for stratum-arm risks.
-    if len(cov_specs) == 1 and cov_specs[0]["type"] in ("binary", "categorical"):
-        cname = cov_specs[0]["name"]
-        levels = sorted({_canonical_level(r[cname]) for r in source_rows})
-        if len(levels) == 2:
-            for lvl in levels:
-                sub1 = [r for r in a1_rows if _canonical_level(r[cname]) == lvl]
-                sub0 = [r for r in a0_rows if _canonical_level(r[cname]) == lvl]
-                se1 = sum(int(r["outcome"]) for r in sub1)
-                sne1 = len(sub1) - se1
-                se0 = sum(int(r["outcome"]) for r in sub0)
-                sne0 = len(sub0) - se0
-                if (1 <= se1 < SMALL_CELL_THRESHOLD) or (1 <= sne1 < SMALL_CELL_THRESHOLD):
-                    small_a1 = True
-                if (1 <= se0 < SMALL_CELL_THRESHOLD) or (1 <= sne0 < SMALL_CELL_THRESHOLD):
-                    small_a0 = True
+    scopes: list[str] = []
+    small_a1 = _is_small_outcome(len(a1_rows), e1)
+    small_a0 = _is_small_outcome(len(a0_rows), e0)
+    small_pooled = _is_small_outcome(len(source_rows), e_all)
+    if small_a1 or small_a0 or small_pooled:
+        scopes.append("overall_arm")
 
-    any_small = bool(small_a1 or small_a0)
+    discrete_covs = [spec for spec in cov_specs if spec["type"] in ("binary", "categorical")]
+
+    # Check EVERY observed marginal discrete stratum x arm (and pooled stratum) regardless of level count (2, 3+, ...).
+    marginal_hit = False
+    for spec in discrete_covs:
+        cname = spec["name"]
+        # map level -> [n1, e1, n0, e0]
+        counts_by_lvl: dict[str, list[int]] = {}
+        for r in source_rows:
+            lvl = _canonical_level(r[cname])
+            rec = counts_by_lvl.setdefault(lvl, [0, 0, 0, 0])
+            ev = int(r["outcome"])
+            if int(r["treatment"]) == 1:
+                rec[0] += 1
+                rec[1] += ev
+            else:
+                rec[2] += 1
+                rec[3] += ev
+        for n_t, ev_t, n_c, ev_c in counts_by_lvl.values():
+            if _is_small_outcome(n_t, ev_t):
+                small_a1 = True
+                marginal_hit = True
+            if _is_small_outcome(n_c, ev_c):
+                small_a0 = True
+                marginal_hit = True
+            if _is_small_outcome(n_t + n_c, ev_t + ev_c):
+                small_pooled = True
+                marginal_hit = True
+    if marginal_hit:
+        scopes.append("marginal_discrete_stratum_arm")
+
+    # Check EVERY observed multivariable discrete joint partition cell x arm (and pooled cell).
+    joint_hit = False
+    if len(discrete_covs) >= 2:
+        d_names = [spec["name"] for spec in discrete_covs]
+        counts_by_joint: dict[tuple[str, ...], list[int]] = {}
+        for r in source_rows:
+            key = tuple(_canonical_level(r[c]) for c in d_names)
+            rec = counts_by_joint.setdefault(key, [0, 0, 0, 0])
+            ev = int(r["outcome"])
+            if int(r["treatment"]) == 1:
+                rec[0] += 1
+                rec[1] += ev
+            else:
+                rec[2] += 1
+                rec[3] += ev
+        for n_t, ev_t, n_c, ev_c in counts_by_joint.values():
+            if _is_small_outcome(n_t, ev_t):
+                small_a1 = True
+                joint_hit = True
+            if _is_small_outcome(n_c, ev_c):
+                small_a0 = True
+                joint_hit = True
+            if _is_small_outcome(n_t + n_c, ev_t + ev_c):
+                small_pooled = True
+                joint_hit = True
+    if joint_hit:
+        scopes.append("joint_discrete_cell_arm")
+
+    any_small = bool(small_a1 or small_a0 or small_pooled)
     return {
         "any_small": any_small,
         "treated_small": bool(small_a1),
         "control_small": bool(small_a0),
-        "suppress_transported_rd": bool(any_small and degenerate_arm),
+        "scopes": scopes,
+        "suppress_transported_rd": any_small,
     }
 
 
@@ -975,6 +1033,7 @@ def _check_overlap_and_positivity(
     cov_specs: list[dict],
     *,
     outcome_small_any: bool = False,
+    outcome_masking_scopes: list[str] | None = None,
 ) -> tuple[list[dict], dict, dict]:
     """Enumerate ALL discrete & continuous source-target covariate support and apply small-cell masking."""
     n1 = len(source_rows)
@@ -1289,12 +1348,28 @@ def _check_overlap_and_positivity(
         }
         missing_subgroups.append(entry)
 
+    applied = bool(source_small_cell_masked or target_small_cell_masked or outcome_small_any)
+    scopes_out = list(outcome_masking_scopes or []) if outcome_small_any else []
+    reason_parts: list[str] = []
+    if source_small_cell_masked and not outcome_small_any:
+        reason_parts.append("源队列协变量或治疗臂存在 1-4 小单元格")
+    if target_small_cell_masked:
+        reason_parts.append("目标队列协变量存在 1-4 小单元格")
+    if outcome_small_any:
+        reason_parts.append("源队列总体或离散分层/联合分区×治疗臂结局事件或非事件存在 1-4 小单元格")
+    reason_text = (
+        f"触发小单元格防反推遮蔽（{'；'.join(reason_parts)}），已同步遮蔽主单元格、互补单元格、可反推分母/比例/权重及结局风险与 RD（精确 0 保留用于零重叠门禁说明）。"
+        if applied
+        else None
+    )
     masking_info = {
-        "applied": bool(source_small_cell_masked or target_small_cell_masked or outcome_small_any),
+        "applied": applied,
         "threshold": SMALL_CELL_THRESHOLD,
         "source_masked": bool(source_small_cell_masked),
         "target_masked": bool(target_small_cell_masked),
         "outcome_masked": bool(outcome_small_any),
+        "outcome_masking_scopes": scopes_out,
+        "reason": reason_text,
     }
     overlap_diag = {
         "strata_by_covariate": strata_by_covariate,
@@ -1557,13 +1632,15 @@ def analyze_transportability(
 
     # Step 1: Exact overlap, positivity & outcome small-cell detection BEFORE any weighting or effect estimation!
     outcome_mask_flags = _detect_outcome_small_cells(src_clean, cov_specs)
-    outcome_small_any = outcome_mask_flags["any_small"]
-    suppress_transported_rd = outcome_mask_flags["suppress_transported_rd"]
+    outcome_small_any = bool(outcome_mask_flags["any_small"])
+    outcome_masking_scopes = list(outcome_mask_flags["scopes"])
+    suppress_transported_rd = bool(outcome_mask_flags["suppress_transported_rd"])
     missing_subgroups, overlap_diag, masking_info = _check_overlap_and_positivity(
         src_clean,
         tgt_clean,
         cov_specs,
         outcome_small_any=outcome_small_any,
+        outcome_masking_scopes=outcome_masking_scopes,
     )
     src_masked = masking_info["source_masked"]
     tgt_masked = masking_info["target_masked"]
@@ -2036,11 +2113,17 @@ def render_transportability_svg(result: dict) -> str:
         "or": "#0f766e",
         "dr": "#7c3aed",
     }
+    all_rd_masked = all(row.get("rd") is None for row in rows)
+    subtitle_txt = (
+        "因存在 1–4 结局小单元格，全部风险差 RD 与 95% 区间已遮蔽以防线性方程反推"
+        if all_rd_masked
+        else "Risk Difference (RD) 与 95% Bootstrap 区间；虚线为 RD=0 零效应参照"
+    )
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
         f'<text x="16" y="24" fill="#172334" font-size="14" font-weight="bold">EmulatRx 合成可迁移性并排对比（{html.escape(scope_label)}）</text>',
-        '<text x="16" y="42" fill="#4b5563" font-size="11">Risk Difference (RD) 与 95% Bootstrap 区间；虚线为 RD=0 零效应参照</text>',
+        f'<text x="16" y="42" fill="#4b5563" font-size="11">{subtitle_txt}</text>',
     ]
     x_zero = _x(0.0)
     parts.append(
@@ -2160,8 +2243,11 @@ def render_transportability_report(result: dict | None, diagnostics: dict | None
             f"<td>{html.escape(badge)}</td>"
             "</tr>"
         )
+    mask_reason = mask_meta.get("reason") or (
+        "存在 1–4 人的非零协变量、治疗臂或二分类结局（事件/非事件）单元格，已对主单元格（<5）、互补单元格及可反推的样本总数、分层父计数、比例、权重明细与结局风险/RD 同步遮蔽；精确零值（0）保留用于零重叠门禁说明。"
+    )
     mask_notice_html = (
-        "<p><strong>小单元格保护：</strong>存在 1–4 人的非零协变量、治疗臂或二分类结局（事件/非事件）单元格，已对主单元格（&lt;5）、互补单元格及可反推的样本总数、分层父计数、比例、权重明细与结局风险同步遮蔽；精确零值（0）保留用于零重叠门禁说明。</p>"
+        f"<p><strong>小单元格保护：</strong>{html.escape(str(mask_reason))}</p>"
         if mask_meta.get("applied")
         else ""
     )

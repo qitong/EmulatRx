@@ -878,10 +878,13 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
 
         res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
         diag = res["diagnostics"]
-        self.assertEqual(
-            diag["small_cell_masking"],
-            {"applied": True, "threshold": 5, "source_masked": False, "target_masked": True, "outcome_masked": False},
-        )
+        self.assertTrue(diag["small_cell_masking"]["applied"])
+        self.assertEqual(diag["small_cell_masking"]["threshold"], 5)
+        self.assertFalse(diag["small_cell_masking"]["source_masked"])
+        self.assertTrue(diag["small_cell_masking"]["target_masked"])
+        self.assertFalse(diag["small_cell_masking"]["outcome_masked"])
+        self.assertEqual(diag["small_cell_masking"]["outcome_masking_scopes"], [])
+        self.assertIsInstance(diag["small_cell_masking"]["reason"], str)
         # Redundant target total suppressed so N0 - X0_n subtraction is impossible
         self.assertEqual(diag["sample_sizes"]["target_n"], "suppressed")
         x_strata = {row["level"]: row for row in diag["overlap_diagnostics"]["strata_by_covariate"]["X"]}
@@ -1088,10 +1091,13 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
 
         res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
         diag = res["diagnostics"]
-        self.assertEqual(
-            diag["small_cell_masking"],
-            {"applied": True, "threshold": 5, "source_masked": True, "target_masked": False, "outcome_masked": True},
-        )
+        self.assertTrue(diag["small_cell_masking"]["applied"])
+        self.assertEqual(diag["small_cell_masking"]["threshold"], 5)
+        self.assertTrue(diag["small_cell_masking"]["source_masked"])
+        self.assertFalse(diag["small_cell_masking"]["target_masked"])
+        self.assertTrue(diag["small_cell_masking"]["outcome_masked"])
+        self.assertIn("overall_arm", diag["small_cell_masking"]["outcome_masking_scopes"])
+        self.assertIsInstance(diag["small_cell_masking"]["reason"], str)
         # Source denominators suppressed globally and per stratum so n=20 cannot be recovered
         self.assertEqual(diag["sample_sizes"]["source_n"], "suppressed")
         self.assertEqual(diag["sample_sizes"]["source_treated_n"], "suppressed")
@@ -1123,7 +1129,11 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
             self.assertTrue(est["outcome_small_cell_masked"])
             self.assertIsNone(est["risk_treated"])
             self.assertIsNone(est["risk_control"])
+            self.assertIsNone(est["rd"])
             self.assertIsNone(est["rr"])
+            self.assertIsNone(est["ci_95_rd"])
+            self.assertIsNone(est["se_rd"])
+        self.assertIsNone(res["estimator_agreement"]["max_abs_rd_divergence"])
 
         # Neither JSON, SVG, nor HTML leaks 0.95 / 0.9500 / denominator 20
         full_json = json_bytes(res).decode("utf-8")
@@ -1134,6 +1144,8 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
         for forbidden_html in ("0.9500", "0.95", "A=1:20", "A=0:20", "N=40，"):
             self.assertNotIn(forbidden_html, html_doc, forbidden_html)
         self.assertNotIn("0.95", svg_doc)
+        self.assertNotIn("<circle", svg_doc)
+        self.assertEqual(svg_doc.count("已遮蔽(&lt;5)"), 4)
         self.assertIn("已遮蔽 (&lt;5 结局单元)", html_doc)
         self.assertIn("<svg", svg_doc)
 
@@ -1176,6 +1188,184 @@ class TransportabilityAcceptanceTests(unittest.TestCase):
         self.assertIsNone(strat_res["source_sample"]["crude_risk_treated"])
         self.assertIsNone(strat_res["estimators"]["iosw"]["risk_treated"])
         self.assertEqual(strat_res["diagnostics"]["sample_sizes"]["source_treated_n"], "suppressed")
+
+    def test_r3_blocking_b3_three_level_linear_inversion_probe(self) -> None:
+        """Exact Round-3 B3 reproducer: 3-level X with (20,20)/(25,15)/(10,10), target (30,40,30), events (6,10,1)."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["effect_modifier_covariates"] = [{"name": "X", "type": "categorical", "assessed_day_offset": 0}]
+        proto["min_ess_transport"] = 10.0
+        proto["max_transport_weight"] = 10.0
+        proto["bootstrap_iterations"] = 20
+
+        source_rows: list[dict] = []
+        idx = 0
+        # Source strata: X=0 (A=1: 20 [6 ev], A=0: 20 [10 ev]), X=1 (A=1: 25 [10 ev], A=0: 15 [8 ev]), X=2 (A=1: 10 [1 ev], A=0: 10 [5 ev])
+        for lvl, a1_n, a1_ev, a0_n, a0_ev in (
+            ("0", 20, 6, 20, 10),
+            ("1", 25, 10, 15, 8),
+            ("2", 10, 1, 10, 5),
+        ):
+            for arm, count, ev_n in ((1, a1_n, a1_ev), (0, a0_n, a0_ev)):
+                for j in range(count):
+                    idx += 1
+                    source_rows.append(
+                        {
+                            "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                            "treatment": arm,
+                            "outcome": 1 if j < ev_n else 0,
+                            "X": lvl,
+                        }
+                    )
+        # Target strata: (30, 40, 30)
+        target_rows: list[dict] = []
+        t_idx = 0
+        for lvl, count in (("0", 30), ("1", 40), ("2", 30)):
+            for _ in range(count):
+                t_idx += 1
+                target_rows.append({"synthetic_case_id": f"SYN-S0-{t_idx:04d}", "X": lvl})
+
+        res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+        diag = res["diagnostics"]
+        masking = diag["small_cell_masking"]
+        self.assertTrue(masking["applied"])
+        self.assertTrue(masking["source_masked"])
+        self.assertFalse(masking["target_masked"])
+        self.assertTrue(masking["outcome_masked"])
+        self.assertIn("marginal_discrete_stratum_arm", masking["outcome_masking_scopes"])
+        self.assertNotIn("overall_arm", masking["outcome_masking_scopes"])
+        self.assertTrue(masking["reason"])
+
+        # All source totals and stratum/arm denominators suppressed so 3x3 inversion is impossible
+        self.assertEqual(diag["sample_sizes"]["source_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_treated_n"], "suppressed")
+        self.assertEqual(diag["sample_sizes"]["source_control_n"], "suppressed")
+        for st in diag["overlap_diagnostics"]["strata_by_covariate"]["X"]:
+            self.assertEqual(st["source_n"], "suppressed")
+            self.assertIsNone(st["source_proportion"])
+            self.assertEqual(st["source_treated_n"], "suppressed")
+            self.assertEqual(st["source_control_n"], "suppressed")
+
+        # All outcome risks, RDs, RRs, CIs, SEs suppressed across source_sample & IOSW/OR/DR
+        src_s = res["source_sample"]
+        for key in (
+            "crude_risk_treated",
+            "crude_risk_control",
+            "crude_rd",
+            "crude_rr",
+            "ci_95_crude_rd",
+            "se_crude_rd",
+            "adjusted_or_risk_treated",
+            "adjusted_or_risk_control",
+            "adjusted_or_rd",
+            "adjusted_or_rr",
+        ):
+            self.assertIsNone(src_s[key], key)
+        for est_key in ("iosw", "or", "dr"):
+            est = res["estimators"][est_key]
+            for key in ("risk_treated", "risk_control", "rd", "rr", "ci_95_rd", "se_rd"):
+                self.assertIsNone(est[key], (est_key, key))
+        self.assertIsNone(res["estimator_agreement"]["max_abs_rd_divergence"])
+
+        # Verify JSON, HTML, and SVG leak none of 0.3091, 0.2909, 0.2800, or stratum arm denominators
+        full_json = json_bytes(res).decode("utf-8")
+        html_doc = render_transportability_report(res)
+        svg_doc = render_transportability_svg(res)
+        for forbidden_json in (
+            "0.309091",
+            "0.290909",
+            "0.28",
+            '"source_treated_n": 20',
+            '"source_treated_n": 25',
+            '"source_treated_n": 10',
+            '"source_control_n": 15',
+            '"source_control_n": 10',
+        ):
+            self.assertNotIn(forbidden_json, full_json, forbidden_json)
+        for forbidden_html in ("0.3091", "0.2909", "0.2800", "A=1:20", "A=1:25", "A=1:10", "N=100，A=1:55"):
+            self.assertNotIn(forbidden_html, html_doc, forbidden_html)
+        self.assertNotIn("<circle", svg_doc)
+        self.assertEqual(svg_doc.count("已遮蔽(&lt;5)"), 4)
+        self.assertIn("已遮蔽 (&lt;5 结局单元)", html_doc)
+
+    def test_r3_blocking_b3_multivariable_joint_partition_outcome_small_cell(self) -> None:
+        """Round-3 B3 multivariable 2x2 joint partition: marginals >= 11, single joint cell has 1..4 events or non-events."""
+        proto = copy.deepcopy(EXAMPLE)
+        proto.pop("synthetic_fixture")
+        proto["effect_modifier_covariates"] = [
+            {"name": "C1", "type": "categorical", "assessed_day_offset": 0},
+            {"name": "C2", "type": "categorical", "assessed_day_offset": 0},
+        ]
+        proto["min_ess_transport"] = 10.0
+        proto["max_transport_weight"] = 10.0
+        proto["bootstrap_iterations"] = 20
+
+        target_rows: list[dict] = []
+        t_idx = 0
+        for c1, c2, cnt in (("0", "0", 20), ("0", "1", 20), ("1", "0", 20), ("1", "1", 40)):
+            for _ in range(cnt):
+                t_idx += 1
+                target_rows.append({"synthetic_case_id": f"SYN-S0-{t_idx:04d}", "C1": c1, "C2": c2})
+
+        # Case A: joint cell (1,1) A=1 has 1 event (out of 10); Case B: joint cell (1,1) A=0 has 9 events (1 non-event)
+        for case_name, cell_spec in (
+            (
+                "joint_small_events_a1",
+                (("0", "0", 20, 10, 20, 10), ("0", "1", 20, 10, 20, 10), ("1", "0", 20, 10, 20, 10), ("1", "1", 10, 1, 10, 5)),
+            ),
+            (
+                "joint_small_non_events_a0",
+                (("0", "0", 20, 10, 20, 10), ("0", "1", 20, 10, 20, 10), ("1", "0", 20, 10, 20, 10), ("1", "1", 10, 5, 10, 9)),
+            ),
+        ):
+            with self.subTest(case=case_name):
+                source_rows: list[dict] = []
+                idx = 0
+                for c1, c2, a1_n, a1_ev, a0_n, a0_ev in cell_spec:
+                    for arm, count, ev_n in ((1, a1_n, a1_ev), (0, a0_n, a0_ev)):
+                        for j in range(count):
+                            idx += 1
+                            source_rows.append(
+                                {
+                                    "synthetic_case_id": f"SYN-S1-{idx:04d}",
+                                    "treatment": arm,
+                                    "outcome": 1 if j < ev_n else 0,
+                                    "C1": c1,
+                                    "C2": c2,
+                                }
+                            )
+                res = analyze_transportability(proto, source_rows=source_rows, target_rows=target_rows)
+                diag = res["diagnostics"]
+                masking = diag["small_cell_masking"]
+                self.assertTrue(masking["applied"])
+                self.assertTrue(masking["source_masked"])
+                self.assertTrue(masking["outcome_masked"])
+                self.assertEqual(masking["outcome_masking_scopes"], ["joint_discrete_cell_arm"])
+                self.assertEqual(diag["sample_sizes"]["source_n"], "suppressed")
+                self.assertEqual(diag["sample_sizes"]["source_treated_n"], "suppressed")
+                self.assertEqual(diag["sample_sizes"]["source_control_n"], "suppressed")
+                for cname in ("C1", "C2"):
+                    for st in diag["overlap_diagnostics"]["strata_by_covariate"][cname]:
+                        self.assertEqual(st["source_n"], "suppressed")
+                        self.assertIsNone(st["source_proportion"])
+                        self.assertEqual(st["source_treated_n"], "suppressed")
+                        self.assertEqual(st["source_control_n"], "suppressed")
+                for jc in diag["overlap_diagnostics"]["joint_discrete_cells"]:
+                    self.assertEqual(jc["source_n"], "suppressed")
+                    self.assertEqual(jc["source_treated_n"], "suppressed")
+                    self.assertEqual(jc["source_control_n"], "suppressed")
+                self.assertIsNone(res["source_sample"]["crude_risk_treated"])
+                self.assertIsNone(res["source_sample"]["crude_risk_control"])
+                self.assertIsNone(res["source_sample"]["crude_rd"])
+                for est_key in ("iosw", "or", "dr"):
+                    self.assertIsNone(res["estimators"][est_key]["risk_treated"])
+                    self.assertIsNone(res["estimators"][est_key]["risk_control"])
+                    self.assertIsNone(res["estimators"][est_key]["rd"])
+                svg_doc = render_transportability_svg(res)
+                html_doc = render_transportability_report(res)
+                self.assertNotIn("<circle", svg_doc)
+                self.assertEqual(svg_doc.count("已遮蔽(&lt;5)"), 4)
+                self.assertIn("已遮蔽 (&lt;5 结局单元)", html_doc)
 
 
 if __name__ == "__main__":
