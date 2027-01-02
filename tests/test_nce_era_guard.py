@@ -305,6 +305,22 @@ if (html.includes('data-nco-bias-alert="1"') || html.includes('NEGATIVE_CONTROL_
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_syn_nce_04_web_panel_and_dossier_rollback(self):
+        from emulatrx_preview.dualmode_views import workbench_home_view
+        from emulatrx_tte.executive_dossier import render_executive_dossier_from_run_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            protocol = json.loads((ROOT / "examples/tte_preview_v1.json").read_text())
+            (root / "normalized_protocol.json").write_text(json.dumps(protocol))
+            (root / "status.json").write_text(json.dumps({
+                "state": "completed", "kind": "synthetic_tte", "project_mode": "synthetic_only"}))
+            (root / "nce_era_guard.json").write_text(json.dumps(analyze_nce_era_guard(example_c())))
+            self.assertIn('<details id="step5-nce-era-panel"', workbench_home_view())
+            self.assertIn('data-nce-era-guard="1"', render_executive_dossier_from_run_dir(root)["html"])
+            with mock.patch.dict(os.environ, {"EMULATRX_ENABLE_NCE_ERA_GUARD": "0"}):
+                self.assertNotIn('<details id="step5-nce-era-panel"', workbench_home_view())
+                self.assertNotIn('data-nce-era-guard="1"', render_executive_dossier_from_run_dir(root)["html"])
+
     def test_syn_nce_03_run_binding_rejects_unmatched_subjects(self):
         from emulatrx_preview.wizard_benchmark import execute_rest_nce_era_guard
 
