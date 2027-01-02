@@ -39,6 +39,9 @@ from emulatrx_tte import (
     verify_and_enrich_target_rct,
 )
 from emulatrx_tte._common import ContractError, GateBlockedError, MAX_USER_COHORT_BYTES
+from emulatrx_tte.scenario_compare import is_scenario_compare_enabled, assert_scenario_compare_enabled
+from emulatrx_tte.subgroup_hte import is_subgroup_hte_enabled, assert_subgroup_hte_enabled, analyze_subgroup_hte, render_subgroup_svg
+from emulatrx_tte.exposure_misclassification_qba import is_exposure_misclassification_qba_enabled
 from emulatrx_tte.benchmarking import benchmarking_disabled_payload, interpretive_guardrail, is_benchmarking_enabled
 from emulatrx_tte.executive_dossier import (
     EXECUTIVE_DOSSIER_FILENAME,
@@ -118,7 +121,7 @@ def _public_interpretation(interp: dict) -> dict:
 
 
 def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JSONResponse:
-    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ORIGIN_MISMATCH", "RUN_CANCEL_UNSUPPORTED"):
+    if exc.code in ("SYNTHETIC_INSTANCE_ONLY", "SEQUENTIAL_TRIALS_SYNTHETIC_ONLY", "GFORMULA_SYNTHETIC_ONLY", "LTMLE_SYNTHETIC_ONLY", "PATH_TRAVERSAL_BLOCKED", "SUBGROUP_HTE_SYNTHETIC_ONLY", "SCENARIO_COMPARE_SYNTHETIC_ONLY", "WIZARD_LONGITUDINAL_SYNTHETIC_ONLY", "ORIGIN_MISMATCH", "RUN_CANCEL_UNSUPPORTED"):
         status_http = 403
     elif exc.code in ("MISCLASSIFICATION_QBA_SYNTHETIC_ONLY", "EXPOSURE_MISCLASSIFICATION_QBA_SYNTHETIC_ONLY"):
         status_http = 403
@@ -140,12 +143,12 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "INVALID_SEQUENTIAL_COHORT", "INVALID_GFORMULA_PROTOCOL", "INVALID_GFORMULA_COHORT", "INVALID_LTMLE_PROTOCOL", "INVALID_LTMLE_COHORT", "MISSING_PRESPECIFIED_CUMULATIVE_IPW_BOUND", "FUTURE_COVARIATE_PROHIBITED", "MISSING_PRESPECIFIED_CALIBRATION_THRESHOLD",
         "TOO_MANY_SUBGROUPS", "DUPLICATE_PRESPECIFIED_SUBGROUP", "INVALID_SUBGROUP_CARDINALITY",
         "UNSPECIFIED_SUBGROUP_CUTPOINT", "POST_TIME_ZERO_SUBGROUP", "UNDECLARED_BASELINE_COVARIATE",
-        "INVALID_SUBGROUP_ROLE",
+        "INVALID_SUBGROUP_ROLE", "INVALID_SUBGROUP_BOOTSTRAP",
         "POST_TIME_ZERO_ELIGIBILITY", "MISSING_DESIGN_DECLARATION", "INVALID_DESIGN_WINDOW",
         "HUMAN_CONFIRMATION_REQUIRED", "DESIGN_FREEZE_SYNTHETIC_ONLY",
     ):
         status_http = 422
-    elif exc.code in ("DESIGN_PREFLIGHT_BLOCKED", "DESIGN_VERSION_CONFLICT", "DESIGN_NOT_FROZEN", "RUN_CANCELLED", "RUN_CANCEL_UNAVAILABLE"):
+    elif exc.code in ("DESIGN_PREFLIGHT_BLOCKED", "DESIGN_VERSION_CONFLICT", "DESIGN_NOT_FROZEN", "DESIGN_STORE_INVALID", "RUN_CANCELLED", "RUN_CANCEL_UNAVAILABLE"):
         status_http = 409
     elif exc.code == "RUN_TIMEOUT":
         status_http = 504
@@ -164,6 +167,7 @@ def _contract_error_json(exc: ContractError, *, extra: dict | None = None) -> JS
         "TIPPING_CONTOUR_FEATURE_DISABLED",
         "SEQUENTIAL_TRIALS_DISABLED",
         "SUBGROUP_HTE_DISABLED",
+        "SCENARIO_COMPARE_DISABLED",
     ):
         status_http = 503
     elif exc.code == "SESSION_NOT_FOUND":
@@ -519,6 +523,9 @@ async def api_workbench_bootstrap(request):
             "ideas": list(CLINICAL_IDEA_PRESETS),
             "wizard_ccw_enabled": is_wizard_ccw_enabled(),
             "benchmarking_enabled": is_benchmarking_enabled(),
+            "scenario_compare_enabled": is_scenario_compare_enabled(),
+            "subgroup_hte_enabled": is_subgroup_hte_enabled(),
+            "exposure_misclass_enabled": is_exposure_misclassification_qba_enabled(),
             "synthetic_instance_only": is_synthetic_instance_only(),
             "startup_purge_disabled": is_startup_purge_disabled(),
             "retention_dry_run": is_retention_dry_run_enabled(),
@@ -1137,6 +1144,78 @@ async def api_design_run(request):
         return _contract_error_json(exc)
 
 
+async def api_compare_frozen_designs(request):
+    try:
+        assert_scenario_compare_enabled()
+        payload = await _read_json_body(request, max_bytes=4096)
+        if payload.get("data_mode", "synthetic_only") != "synthetic_only":
+            raise ContractError("SCENARIO_COMPARE_SYNTHETIC_ONLY", "Only synthetic_only runs are eligible")
+        if set(payload) - {"run_id_a", "run_id_b", "data_mode"}:
+            raise ContractError("INVALID_DESIGN_REQUEST", "Unexpected comparison field")
+        result = runner.compare_frozen_designs(payload.get("run_id_a"), payload.get("run_id_b"))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+
+
+async def api_wizard_subgroup_hte(request):
+    try:
+        assert_subgroup_hte_enabled()
+        payload = await _read_json_body(request, max_bytes=4096)
+        if payload.get("data_mode", "synthetic_only") != "synthetic_only":
+            raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Only synthetic_only runs are eligible")
+        if set(payload) - {"run_id", "seed", "bootstrap_iterations", "data_mode"}:
+            raise ContractError("INVALID_SUBGROUP_ROLE", "Only prespecified run subgroup settings are accepted")
+        run_id = payload.get("run_id")
+        if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ContractError("INVALID_RUN_ID", "Invalid run ID")
+        requested_boots = payload.get("bootstrap_iterations")
+        if requested_boots is not None and (type(requested_boots) is not int or not 20 <= requested_boots <= 300):
+            raise ContractError("INVALID_SUBGROUP_BOOTSTRAP", "Bootstrap iterations must be 20–300")
+        ns = runner._namespace()
+        with runner._tenant_lock(ns, shared=True):
+            base = runner.root if ns == "default" else runner.root / "users" / ns / "runs"
+            root = base / run_id
+            runner._assert_contained(root)
+            if not root.is_dir() or root.is_symlink():
+                raise ContractError("RUN_NOT_FOUND", "Run is unavailable")
+            status_path = runner._assert_run_artifact_contained(root, root / "status.json")
+            if not status_path.is_file():
+                raise ContractError("RUN_NOT_FOUND", "Run status is unavailable")
+            try:
+                status = runner._status(root)
+            except (OSError, ValueError) as exc:
+                raise ContractError("RUN_NOT_FOUND", "Run status is unavailable") from exc
+            if (status.get("project_mode") != "synthetic_only"
+                    or status.get("source_mode", "synthetic_only") != "synthetic_only"
+                    or status.get("kind") != "synthetic_tte"):
+                raise ContractError("SUBGROUP_HTE_SYNTHETIC_ONLY", "Only synthetic_tte runs are eligible")
+            if status.get("state") != "completed" or status.get("gate_status") != "passed":
+                raise GateBlockedError("SUBGROUP_GATE_BLOCKED", "Overall diagnostic gate did not pass")
+            from emulatrx_tte.protocol import load_and_validate_protocol
+            if is_synthetic_instance_only():
+                from .isolation_guard import verify_synthetic_run_dir
+                verify_synthetic_run_dir(root)
+            protocol_path = runner._assert_run_artifact_contained(root, root / "protocol.json")
+            cohort_path = runner._assert_run_artifact_contained(root, root / "screen" / "eligible_cohort.csv")
+            if not protocol_path.is_file() or not cohort_path.is_file():
+                raise ContractError("RUN_NOT_FOUND", "Screened cohort or protocol is unavailable")
+            _, protocol = load_and_validate_protocol(protocol_path)
+            status_boots = status.get("bootstrap_iterations")
+            fallback_boots = max(20, min(100, status_boots)) if type(status_boots) is int and status_boots > 0 else 100
+            result = analyze_subgroup_hte(
+                protocol, cohort_path, data_mode="synthetic_only", overall_gate_passed=True,
+                seed=payload.get("seed", status.get("seed", 42)),
+                bootstrap_iterations=fallback_boots if requested_boots is None else requested_boots,
+            )
+        return JSONResponse({"result": result, "svg": render_subgroup_svg(result)}, headers={"Cache-Control": "no-store"})
+    except ContractError as exc:
+        return _contract_error_json(exc)
+    except GateBlockedError as exc:
+        return JSONResponse({"error_code": exc.code, "gate_status": "blocked"}, status_code=409,
+                            headers={"Cache-Control": "no-store"})
+
+
 async def api_start_dual_run(request):
     try:
         payload = await _read_json_body(request, max_bytes=128 * 1024)
@@ -1289,6 +1368,9 @@ async def home(request):
         workbench_home_view(
             wizard_ccw_enabled=is_wizard_ccw_enabled(),
             wizard_longitudinal_enabled=is_wizard_longitudinal_enabled(),
+            scenario_compare_enabled=is_scenario_compare_enabled(),
+            subgroup_hte_enabled=is_subgroup_hte_enabled(),
+            exposure_misclass_enabled=is_exposure_misclassification_qba_enabled(),
             benchmarking_enabled=is_benchmarking_enabled(),
             synthetic_instance_only=is_synthetic_instance_only(),
             startup_purge_disabled=is_startup_purge_disabled(),
@@ -1461,6 +1543,8 @@ async def api_v1_tte_misclassification_qba(request):
 
 async def api_v1_tte_exposure_misclassification_qba(request):
     try:
+        if not is_exposure_misclassification_qba_enabled():
+            raise ContractError("EXPOSURE_MISCLASSIFICATION_QBA_DISABLED", "Exposure misclassification QBA is disabled")
         from emulatrx_tte.misclassification_qba import _safe_public
         payload = await _read_json_body(request, max_bytes=65536)
         _safe_public(payload)
@@ -1932,6 +2016,8 @@ inner = Starlette(
         Route("/api/v1/tte/designs/preflight", api_design_preflight, methods=["POST"]),
         Route("/api/v1/tte/designs/freeze", api_design_freeze, methods=["POST"]),
         Route("/api/v1/tte/designs/run", api_design_run, methods=["POST"]),
+        Route("/api/v1/tte/designs/compare", api_compare_frozen_designs, methods=["POST"]),
+        Route("/api/v1/tte/wizard-subgroup-hte", api_wizard_subgroup_hte, methods=["POST"]),
         Route("/api/v1/tte/run", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs", api_start_dual_run, methods=["POST"]),
         Route("/api/dual-runs/{run_id}", api_get_dual_run),

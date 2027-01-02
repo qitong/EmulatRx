@@ -5,6 +5,7 @@ from __future__ import annotations
 from ._common import SOURCE_MODE_SYNTHETIC_ONLY, is_synthetic_instance_only
 from .protocol import load_and_validate_protocol
 from .subgroup_hte import ContractError, GateBlockedError, analyze_subgroup_hte, assert_subgroup_hte_enabled
+from .scenario_compare import compare_frozen_runs
 
 
 def register_subgroup_hte_tool(mcp, runner) -> None:
@@ -37,6 +38,15 @@ def register_subgroup_hte_tool(mcp, runner) -> None:
             return analyze_subgroup_hte(protocol, cohort_path, data_mode=SOURCE_MODE_SYNTHETIC_ONLY,
                                         overall_gate_passed=True, seed=effective_seed,
                                         bootstrap_iterations=effective_boots)
+
+
+def register_scenario_compare_tool(mcp, runner) -> None:
+    """Register a diagnostic-only immutable A/B comparison."""
+
+    @mcp.tool(description="Read-only A/B preflight diagnostics for two frozen synthetic designs; no effects or ranking.")
+    def compare_frozen_synthetic_designs(run_id_a: str, run_id_b: str,
+                                         data_mode: str = SOURCE_MODE_SYNTHETIC_ONLY) -> dict:
+        return compare_frozen_runs(runner, run_id_a, run_id_b, source_mode=data_mode)
 
 
 def make_stdio_server(runs_dir, *, allow_ingest_dirs=None):

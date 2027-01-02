@@ -450,6 +450,9 @@ def workbench_home_view(
     *,
     wizard_ccw_enabled: bool = True,
     wizard_longitudinal_enabled: bool = True,
+    scenario_compare_enabled: bool = True,
+    subgroup_hte_enabled: bool = True,
+    exposure_misclass_enabled: bool = True,
     benchmarking_enabled: bool = True,
     synthetic_instance_only: bool = False,
     startup_purge_disabled: bool = True,
@@ -467,6 +470,9 @@ def workbench_home_view(
             "ideas": ideas_list,
             "wizard_ccw_enabled": bool(wizard_ccw_enabled),
             "wizard_longitudinal_enabled": bool(wizard_longitudinal_enabled),
+            "scenario_compare_enabled": bool(scenario_compare_enabled),
+            "subgroup_hte_enabled": bool(subgroup_hte_enabled),
+            "exposure_misclass_enabled": bool(exposure_misclass_enabled),
             "wizard_misclassification_enabled": bool(wizard_longitudinal_enabled and is_outcome_misclassification_qba_enabled()),
             "benchmarking_enabled": bool(benchmarking_enabled),
             "synthetic_instance_only": bool(synthetic_instance_only),
@@ -517,6 +523,15 @@ def workbench_home_view(
         if benchmarking_enabled
         else ""
     )
+    scenario_script = (Path(__file__).with_name("wizard_scenario_ui.js")).read_text(encoding="utf-8")
+    scenario_drawers = ""
+    if subgroup_hte_enabled:
+        scenario_drawers += '''<details id="step5-s2-drawer" class="benchmark-drawer hidden" data-synthetic-only="true"><summary>S2 · 预设亚组 HTE 森林图</summary><p>仅按运行方案中已预设的最多 3 个基线亚组分析；不可事后选择结局或亚组。</p><label>纯合成运行 ID <input id="s2-run-id" type="text" maxlength="32"></label><label>Bootstrap 次数 <input id="s2-bootstrap" type="number" min="20" max="300" value="50"></label><button type="button" onclick="runWizardS2()">显示预设亚组</button><p id="s2-status" role="status"></p><div id="s2-output"></div></details>'''
+    if exposure_misclass_enabled:
+        s4_example = html.escape((Path(__file__).resolve().parents[1] / "examples" / "tte_exposure_misclassification_v1.json").read_text(encoding="utf-8"), quote=False)
+        scenario_drawers += f'''<details id="step5-s4-drawer" class="benchmark-drawer hidden" data-synthetic-only="true"><summary>S4 · 时间零点暴露错分 QBA/PBA</summary><p>仅使用纯合成聚合四格数；无可用 S4 工件时显示「不可用」。</p><label>合成聚合方案 JSON <textarea id="s4-protocol" rows="9">{s4_example}</textarea></label><button type="button" onclick="runWizardS4()">运行 S4</button><p id="s4-status" role="status">不可用</p><div id="s4-output"></div></details>'''
+    if scenario_compare_enabled:
+        scenario_drawers += '''<details id="step5-ab-drawer" class="benchmark-drawer hidden" data-synthetic-only="true"><summary>冻结设计 A / B · 预检权衡</summary><p class="gate-bad">两份设计可能对应不同目标试验与 estimand，仅展示预检诊断权衡，严禁作赢家排行或按结局挑方案</p><div class="field-grid"><label>设计 A 纯合成运行 ID <input id="ab-run-a" type="text" maxlength="32"></label><label>设计 B 纯合成运行 ID <input id="ab-run-b" type="text" maxlength="32"></label></div><button type="button" onclick="runWizardAB()">对比冻结设计</button><p id="ab-status" role="status"></p><div id="ab-output"></div></details>'''
     step5_benchmark_drawer_html = ""
     ccw_benchmark_scope_note_html = ""
     if benchmarking_enabled:
@@ -1163,6 +1178,7 @@ def workbench_home_view(
     </div>
     <div id="step4-result-container" class="hidden"></div>
   </div>
+  {scenario_drawers}
   {ccw_step5_panel_html}
   {w4_s3_drawer_html}
 </section>
@@ -1263,6 +1279,7 @@ function goStep(n) {{
   STATE.currentStep = targetStep;
   showError('');
   syncCcwPanelsVisibility();
+  if (typeof syncScenarioDrawers === 'function') syncScenarioDrawers();
   for (let i = 1; i <= 5; i++) {{
     const panel = document.getElementById('panel-step-' + i);
     const tab = document.getElementById('tab-step-' + i);
@@ -1489,6 +1506,7 @@ function selectMode(mode) {{
   document.getElementById('subpanel-user').classList.toggle('hidden', mode !== 'user_cohort');
   document.getElementById('subpanel-sim').classList.toggle('hidden', mode !== 'simulated_cohort');
   syncCcwPanelsVisibility();
+  if (typeof syncScenarioDrawers === 'function') syncScenarioDrawers();
 }}
 
 function escHtml(s) {{
@@ -1956,6 +1974,7 @@ async function chooseTargetRCT(idx) {{
     populateSimConfigForm(data.protocol, rct);
   }}
   syncCcwPanelsVisibility();
+  if (typeof syncScenarioDrawers === 'function') syncScenarioDrawers();
   syncListIntoTimelineHorizon();
   renderStudyTimeline();
   goStep(3);
@@ -2392,6 +2411,7 @@ async function pollDualRun(runId) {{
 {ccw_script}
 {longitudinal_script}
 {benchmark_script}
+{scenario_script}
 initBootCards();
 </script>
 """

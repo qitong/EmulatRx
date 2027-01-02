@@ -167,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--bootstrap-iterations", type=_parse_strict_cli_int, default=100)
     sh.add_argument("--data-mode", default="synthetic_only", choices=sorted(ALLOWED_SOURCE_MODES))
 
+    ab = subparsers.add_parser("compare-frozen-designs", help="Read-only A/B comparison of frozen synthetic run directories")
+    ab.add_argument("--run-a", type=Path, required=True)
+    ab.add_argument("--run-b", type=Path, required=True)
+    ab.add_argument("--data-mode", default="synthetic_only", choices=sorted(ALLOWED_SOURCE_MODES))
+
     sy = subparsers.add_parser(
         "synth",
         help="Generate a seeded, purely synthetic competing-risks / multi-arm TTE cohort",
@@ -565,6 +570,10 @@ def main(argv: list[str] | None = None) -> int:
                 out_json=args.out_json,
                 out_svg=args.out_svg,
             )
+            exit_code = 0
+        elif args.command == "compare-frozen-designs":
+            from .scenario_compare import compare_frozen_run_dirs
+            result = compare_frozen_run_dirs(args.run_a, args.run_b, source_mode=args.data_mode)
             exit_code = 0
         elif args.command == "subgroup-hte":
             result = subgroup_hte_command(args.protocol, args.cohort, args.out_dir,

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://emulatrx.local/schemas/tte-scenario-compare-v1.schema.json",
+  "title": "Read-only frozen synthetic design diagnostic comparison",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "warning", "directly_comparable", "provenance_warning", "design_a", "design_b", "field_diff", "delta_retained_n", "delta_ess"],
+  "properties": {
+    "schema_version": {"const": "tte-scenario-compare-v1"},
+    "warning": {"type": "string"},
+    "directly_comparable": {"type": "boolean"},
+    "provenance_warning": {"type": ["string", "null"]},
+    "design_a": {"$ref": "#/$defs/design"},
+    "design_b": {"$ref": "#/$defs/design"},
+    "field_diff": {"type": "array", "items": {"type": "object", "required": ["field", "before", "after"]}},
+    "delta_retained_n": {"type": ["integer", "null"]},
+    "delta_ess": {"type": ["number", "null"]}
+  },
+  "$defs": {
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "frozen_protocol_sha256", "retained_n", "ess", "max_abs_smd", "gate_status", "small_cell_masked"],
+      "properties": {
+        "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "frozen_protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "retained_n": {"type": ["integer", "null"]},
+        "ess": {"type": ["number", "null"]},
+        "max_abs_smd": {"type": ["number", "null"]},
+        "gate_status": {"enum": ["passed", "blocked"]},
+        "small_cell_masked": {"type": "boolean"}
+      }
+    }
+  }
+}

@@ -33,7 +33,7 @@ from emulatrx_tte.executive_dossier import (
     assert_executive_dossier_enabled,
 )
 from emulatrx_tte.llm_assist import extract_untrusted_Note_forbidden_tokens
-from emulatrx_tte.mcp_server import register_subgroup_hte_tool
+from emulatrx_tte.mcp_server import register_scenario_compare_tool, register_subgroup_hte_tool
 from emulatrx_tte.protocol import validate_protocol_dict
 from emulatrx_tte.protocol_doc import (
     _normalize_any_protocol,
@@ -93,6 +93,7 @@ CANONICAL_TOOLS = (
     "acknowledge_tte_handback",
     "get_tte_result_summary",
     "analyze_prespecified_subgroup_hte",
+    "compare_frozen_synthetic_designs",
     "export_tte_artifact",
     "benchmark_rct_and_negative_control",
 )
@@ -113,6 +114,7 @@ RESOURCE_URIS = (
     "emulatrx://schemas/tte-ltmle-v1",
     "emulatrx://schemas/tte-misclassification-v1",
     "emulatrx://schemas/tte-exposure-misclassification-v1",
+    "emulatrx://schemas/tte-scenario-compare-v1",
     "emulatrx://samples/catalog",
     "emulatrx://guide/error-and-gate-codes",
     "emulatrx://guides/multiuser-upload-and-stages",
@@ -187,6 +189,7 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     """Register core TTE and subgroup tools, aliases, and resources for HTTP and stdio."""
     allowed = [path.resolve() for path in (allow_ingest_dirs or [])]
     register_subgroup_hte_tool(mcp, runner)
+    register_scenario_compare_tool(mcp, runner)
 
     def _resolve_file(file_path: str) -> Path:
         candidate = Path(file_path).expanduser().resolve()
@@ -1799,6 +1802,10 @@ def register_tools(mcp, runner, *, transport: str = "http", allow_ingest_dirs: l
     @mcp.resource("emulatrx://schemas/tte-exposure-misclassification-v1", mime_type="application/schema+json")
     def tte_exposure_misclassification_schema() -> str:
         return _read_repo_text("schemas", "tte-exposure-misclassification-v1.schema.json")
+
+    @mcp.resource("emulatrx://schemas/tte-scenario-compare-v1", mime_type="application/schema+json")
+    def tte_scenario_compare_schema() -> str:
+        return _read_repo_text("schemas", "tte-scenario-compare-v1.schema.json")
 
     @mcp.resource("emulatrx://samples/catalog", mime_type="application/json")
     def sample_catalog() -> str:
